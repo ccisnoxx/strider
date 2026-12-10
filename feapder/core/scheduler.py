@@ -86,10 +86,10 @@ class Scheduler(TailThread):
                 """
             )
 
-        self._request_buffer = RequestBuffer(redis_key)
-        self._item_buffer = ItemBuffer(redis_key, task_table)
+        self._request_buffer = RequestBuffer(self._redis_key)
+        self._item_buffer = ItemBuffer(self._redis_key, task_table)
 
-        self._collector = Collector(redis_key)
+        self._collector = Collector(self._redis_key)
         self._parsers = []
         self._parser_controls = []
         self._parser_control_obj = ParserControl
@@ -126,10 +126,12 @@ class Scheduler(TailThread):
         self._spider_name = self.name
         self._task_table = task_table
 
-        self._tab_spider_status = setting.TAB_SPIDER_STATUS.format(redis_key=redis_key)
-        self._tab_requests = setting.TAB_REQUESTS.format(redis_key=redis_key)
+        self._tab_spider_status = setting.TAB_SPIDER_STATUS.format(
+            redis_key=self._redis_key
+        )
+        self._tab_requests = setting.TAB_REQUESTS.format(redis_key=self._redis_key)
         self._tab_failed_requests = setting.TAB_FAILED_REQUESTS.format(
-            redis_key=redis_key
+            redis_key=self._redis_key
         )
         self._is_notify_end = False  # 是否已经通知结束
         self._last_task_count = 0  # 最近一次任务数量
@@ -140,7 +142,7 @@ class Scheduler(TailThread):
         self._redisdb = RedisDB()
 
         # Request 缓存设置
-        Request.cached_redis_key = redis_key
+        Request.cached_redis_key = self._redis_key
         Request.cached_expire_time = setting.RESPONSE_CACHED_EXPIRE_TIME
 
         delete_keys = delete_keys or setting.DELETE_KEYS
@@ -189,9 +191,15 @@ class Scheduler(TailThread):
         else:
             raise ValueError("类型错误，爬虫需继承feapder.BaseParser或feapder.BatchParser")
 
+    def _prepare_parsers(self):
+        """Hook allowing subclasses (e.g. Spider) to register default parsers before start."""
+        pass
+
     def run(self):
         if not self.is_reach_next_spider_time():
             return
+
+        self._prepare_parsers()
 
         try:
             self._start()
@@ -679,3 +687,31 @@ class Scheduler(TailThread):
 
     def stop(self):
         self.stop_spider()
+
+    def to_runtime_executor(
+        self,
+        *,
+        queue_backend: str = "redis",
+        queue=None,
+        pipelines=None,
+        downloader_factory=None,
+        receipt_store=None,
+    ):
+        """Adapt this Scheduler/Spider onto the unified RuntimeExecutor + Queue V2 kernel."""
+        from feapder.core.legacy_adapter import LegacySpiderAdapter
+
+        parsers = list(self._parsers) if self._parsers else [self]
+        primary = parsers[0]
+        extras = parsers[1:]
+        return LegacySpiderAdapter(
+            primary,
+            redis_key=self._redis_key,
+            queue_backend=queue_backend,
+            thread_count=self._thread_count,
+            keep_alive=self._keep_alive,
+            queue=queue,
+            pipelines=pipelines,
+            downloader_factory=downloader_factory,
+            receipt_store=receipt_store,
+            extra_parsers=extras,
+        ).executor

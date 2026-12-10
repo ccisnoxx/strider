@@ -26,12 +26,45 @@ from feapder.utils.tail_thread import TailThread
 class AirSpider(BaseParser, TailThread):
     __custom_setting__ = {}
 
-    def __init__(self, thread_count=None):
+    def __init__(
+        self,
+        thread_count=None,
+        *,
+        use_runtime_v2=False,
+        queue=None,
+        pipelines=None,
+        downloader_factory=None,
+        render_downloader_factory=None,
+        receipt_store=None,
+    ):
         """
         基于内存队列的爬虫，不支持分布式
         :param thread_count: 线程数
+        :param use_runtime_v2: 是否直接运行在统一的 RuntimeExecutor + Queue V2 内核上（不污染全局 setting）
         """
         super(AirSpider, self).__init__()
+        self._use_runtime_v2 = bool(use_runtime_v2)
+        self._runtime_adapter = None
+        self._stop_event = threading.Event()
+
+        if self._use_runtime_v2:
+            from feapder.core.legacy_adapter import LegacySpiderAdapter
+
+            self._runtime_adapter = LegacySpiderAdapter(
+                self,
+                queue_backend="memory",
+                thread_count=thread_count,
+                keep_alive=False,
+                queue=queue,
+                pipelines=pipelines,
+                downloader_factory=downloader_factory,
+                render_downloader_factory=render_downloader_factory,
+                receipt_store=receipt_store,
+            )
+            self._thread_count = self._runtime_adapter.config.thread_count
+            self._parser_controls = []
+            self._owned_threads = []
+            return
 
         for key, value in self.__class__.__custom_setting__.items():
             setattr(setting, key, value)
@@ -48,7 +81,6 @@ class AirSpider(BaseParser, TailThread):
             db=self._memory_db, dedup_name=self.name
         )
 
-        self._stop_event = threading.Event()
         metrics.init(**setting.METRICS_OTHER_ARGS)
 
     @property
@@ -93,6 +125,10 @@ class AirSpider(BaseParser, TailThread):
         return True
 
     def run(self):
+        if getattr(self, "_use_runtime_v2", False) and self._runtime_adapter is not None:
+            self._runtime_adapter.run_blocking(seed=True)
+            return
+
         self.start_callback()
 
         for i in range(self._thread_count):
@@ -162,6 +198,14 @@ class AirSpider(BaseParser, TailThread):
 
     def stop_spider(self):
         self._stop_event.set()
+        if getattr(self, "_use_runtime_v2", False) and self._runtime_adapter is not None:
+            self._runtime_adapter.stop(graceful=True)
 
     def stop(self):
         self.stop_spider()
+
+    @classmethod
+    def as_runtime_adapter(cls, **kwargs):
+        from feapder.core.legacy_adapter import LegacySpiderAdapter
+
+        return LegacySpiderAdapter(cls, queue_backend="memory", **kwargs)

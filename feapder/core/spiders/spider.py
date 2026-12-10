@@ -19,6 +19,7 @@ from feapder.core.scheduler import Scheduler
 from feapder.db.redisdb import RedisDB
 from feapder.network.item import Item
 from feapder.network.request import Request
+from feapder.utils import metrics
 from feapder.utils.log import log
 
 CONSOLE_PIPELINE_PATH = "feapder.pipelines.console_pipeline.ConsolePipeline"
@@ -45,6 +46,7 @@ class Spider(
         auto_start_requests=None,
         batch_interval=0,
         wait_lock=True,
+        use_runtime_v2=False,
         **kwargs
     ):
         """
@@ -61,9 +63,75 @@ class Spider(
         @param auto_start_requests: 爬虫是否自动添加任务
         @param batch_interval: 抓取时间间隔 默认为0 天为单位 多次启动时，只有当前时间与第一次抓取结束的时间间隔大于指定的时间间隔时，爬虫才启动
         @param wait_lock: 下发任务时否等待锁，若不等待锁，可能会存在多进程同时在下发一样的任务，因此分布式环境下请将该值设置True
+        @param use_runtime_v2: 是否直接通过统一 RuntimeExecutor + Queue V2 内核运行（不污染全局 setting）
         ---------
         @result:
         """
+        self._use_runtime_v2 = bool(use_runtime_v2)
+        self._runtime_adapter = None
+
+        if self._use_runtime_v2:
+            from feapder.core.legacy_adapter import (
+                _merged_setting_dict,
+                build_runtime_config_from_spider,
+            )
+            from feapder.utils.tail_thread import TailThread
+
+            TailThread.__init__(self)
+            self._parsers = []
+            self._min_task_count = min_task_count
+            self._check_task_interval = check_task_interval
+            self._is_distributed_task = False
+            self._is_show_not_task = False
+            self._v2_stop_requested = False
+
+            if "auto_stop_when_spider_done" in kwargs:
+                resolved_keep_alive = not bool(kwargs.pop("auto_stop_when_spider_done"))
+            else:
+                resolved_keep_alive = keep_alive
+
+            self._v2_explicit_redis_key = redis_key
+            self._v2_queue_backend = kwargs.pop("queue_backend", "redis")
+            self._v2_thread_count = thread_count
+            self._v2_keep_alive = resolved_keep_alive
+            self._v2_queue = kwargs.pop("queue", None)
+            self._v2_pipelines = kwargs.pop("pipelines", None)
+            self._v2_pipeline_factory = kwargs.pop("pipeline_factory", None)
+            self._v2_downloader_factory = kwargs.pop("downloader_factory", None)
+            self._v2_render_downloader_factory = kwargs.pop(
+                "render_downloader_factory", None
+            )
+            self._v2_receipt_store = kwargs.pop("receipt_store", None)
+            self._v2_item_dedup = kwargs.pop("item_dedup", None)
+            self._v2_queue_governance = kwargs.pop("queue_governance", None)
+            self._v2_custom_setting = kwargs.pop("custom_setting", None)
+            self._v2_parameters = kwargs.pop("parameters", None)
+            self._v2_strict_callbacks = bool(kwargs.pop("strict_callbacks", False))
+            self._v2_run_id = kwargs.pop("run_id", None)
+
+            merged_v2 = _merged_setting_dict(self, custom_setting=self._v2_custom_setting)
+            preview_cfg = build_runtime_config_from_spider(
+                self,
+                redis_key=self._v2_explicit_redis_key,
+                queue_backend=self._v2_queue_backend,
+                thread_count=self._v2_thread_count,
+                keep_alive=self._v2_keep_alive,
+                custom_setting=self._v2_custom_setting,
+                parameters=self._v2_parameters,
+                queue_governance=self._v2_queue_governance,
+            )
+            self._redis_key = preview_cfg.queue_id
+            self._thread_count = preview_cfg.thread_count
+            self._keep_alive = preview_cfg.keep_alive
+            self._auto_start_requests = (
+                bool(auto_start_requests)
+                if auto_start_requests is not None
+                else bool(merged_v2["SPIDER_AUTO_START_REQUESTS"])
+            )
+            self._begin_callback = begin_callback
+            self._end_callback = end_callback
+            return
+
         super(Spider, self).__init__(
             redis_key=redis_key,
             thread_count=thread_count,
@@ -173,40 +241,82 @@ class Spider(
 
             self._is_show_not_task = True
 
-    def run(self):
-        if not self.is_reach_next_spider_time():
-            return
-
+    def _prepare_parsers(self):
         if not self._parsers:  # 不是add_parser 模式
             self._parsers.append(self)
 
+    def _ensure_runtime_adapter(self):
+        if self._runtime_adapter is not None:
+            return self._runtime_adapter
+        from feapder.core.legacy_adapter import LegacySpiderAdapter
+
+        spider_overrides = {}
+        for base in reversed(self.__class__.__mro__):
+            base_cs = getattr(base, "__custom_setting__", None)
+            if isinstance(base_cs, dict):
+                spider_overrides.update(base_cs)
+        if self._v2_custom_setting:
+            spider_overrides.update(self._v2_custom_setting)
+
+        parsers = list(self._parsers) if self._parsers else [self]
+        primary = parsers[0]
+        extras = parsers[1:]
+        self._runtime_adapter = LegacySpiderAdapter(
+            primary,
+            spider_name=self.name,
+            redis_key=self._redis_key,
+            queue_backend=self._v2_queue_backend,
+            thread_count=self._thread_count,
+            keep_alive=self._keep_alive,
+            custom_setting=spider_overrides or None,
+            parameters=self._v2_parameters,
+            queue=self._v2_queue,
+            pipelines=self._v2_pipelines,
+            pipeline_factory=self._v2_pipeline_factory,
+            downloader_factory=self._v2_downloader_factory,
+            render_downloader_factory=self._v2_render_downloader_factory,
+            receipt_store=self._v2_receipt_store,
+            item_dedup=self._v2_item_dedup,
+            extra_parsers=extras,
+            strict_callbacks=self._v2_strict_callbacks,
+            queue_governance=self._v2_queue_governance,
+            run_id=self._v2_run_id,
+        )
+        return self._runtime_adapter
+
+    def run(self):
+        if getattr(self, "_use_runtime_v2", False):
+            if getattr(self, "_v2_stop_requested", False):
+                return
+            adapter = self._ensure_runtime_adapter()
+            if callable(self._begin_callback):
+                self._begin_callback()
+            try:
+                adapter.run_blocking(seed=bool(self._auto_start_requests))
+            finally:
+                if callable(self._end_callback):
+                    self._end_callback()
+            return
         try:
-            self._start()
-
-            while True:
-                try:
-                    if self._stop_spider or self.all_thread_is_done():
-                        if not self._is_notify_end:
-                            self.spider_end()  # 跑完一轮
-                            self._is_notify_end = True
-
-                        if self._stop_spider or not self._keep_alive:
-                            self._stop_all_thread()
-                            break
-
-                    else:
-                        self._is_notify_end = False
-
-                    self.check_task_status()
-                except Exception as e:
-                    log.exception(e)
-
-                self._stop_event.wait(1)  # 1秒钟检查一次爬虫状态
+            super(Spider, self).run()
         except BaseException:
-            self._stop_all_thread()
-            Request.render_downloader and Request.render_downloader.close_all()
-            metrics.close()
+            # Keep metrics import referenced cleanly in Spider module
             raise
+
+    def stop_spider(self):
+        if getattr(self, "_use_runtime_v2", False):
+            self._v2_stop_requested = True
+            if self._runtime_adapter is not None:
+                self._runtime_adapter.stop(graceful=True)
+            return
+        super(Spider, self).stop_spider()
+
+    @classmethod
+    def as_runtime_adapter(cls, **kwargs):
+        from feapder.core.legacy_adapter import LegacySpiderAdapter
+
+        kwargs.setdefault("queue_backend", "redis")
+        return LegacySpiderAdapter(cls, **kwargs)
 
     @classmethod
     def to_DebugSpider(cls, *args, **kwargs):
