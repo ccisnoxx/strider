@@ -382,8 +382,14 @@ class CurlCffiDownloader(Downloader):
         max_sessions: Optional[int] = None,
         session_factory: Optional[Callable[..., Any]] = None,
         curl_mime_cls: Optional[Any] = None,
+        use_global_setting: bool = True,
     ):
-        base_cfg = dict(getattr(setting, "CURL_CFFI", {}) or {})
+        self._use_global_setting = bool(use_global_setting)
+        base_cfg = (
+            dict(getattr(setting, "CURL_CFFI", {}) or {})
+            if self._use_global_setting
+            else {}
+        )
         if config:
             base_cfg.update(config)
 
@@ -529,12 +535,24 @@ class CurlCffiDownloader(Downloader):
         if has_ua:
             request.custom_ua = True
         elif not (profile and default_headers):
-            if getattr(request, "random_user_agent", True) and setting.RANDOM_HEADERS:
+            random_headers_enabled = self.config.get(
+                "random_headers",
+                setting.RANDOM_HEADERS if self._use_global_setting else True,
+            )
+            user_agent_type = self.config.get(
+                "user_agent_type",
+                setting.USER_AGENT_TYPE if self._use_global_setting else "chrome",
+            )
+            default_ua = self.config.get(
+                "default_useragent",
+                setting.DEFAULT_USERAGENT if self._use_global_setting else "",
+            )
+            if getattr(request, "random_user_agent", True) and random_headers_enabled:
                 headers["User-Agent"] = request.__class__.user_agent_pool.get(
-                    setting.USER_AGENT_TYPE
+                    user_agent_type
                 )
-            else:
-                headers["User-Agent"] = setting.DEFAULT_USERAGENT
+            elif default_ua:
+                headers["User-Agent"] = default_ua
 
         session_scope = getattr(request, "session_scope", None)
         account_id = getattr(request, "account_id", None)
@@ -592,8 +610,11 @@ class CurlCffiDownloader(Downloader):
         if proxy_auth is not None:
             session_kwargs["proxy_auth"] = proxy_auth
 
+        default_timeout = self.config.get(
+            "timeout", setting.REQUEST_TIMEOUT if self._use_global_setting else 22
+        )
         request_options: Dict[str, Any] = {
-            "timeout": req_kwargs.get("timeout", setting.REQUEST_TIMEOUT),
+            "timeout": req_kwargs.get("timeout", default_timeout),
             "allow_redirects": req_kwargs.get(
                 "allow_redirects", self.config.get("allow_redirects", True)
             ),

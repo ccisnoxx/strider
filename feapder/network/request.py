@@ -9,10 +9,13 @@ Created on 2018-07-25 11:49:08
 """
 
 import copy
+from dataclasses import dataclass
 import http.cookiejar as cookiejar
 import os
 import re
 import threading
+import time
+from typing import Optional, Tuple
 
 import feapder.setting as setting
 import feapder.utils.tools as tools
@@ -26,12 +29,31 @@ from feapder.core.serialization import (
 from feapder.db.redisdb import RedisDB
 from feapder.network import user_agent
 from feapder.network.downloader.base import Downloader, RenderDownloader
+from feapder.network.downloader.errors import ProxyUnavailable
 from feapder.network.proxy_pool import BaseProxyPool
 from feapder.network.response import Response
 from feapder.utils.log import log
+from feapder.utils.redact import redact_mapping, redact_url
+
+
+@dataclass(frozen=True)
+class FingerprintPolicy:
+    """Configurable request deduplication fingerprint policy."""
+
+    include_method: bool = True
+    include_body: bool = True
+    include_headers: Tuple[str, ...] = ()
+    include_cookies: bool = False
+    include_identity: Tuple[str, ...] = (
+        "account_id",
+        "region",
+        "session_scope",
+        "client_profile",
+    )
 
 
 class Request:
+    default_fingerprint_policy: FingerprintPolicy = FingerprintPolicy()
     user_agent_pool = user_agent
     proxies_pool: BaseProxyPool = None
 
@@ -104,6 +126,7 @@ class Request:
         "requests_kwargs",
         "custom_ua",
         "custom_proxies",
+        "fingerprint_policy",
     }
 
     def __init__(
@@ -197,12 +220,14 @@ class Request:
 
         self.custom_ua = False
         self.custom_proxies = False
+        if "fingerprint_policy" not in self.__dict__:
+            self.fingerprint_policy = None
 
     def __repr__(self):
         try:
-            return "<Request {}>".format(self.url)
+            return "<Request {}>".format(redact_url(self.url))
         except:
-            return "<Request {}>".format(str(self.to_dict)[:40])
+            return "<Request {}>".format(str(redact_mapping(self.to_dict))[:40])
 
     def __setattr__(self, key, value):
         """
@@ -304,14 +329,14 @@ class Request:
     def to_dict(self):
         request_dict = {}
 
-        self.callback = (
+        callback_val = (
             getattr(self.callback, "__name__")
             if callable(self.callback)
             else self.callback
         )
 
         if isinstance(self.download_midware, (tuple, list)):
-            self.download_midware = [
+            midware_val = [
                 getattr(download_midware, "__name__")
                 if callable(download_midware)
                 and download_midware.__class__.__name__ == "method"
@@ -319,7 +344,7 @@ class Request:
                 for download_midware in self.download_midware
             ]
         else:
-            self.download_midware = (
+            midware_val = (
                 getattr(self.download_midware, "__name__")
                 if callable(self.download_midware)
                 and self.download_midware.__class__.__name__ == "method"
@@ -327,6 +352,11 @@ class Request:
             )
 
         for key, value in self.__dict__.items():
+            if key == "callback":
+                value = callback_val
+            elif key == "download_midware":
+                value = midware_val
+
             if (
                 key in self.__class__._DEFAULT_KEY_VALUE_
                 and self.__class__._DEFAULT_KEY_VALUE_.get(key) == value
@@ -353,16 +383,22 @@ class Request:
             else self.callback
         )
 
-    def make_requests_kwargs(self, *, apply_transport_defaults: bool = True):
+    def make_requests_kwargs(
+        self,
+        *,
+        apply_transport_defaults: bool = True,
+        proxy_timeout=None,
+        stop_event=None,
+    ):
         """
         处理参数
         """
-        # 设置超时默认时间
-        self.requests_kwargs.setdefault(
-            "timeout", setting.REQUEST_TIMEOUT
-        )  # connect=22 read=22
-
         if apply_transport_defaults:
+            # 设置超时默认时间
+            self.requests_kwargs.setdefault(
+                "timeout", setting.REQUEST_TIMEOUT
+            )  # connect=22 read=22
+
             # 设置stream
             # 默认情况下，当你进行网络请求后，响应体会立即被下载。
             # stream=True是，调用Response.content 才会下载响应体，默认只返回header。
@@ -409,13 +445,38 @@ class Request:
             and setting.PROXY_ENABLE
             and setting.PROXY_EXTRACT_API
         ):
+            timeout_sec = (
+                float(proxy_timeout)
+                if proxy_timeout is not None
+                else float(getattr(setting, "PROXY_EXTRACT_TIMEOUT", 30.0))
+            )
+            retry_interval = max(
+                0.01, float(getattr(setting, "PROXY_RETRY_INTERVAL", 0.2))
+            )
+            deadline = time.monotonic() + max(0.0, timeout_sec)
+            backoff = min(0.05, retry_interval)
             while True:
+                if stop_event is not None and stop_event.is_set():
+                    raise ProxyUnavailable("Proxy acquisition cancelled by stop_event")
                 proxies = self._proxies_pool.get_proxy()
                 if proxies:
                     self.requests_kwargs.update(proxies=proxies)
                     break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise ProxyUnavailable(
+                        f"No proxy available within {timeout_sec:.2f}s"
+                    )
+                log.debug("暂无可用代理 ...")
+                wait_sec = min(backoff, remaining)
+                if stop_event is not None:
+                    if stop_event.wait(wait_sec):
+                        raise ProxyUnavailable(
+                            "Proxy acquisition cancelled by stop_event"
+                        )
                 else:
-                    log.debug("暂无可用代理 ...")
+                    time.sleep(wait_sec)
+                backoff = min(retry_interval, backoff * 2.0)
         else:
             self.custom_proxies = True
 
@@ -433,7 +494,7 @@ class Request:
             return self._session_downloader
         return self._downloader
 
-    def get_response(self, save_cached=False, downloader=None):
+    def get_response(self, save_cached=False, downloader=None, stop_event=None):
         """
         获取带有selector功能的response
         @param save_cached: 保存缓存 方便调试时不用每次都重新下载
@@ -444,7 +505,10 @@ class Request:
         manages_defaults = getattr(
             active_downloader, "manages_transport_defaults", False
         )
-        self.make_requests_kwargs(apply_transport_defaults=not manages_defaults)
+        self.make_requests_kwargs(
+            apply_transport_defaults=not manages_defaults,
+            stop_event=stop_event,
+        )
 
         log.debug(
             """
@@ -467,9 +531,9 @@ class Request:
                     )
                     or "parse",
                 ),
-                self.url,
+                redact_url(self.url),
                 self.method,
-                self.requests_kwargs,
+                redact_mapping(self.requests_kwargs),
             )
         )
 
@@ -544,22 +608,73 @@ class Request:
                 cookies = tools.get_cookies_from_str(cookie_str)
         return cookies
 
+    def compute_fingerprint(
+        self, policy: Optional[FingerprintPolicy] = None
+    ) -> str:
+        """Compute request deduplication fingerprint according to FingerprintPolicy."""
+        active_policy = (
+            policy
+            or self.__dict__.get("fingerprint_policy")
+            or self.__class__.default_fingerprint_policy
+        )
+        url = self.__dict__.get("url", "")
+        url = tools.canonicalize_url(url)
+        args = [url]
+
+        if active_policy.include_method:
+            method = self.__dict__.get("method")
+            if not method:
+                method = (
+                    "POST"
+                    if any(
+                        k in self.requests_kwargs
+                        for k in ("data", "json", "files", "multipart")
+                    )
+                    else "GET"
+                )
+            args.append(("method", str(method).upper()))
+
+        if self.requests_kwargs.get("params"):
+            args.append(("params", self.requests_kwargs.get("params")))
+
+        if active_policy.include_body:
+            for arg in ("data", "files", "multipart", "auth", "cert", "json"):
+                if self.requests_kwargs.get(arg):
+                    args.append((arg, self.requests_kwargs.get(arg)))
+
+        if active_policy.include_headers:
+            headers = self.get_headers() or {}
+            lower_map = {str(k).lower(): v for k, v in headers.items()}
+            selected_headers = []
+            for h_name in sorted(h.lower() for h in active_policy.include_headers):
+                if h_name in lower_map and lower_map[h_name] is not None:
+                    selected_headers.append((h_name, lower_map[h_name]))
+            if selected_headers:
+                args.append(("headers", selected_headers))
+
+        if active_policy.include_cookies:
+            cookies = self.get_cookies()
+            if cookies:
+                args.append(("cookies", sorted(cookies.items())))
+
+        if active_policy.include_identity:
+            identity_vals = []
+            for attr in sorted(active_policy.include_identity):
+                val = self.__dict__.get(attr)
+                if val is not None:
+                    identity_vals.append((attr, val))
+            if identity_vals:
+                args.append(("identity", identity_vals))
+
+        return tools.get_md5(*args)
+
     @property
     def fingerprint(self):
         """
         request唯一表识
         @return:
         """
-        url = self.__dict__.get("url", "")
-        # url 归一化
-        url = tools.canonicalize_url(url)
-        args = [url]
-
-        for arg in ["params", "data", "files", "auth", "cert", "json"]:
-            if self.requests_kwargs.get(arg):
-                args.append(self.requests_kwargs.get(arg))
-
-        return tools.get_md5(*args)
+        return self.compute_fingerprint()
 
     @property
     def _cache_db(self):
@@ -629,4 +744,7 @@ class Request:
     def copy(self):
         data = copy.deepcopy(self.to_dict)
         data.pop("request_id", None)
-        return self.__class__.from_dict(data)
+        copied = self.__class__.from_dict(data)
+        if self.__dict__.get("fingerprint_policy") is not None:
+            copied.fingerprint_policy = self.__dict__["fingerprint_policy"]
+        return copied

@@ -30,6 +30,7 @@ from feapder.network.item import Item
 from feapder.network.request import Request
 from feapder.utils import metrics
 from feapder.utils.log import log
+from feapder.utils.redact import redact_mapping
 
 
 class ParserControl(threading.Thread):
@@ -183,7 +184,7 @@ class ParserControl(threading.Thread):
         if setting.LOG_LEVEL != "DEBUG":
             return request
         try:
-            return tools.dumps_json(request.to_dict, indent=28)
+            return tools.dumps_json(redact_mapping(request.to_dict), indent=28)
         except Exception:
             return repr(request)
 

@@ -38,6 +38,12 @@ class ProxyError(TransportError):
     retryable = True
 
 
+class ProxyUnavailable(ProxyError):
+    """Raised when no proxy could be acquired before deadline or cancellation."""
+
+    retryable = True
+
+
 class TlsError(TransportError):
     retryable = False
 

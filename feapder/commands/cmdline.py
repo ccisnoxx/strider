@@ -15,10 +15,15 @@ import os
 
 from curl_cffi import requests as curl_requests
 
-from feapder.commands import create_builder
-from feapder.commands import retry
-from feapder.commands import shell
-from feapder.commands import zip
+
+def _ensure_project_cwd_in_sys_path() -> None:
+    """
+    Add the current Feapder project root to sys.path for CLI subcommands
+    (`feapder create` / `feapder retry`) without mutating sys.path on library import.
+    """
+    project_root = re.sub(r"([\\/]items$)|([\\/]spiders$)", "", os.getcwd())
+    if project_root and project_root not in sys.path:
+        sys.path.insert(0, project_root)
 
 HELP = """
 ███████╗███████╗ █████╗ ██████╗ ██████╗ ███████╗██████╗
@@ -94,14 +99,24 @@ def execute():
             check_new_version()
             return
 
+        _ensure_project_cwd_in_sys_path()
+
         command = args.pop(1)
         if command == "create":
+            from feapder.commands import create_builder
+
             create_builder.main()
         elif command == "shell":
+            from feapder.commands import shell
+
             shell.main()
         elif command == "zip":
+            from feapder.commands import zip
+
             zip.main()
         elif command == "retry":
+            from feapder.commands import retry
+
             retry.main()
         else:
             _print_commands()

@@ -21,6 +21,7 @@ from pymysql import err
 
 import feapder.setting as setting
 from feapder.utils.log import log
+from feapder.utils.redact import redact_sql
 from feapder.utils.tools import make_batch_sql, make_insert_sql, make_update_sql
 
 # 仅对明确的瞬时错误（连接中断、死锁、锁等待超时、临时网络错误等）重试
@@ -131,7 +132,7 @@ def auto_retry(func):
                         max_attempts,
                         type(exc).__name__,
                         exc,
-                        sql,
+                        redact_sql(sql),
                     )
                     raise
 

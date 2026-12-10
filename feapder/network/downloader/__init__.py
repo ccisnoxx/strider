@@ -7,6 +7,7 @@ from .errors import (
     InvalidRequestError,
     ProtocolError,
     ProxyError,
+    ProxyUnavailable,
     ReadTimeout,
     TlsError,
     TransportError,

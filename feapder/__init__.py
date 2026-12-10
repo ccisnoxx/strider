@@ -7,11 +7,6 @@ Created on 2020/4/21 10:41 PM
 @author: Boris
 @email: boris_liu@foxmail.com
 """
-import os
-import re
-import sys
-
-sys.path.insert(0, re.sub(r"([\\/]items$)|([\\/]spiders$)", "", os.getcwd()))
 
 __all__ = [
     "AirSpider",
@@ -22,6 +17,7 @@ __all__ = [
     "TaskParser",
     "BatchParser",
     "Request",
+    "FingerprintPolicy",
     "Response",
     "Item",
     "UpdateItem",
@@ -30,7 +26,7 @@ __all__ = [
 
 from feapder.core.spiders import AirSpider, Spider, TaskSpider, BatchSpider
 from feapder.core.base_parser import BaseParser, TaskParser, BatchParser
-from feapder.network.request import Request
+from feapder.network.request import FingerprintPolicy, Request
 from feapder.network.response import Response
 from feapder.network.item import Item, UpdateItem
 from feapder.utils.custom_argparse import ArgumentParser
