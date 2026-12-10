@@ -14,7 +14,9 @@ from feapder.queue.base import (
     QueueLimitError,
     QueueState,
     QueueStats,
+    TaskResult,
 )
+from feapder.queue.partitioned import PartitionedQueueBackend
 from feapder.queue.redis_lease import RedisLeaseQueue
 
 __all__ = [
@@ -22,6 +24,7 @@ __all__ = [
     "InMemoryLeaseQueue",
     "Lease",
     "LeaseRenewer",
+    "PartitionedQueueBackend",
     "QueueBackend",
     "QueueConnectionError",
     "QueueError",
@@ -31,4 +34,5 @@ __all__ = [
     "QueueState",
     "QueueStats",
     "RedisLeaseQueue",
+    "TaskResult",
 ]

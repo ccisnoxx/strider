@@ -8,6 +8,21 @@ import uuid
 
 import redis
 
+_REDIS_TRANSIENT_ERRORS = tuple(
+    exc
+    for name in (
+        "ConnectionError",
+        "TimeoutError",
+        "ClusterError",
+        "RedisClusterException",
+        "TryAgainError",
+        "ReadOnlyError",
+        "BusyLoadingError",
+    )
+    for exc in (getattr(redis.exceptions, name, None),)
+    if exc is not None
+) + (OSError,)
+
 from feapder.queue.base import (
     DeadLetterEntry,
     Lease,
@@ -15,10 +30,32 @@ from feapder.queue.base import (
     QueueConnectionError,
     QueueFullError,
     QueueGovernanceConfig,
+    QueueLimitError,
     QueueStats,
 )
 
 _LUA_DIR = Path(__file__).resolve().parent / "lua"
+
+_IS_COMPLETED_LUA = """
+if redis.replicate_commands then
+    pcall(redis.replicate_commands)
+end
+local score = redis.call("ZSCORE", KEYS[1], ARGV[1])
+if not score then
+    return 0
+end
+local ttl = tonumber(ARGV[2]) or 0
+if ttl <= 0 then
+    return 0
+end
+local t = redis.call("TIME")
+local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
+if (now - tonumber(score)) >= ttl then
+    redis.call("ZREM", KEYS[1], ARGV[1])
+    return 0
+end
+return 1
+"""
 
 
 def _load_lua(name: str) -> str:
@@ -53,6 +90,7 @@ class RedisLeaseQueue(QueueBackend):
         socket_connect_timeout: float = 5.0,
         clock: Optional[Callable[[], float]] = None,
         governance: Optional[QueueGovernanceConfig] = None,
+        field_encryptor: Optional[Any] = None,
     ):
         """
         Note: All lease timestamps and delayed schedules are computed strictly using
@@ -66,6 +104,7 @@ class RedisLeaseQueue(QueueBackend):
 
         self.queue_id = queue_id
         self.governance = governance or QueueGovernanceConfig()
+        self.field_encryptor = field_encryptor
         self._deprecated_clock = clock
         self._owns_client = redis_client is None
 
@@ -91,6 +130,7 @@ class RedisLeaseQueue(QueueBackend):
 
         # Single hash tag `{queue_id}` keeps all keys on the same Redis Cluster hash slot
         prefix = f"fq:{{{queue_id}}}"
+        self._prefix = prefix
         self.key_ready = f"{prefix}:ready"
         self.key_delayed = f"{prefix}:delayed"
         self.key_processing = f"{prefix}:processing"
@@ -100,8 +140,12 @@ class RedisLeaseQueue(QueueBackend):
         self.key_dead = f"{prefix}:dead"
         self.key_fence = f"{prefix}:fence"
         self.key_progress = f"{prefix}:progress"
+        self.key_completed = f"{prefix}:completed"
 
         self._script_enqueue = self._redis.register_script(_load_lua("enqueue.lua"))
+        self._script_enqueue_child = self._redis.register_script(
+            _load_lua("enqueue_child.lua")
+        )
         self._script_claim = self._redis.register_script(_load_lua("claim.lua"))
         self._script_renew = self._redis.register_script(_load_lua("renew.lua"))
         self._script_ack = self._redis.register_script(_load_lua("ack.lua"))
@@ -111,22 +155,99 @@ class RedisLeaseQueue(QueueBackend):
         self._script_update_progress = self._redis.register_script(
             _load_lua("update_progress.lua")
         )
+        self._script_task_result = self._redis.register_script(
+            _load_lua("task_result.lua")
+        )
         self._script_dead_letter_admin = self._redis.register_script(
             _load_lua("dead_letter_admin.lua")
         )
+        self._script_is_completed = self._redis.register_script(_IS_COMPLETED_LUA)
+
+    def _key_progress_children(self, request_id: str) -> str:
+        return f"{self._prefix}:progress:children:{request_id}"
+
+    def _key_progress_sinks(self, request_id: str) -> str:
+        return f"{self._prefix}:progress:sinks:{request_id}"
+
+    def _key_progress_result(self, request_id: str) -> str:
+        return f"{self._prefix}:progress:result:{request_id}"
+
+    def _tombstone_ttl_arg(self) -> float:
+        ttl = self.governance.completed_tombstone_ttl_seconds
+        return float(ttl) if (ttl is not None and ttl > 0) else 0.0
+
+    def _dead_letter_ttl_arg(self) -> float:
+        ttl = self.governance.dead_letter_ttl_seconds
+        return float(ttl) if (ttl is not None and ttl > 0) else 0.0
+
+    def _progress_ttl_arg(self) -> float:
+        ttl = self.governance.progress_ttl_seconds
+        return float(ttl) if (ttl is not None and ttl > 0) else 0.0
 
     def _call_redis(self, fn, *args, **kwargs):
         try:
             return fn(*args, **kwargs)
-        except (
-            redis.exceptions.ConnectionError,
-            redis.exceptions.TimeoutError,
-            redis.exceptions.ClusterError,
-            OSError,
-        ) as exc:
+        except _REDIS_TRANSIENT_ERRORS as exc:
             raise QueueConnectionError(
                 f"Redis Queue V2 error on {self.queue_id!r}: {exc}"
             ) from exc
+
+    def _server_time(self) -> float:
+        raw_t = self._call_redis(self._redis.time)
+        if isinstance(raw_t, dict):
+            raw_t = next(iter(raw_t.values()))
+        sec, usec = raw_t
+        return float(sec) + float(usec) / 1_000_000.0
+
+    def verify_lease(self, request_id: str, lease_token: str) -> bool:
+        self._validate_identifier(request_id, "request_id")
+        if not lease_token:
+            return False
+
+        def _check():
+            pipe = self._redis.pipeline(transaction=False)
+            pipe.zscore(self.key_processing, request_id)
+            pipe.hget(self.key_lease, request_id)
+            return pipe.execute()
+
+        proc_score, lease_raw = self._call_redis(_check)
+        if proc_score is None or not lease_raw:
+            return False
+        try:
+            lease_data = json.loads(_to_str(lease_raw))
+        except (ValueError, TypeError):
+            return False
+        return isinstance(lease_data, dict) and lease_data.get("lease_token") == lease_token
+
+    def is_active_or_dead(self, request_id: str) -> bool:
+        self._validate_identifier(request_id, "request_id")
+
+        def _check():
+            pipe = self._redis.pipeline(transaction=False)
+            pipe.zscore(self.key_ready, request_id)
+            pipe.zscore(self.key_delayed, request_id)
+            pipe.zscore(self.key_processing, request_id)
+            pipe.zscore(self.key_dead, request_id)
+            return pipe.execute()
+
+        scores = self._call_redis(_check)
+        return any(score is not None for score in (scores or ()))
+
+    def has_dead_letter(self, request_id: str) -> bool:
+        self._validate_identifier(request_id, "request_id")
+        return self._call_redis(self._redis.zscore, self.key_dead, request_id) is not None
+
+    def is_completed(self, request_id: str) -> bool:
+        self._validate_identifier(request_id, "request_id")
+        ttl = self._tombstone_ttl_arg()
+        if ttl <= 0:
+            return False
+        res = self._call_redis(
+            self._script_is_completed,
+            keys=[self.key_completed],
+            args=[request_id, ttl],
+        )
+        return int(res) == 1
 
     def enqueue(
         self,
@@ -137,8 +258,11 @@ class RedisLeaseQueue(QueueBackend):
         delay_seconds: float = 0.0,
         max_retries: int = 3,
     ) -> bool:
+        self._validate_identifier(request_id, "request_id")
         self._validate_payload_size(payload_json)
+        validated_priority = self._validate_priority(priority)
         validated_delay = self._validate_delay_seconds(delay_seconds)
+        validated_retries = self._validate_max_retries(max_retries)
         max_q = int(self.governance.max_queue_size or 0)
         res = self._call_redis(
             self._script_enqueue,
@@ -148,14 +272,17 @@ class RedisLeaseQueue(QueueBackend):
                 self.key_payload,
                 self.key_meta,
                 self.key_processing,
+                self.key_completed,
+                self.key_dead,
             ],
             args=[
                 request_id,
                 payload_json,
-                int(priority),
+                validated_priority,
                 validated_delay,
-                int(max_retries),
+                validated_retries,
                 max_q,
+                self._tombstone_ttl_arg(),
             ],
         )
         code = int(res)
@@ -165,6 +292,63 @@ class RedisLeaseQueue(QueueBackend):
             )
         return code == 1
 
+    def enqueue_child_with_progress(
+        self,
+        parent_request_id: str,
+        child_request_id: str,
+        child_payload_json: str,
+        *,
+        lease_token: Optional[str] = None,
+        priority: int = 300,
+        delay_seconds: float = 0.0,
+        max_retries: int = 3,
+    ) -> int:
+        self._validate_identifier(parent_request_id, "parent_request_id")
+        self._validate_identifier(child_request_id, "child_request_id")
+        self._validate_payload_size(child_payload_json)
+        validated_priority = self._validate_priority(priority)
+        validated_delay = self._validate_delay_seconds(delay_seconds)
+        validated_retries = self._validate_max_retries(max_retries)
+        max_q = int(self.governance.max_queue_size or 0)
+        max_children = int(self.governance.max_children_per_task or 0)
+        res = self._call_redis(
+            self._script_enqueue_child,
+            keys=[
+                self.key_ready,
+                self.key_delayed,
+                self.key_payload,
+                self.key_meta,
+                self.key_processing,
+                self.key_completed,
+                self.key_dead,
+                self.key_lease,
+                self._key_progress_children(parent_request_id),
+            ],
+            args=[
+                parent_request_id,
+                lease_token or "",
+                child_request_id,
+                child_payload_json,
+                validated_priority,
+                validated_delay,
+                validated_retries,
+                max_q,
+                max_children,
+                self._tombstone_ttl_arg(),
+                self._progress_ttl_arg(),
+            ],
+        )
+        code = int(res)
+        if code == -1:
+            raise QueueFullError(
+                f"Redis queue {self.queue_id!r} backlog reached max_queue_size={max_q}"
+            )
+        if code == -2:
+            raise QueueLimitError(
+                f"Parent task {parent_request_id!r} exceeded max_children_per_task={max_children}"
+            )
+        return code
+
     def claim(
         self,
         worker_id: str,
@@ -172,7 +356,12 @@ class RedisLeaseQueue(QueueBackend):
         lease_seconds: float = 60.0,
         count: int = 1,
     ) -> List[Lease]:
-        if count <= 0:
+        self._validate_identifier(worker_id, "worker_id")
+        validated_lease = self._validate_lease_seconds(lease_seconds)
+        validated_count = self._validate_count(
+            count, max_limit=self.governance.max_claim_count, field_name="count"
+        )
+        if validated_count <= 0:
             return []
         token_prefix = uuid.uuid4().hex
         raw_items = self._call_redis(
@@ -186,7 +375,7 @@ class RedisLeaseQueue(QueueBackend):
                 self.key_meta,
                 self.key_fence,
             ],
-            args=[worker_id, float(lease_seconds), int(count), token_prefix],
+            args=[worker_id, validated_lease, validated_count, token_prefix],
         )
         leases: List[Lease] = []
         for entry in raw_items or []:
@@ -215,14 +404,17 @@ class RedisLeaseQueue(QueueBackend):
         *,
         lease_seconds: float = 60.0,
     ) -> bool:
+        self._validate_identifier(request_id, "request_id")
+        validated_lease = self._validate_lease_seconds(lease_seconds)
         res = self._call_redis(
             self._script_renew,
             keys=[self.key_processing, self.key_lease],
-            args=[request_id, lease_token, float(lease_seconds)],
+            args=[request_id, lease_token, validated_lease],
         )
         return int(res) == 1
 
     def ack(self, request_id: str, lease_token: str) -> bool:
+        self._validate_identifier(request_id, "request_id")
         res = self._call_redis(
             self._script_ack,
             keys=[
@@ -230,9 +422,21 @@ class RedisLeaseQueue(QueueBackend):
                 self.key_lease,
                 self.key_payload,
                 self.key_meta,
-                self.key_progress,
+                self._key_progress_children(request_id),
+                self._key_progress_sinks(request_id),
+                self._key_progress_result(request_id),
+                self.key_completed,
+                self.key_ready,
+                self.key_delayed,
+                self.key_dead,
             ],
-            args=[request_id, lease_token],
+            args=[
+                request_id,
+                lease_token,
+                self._tombstone_ttl_arg(),
+                int(self.governance.max_completed_tombstones or 0),
+                self._dead_letter_ttl_arg(),
+            ],
         )
         return int(res) == 1
 
@@ -245,6 +449,7 @@ class RedisLeaseQueue(QueueBackend):
         error: str = "",
         force_dead: bool = False,
     ) -> int:
+        self._validate_identifier(request_id, "request_id")
         validated_delay = self._validate_delay_seconds(delay_seconds)
         safe_error = self._truncate_error(error)
         res = self._call_redis(
@@ -256,6 +461,7 @@ class RedisLeaseQueue(QueueBackend):
                 self.key_lease,
                 self.key_meta,
                 self.key_dead,
+                self.key_payload,
             ],
             args=[
                 request_id,
@@ -263,6 +469,7 @@ class RedisLeaseQueue(QueueBackend):
                 validated_delay,
                 safe_error,
                 "1" if force_dead else "0",
+                self._dead_letter_ttl_arg(),
             ],
         )
         return int(res)
@@ -273,7 +480,11 @@ class RedisLeaseQueue(QueueBackend):
         retry_delay_seconds: float = 0.0,
         limit: int = 100,
     ) -> Tuple[int, int]:
-        if int(limit) <= 0:
+        validated_delay = self._validate_delay_seconds(retry_delay_seconds)
+        validated_limit = self._validate_count(
+            limit, max_limit=self.governance.max_reap_limit, field_name="limit"
+        )
+        if validated_limit <= 0:
             return 0, 0
         res = self._call_redis(
             self._script_reap,
@@ -284,8 +495,9 @@ class RedisLeaseQueue(QueueBackend):
                 self.key_lease,
                 self.key_meta,
                 self.key_dead,
+                self.key_payload,
             ],
-            args=[max(0.0, float(retry_delay_seconds)), int(limit)],
+            args=[validated_delay, validated_limit, self._dead_letter_ttl_arg()],
         )
         return int(res[0]), int(res[1])
 
@@ -303,10 +515,13 @@ class RedisLeaseQueue(QueueBackend):
         )
 
     def get_dead_letters(self, limit: int = 100) -> List[DeadLetterEntry]:
-        if int(limit) <= 0:
+        validated_limit = self._validate_count(
+            limit, max_limit=self.governance.max_reap_limit, field_name="limit"
+        )
+        if validated_limit <= 0:
             return []
         items = self._call_redis(
-            self._redis.zrange, self.key_dead, 0, int(limit) - 1, withscores=True
+            self._redis.zrange, self.key_dead, 0, validated_limit - 1, withscores=True
         )
         entries: List[DeadLetterEntry] = []
         for raw_id, failed_at in items or []:
@@ -326,15 +541,18 @@ class RedisLeaseQueue(QueueBackend):
         return entries
 
     def get_task_progress(self, request_id: str) -> Dict[str, List[str]]:
-        raw = self._call_redis(self._redis.hget, self.key_progress, request_id)
-        if not raw:
-            return {"children": [], "pipelines": []}
-        parsed = json.loads(_to_str(raw))
-        children = parsed.get("children")
-        pipelines = parsed.get("pipelines")
+        self._validate_identifier(request_id, "request_id")
+
+        def _fetch():
+            pipe = self._redis.pipeline(transaction=False)
+            pipe.smembers(self._key_progress_children(request_id))
+            pipe.smembers(self._key_progress_sinks(request_id))
+            return pipe.execute()
+
+        raw_children, raw_sinks = self._call_redis(_fetch)
         return {
-            "children": list(children) if isinstance(children, list) else [],
-            "pipelines": list(pipelines) if isinstance(pipelines, list) else [],
+            "children": sorted(_to_str(v) for v in (raw_children or ())),
+            "pipelines": sorted(_to_str(v) for v in (raw_sinks or ())),
         }
 
     def record_child_enqueued(
@@ -344,17 +562,26 @@ class RedisLeaseQueue(QueueBackend):
         *,
         lease_token: Optional[str] = None,
     ) -> bool:
+        self._validate_identifier(parent_request_id, "parent_request_id")
+        self._validate_identifier(child_request_id, "child_request_id")
+        max_entries = int(self.governance.max_children_per_task or 0)
         res = self._call_redis(
             self._script_update_progress,
-            keys=[self.key_lease, self.key_progress],
+            keys=[self.key_lease, self._key_progress_children(parent_request_id)],
             args=[
                 parent_request_id,
                 lease_token or "",
-                "children",
                 child_request_id,
+                max_entries,
+                self._progress_ttl_arg(),
             ],
         )
-        return int(res) == 1
+        code = int(res)
+        if code == -1:
+            raise QueueLimitError(
+                f"Task progress children for {parent_request_id!r} exceeded limit {max_entries}"
+            )
+        return code == 1
 
     def record_pipeline_committed(
         self,
@@ -363,12 +590,88 @@ class RedisLeaseQueue(QueueBackend):
         *,
         lease_token: Optional[str] = None,
     ) -> bool:
+        self._validate_identifier(request_id, "request_id")
+        if not isinstance(pipeline_id, str) or not pipeline_id:
+            raise QueueLimitError("pipeline_id must be a non-empty string")
+        max_entries = int(self.governance.max_pipeline_receipts_per_task or 0)
         res = self._call_redis(
             self._script_update_progress,
-            keys=[self.key_lease, self.key_progress],
-            args=[request_id, lease_token or "", "pipelines", pipeline_id],
+            keys=[self.key_lease, self._key_progress_sinks(request_id)],
+            args=[
+                request_id,
+                lease_token or "",
+                pipeline_id,
+                max_entries,
+                self._progress_ttl_arg(),
+            ],
         )
-        return int(res) == 1
+        code = int(res)
+        if code == -1:
+            raise QueueLimitError(
+                f"Task progress pipelines for {request_id!r} exceeded limit {max_entries}"
+            )
+        return code == 1
+
+    def get_task_result(self, request_id: str) -> Optional[str]:
+        self._validate_identifier(request_id, "request_id")
+        raw = self._call_redis(self._redis.get, self._key_progress_result(request_id))
+        if raw is None:
+            return None
+        return _to_str(raw)
+
+    def save_task_result(
+        self,
+        request_id: str,
+        result_json: str,
+        *,
+        lease_token: Optional[str] = None,
+        overwrite: bool = False,
+    ) -> Tuple[str, Optional[str]]:
+        self._validate_identifier(request_id, "request_id")
+        self._validate_progress_bytes(result_json)
+        res = self._call_redis(
+            self._script_task_result,
+            keys=[
+                self.key_lease,
+                self._key_progress_result(request_id),
+                self._key_progress_sinks(request_id),
+            ],
+            args=[
+                "save",
+                request_id,
+                lease_token or "",
+                result_json,
+                "1" if overwrite else "0",
+                self._progress_ttl_arg(),
+            ],
+        )
+        status = _to_str(res[0]) if res else "stale"
+        raw_val = (
+            _to_str(res[1])
+            if (res and len(res) > 1 and res[1] is not None)
+            else ""
+        )
+        val = raw_val if raw_val != "" else None
+        return status, val
+
+    def reset_task_progress(
+        self,
+        request_id: str,
+        *,
+        lease_token: Optional[str] = None,
+    ) -> bool:
+        self._validate_identifier(request_id, "request_id")
+        res = self._call_redis(
+            self._script_task_result,
+            keys=[
+                self.key_lease,
+                self._key_progress_result(request_id),
+                self._key_progress_sinks(request_id),
+            ],
+            args=["reset", request_id, lease_token or ""],
+        )
+        status = _to_str(res[0]) if res else "stale"
+        return status == "reset"
 
     def replay_dead_letter(
         self,
@@ -377,7 +680,9 @@ class RedisLeaseQueue(QueueBackend):
         reset_attempts: bool = True,
         delay_seconds: float = 0.0,
     ) -> bool:
+        self._validate_identifier(request_id, "request_id")
         delay = self._validate_delay_seconds(delay_seconds)
+        max_q = int(self.governance.max_queue_size or 0)
         res = self._call_redis(
             self._script_dead_letter_admin,
             keys=[
@@ -386,18 +691,29 @@ class RedisLeaseQueue(QueueBackend):
                 self.key_payload,
                 self.key_meta,
                 self.key_dead,
-                self.key_progress,
+                self.key_processing,
+                self._key_progress_children(request_id),
+                self._key_progress_sinks(request_id),
+                self._key_progress_result(request_id),
             ],
             args=[
                 "replay",
                 request_id,
                 "1" if reset_attempts else "0",
                 delay,
+                max_q,
+                self._dead_letter_ttl_arg(),
             ],
         )
-        return int(res) == 1
+        code = int(res)
+        if code == -1:
+            raise QueueFullError(
+                f"Redis queue {self.queue_id!r} backlog reached max_queue_size={max_q}"
+            )
+        return code == 1
 
     def delete_dead_letter(self, request_id: str) -> bool:
+        self._validate_identifier(request_id, "request_id")
         res = self._call_redis(
             self._script_dead_letter_admin,
             keys=[
@@ -406,9 +722,12 @@ class RedisLeaseQueue(QueueBackend):
                 self.key_payload,
                 self.key_meta,
                 self.key_dead,
-                self.key_progress,
+                self.key_processing,
+                self._key_progress_children(request_id),
+                self._key_progress_sinks(request_id),
+                self._key_progress_result(request_id),
             ],
-            args=["delete", request_id, "0", 0.0],
+            args=["delete", request_id, "0", 0.0, 0, 0.0],
         )
         return int(res) == 1
 
@@ -418,16 +737,20 @@ class RedisLeaseQueue(QueueBackend):
         *,
         limit: int = 500,
     ) -> int:
-        if int(limit) <= 0:
+        validated_limit = self._validate_count(
+            limit, max_limit=self.governance.max_reap_limit, field_name="limit"
+        )
+        if validated_limit <= 0:
             return 0
-        ttl = (
+        raw_ttl = (
             max_age_seconds
             if max_age_seconds is not None
             else self.governance.dead_letter_ttl_seconds
         )
+        ttl = self._validate_ttl_seconds(raw_ttl, field_name="max_age_seconds")
         if ttl is None:
             return 0
-        res = self._call_redis(
+        purged_ids = self._call_redis(
             self._script_dead_letter_admin,
             keys=[
                 self.key_ready,
@@ -435,11 +758,11 @@ class RedisLeaseQueue(QueueBackend):
                 self.key_payload,
                 self.key_meta,
                 self.key_dead,
-                self.key_progress,
+                self.key_processing,
             ],
-            args=["purge_expired", max(0.0, float(ttl)), int(limit)],
+            args=["purge_expired", ttl, validated_limit, self._prefix],
         )
-        return int(res)
+        return len(purged_ids) if purged_ids else 0
 
     def close(self) -> None:
         if self._owns_client and self._redis is not None:

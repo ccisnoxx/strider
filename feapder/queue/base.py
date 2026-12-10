@@ -2,12 +2,13 @@
 """Queue V2 abstractions: Lease state machine, LeaseRenewer, and InMemoryLeaseQueue."""
 
 from abc import ABC, abstractmethod
+from collections import OrderedDict
 from dataclasses import dataclass
 from enum import Enum
 import math
 import threading
 import time
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 import uuid
 
 from feapder.core.serialization import (
@@ -17,6 +18,7 @@ from feapder.core.serialization import (
     serialize_request_v2,
 )
 from feapder.utils.log import log
+from feapder.utils.redact import QueueFieldEncryptor, redact_exception, redact_text
 
 
 class QueueError(RuntimeError):
@@ -44,6 +46,49 @@ class QueueGovernanceConfig:
     max_queue_size: Optional[int] = None
     max_delay_seconds: float = 86400.0 * 7  # 7 days
     dead_letter_ttl_seconds: Optional[float] = None
+    max_lease_seconds: float = 86400.0  # 24 hours
+    max_claim_count: int = 1000
+    max_reap_limit: int = 1000
+    max_id_length: int = 256
+    max_children_per_task: int = 10_000
+    max_pipeline_receipts_per_task: int = 10_000
+    max_progress_bytes: int = 512 * 1024  # 512 KiB
+    progress_ttl_seconds: float = 86400.0 * 7  # 7 days
+    completed_tombstone_ttl_seconds: Optional[float] = 86400.0  # 24 hours
+    max_completed_tombstones: int = 100_000
+
+
+@dataclass(frozen=True)
+class TaskResult:
+    """Immutable persisted parse output snapshot shared across all downstream sinks."""
+
+    result_id: str
+    request_id: str
+    payload_digest: str
+    children: Tuple[Dict[str, Any], ...] = ()
+    item_events: Tuple[Dict[str, Any], ...] = ()
+    replayable: bool = True
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "result_id": self.result_id,
+            "request_id": self.request_id,
+            "payload_digest": self.payload_digest,
+            "children": list(self.children),
+            "item_events": list(self.item_events),
+            "replayable": self.replayable,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "TaskResult":
+        return cls(
+            result_id=str(data["result_id"]),
+            request_id=str(data["request_id"]),
+            payload_digest=str(data["payload_digest"]),
+            children=tuple(data.get("children") or ()),
+            item_events=tuple(data.get("item_events") or ()),
+            replayable=bool(data.get("replayable", False)),
+        )
 
 
 class QueueState(str, Enum):
@@ -93,8 +138,25 @@ class QueueBackend(ABC):
     """Abstract interface for Queue V2 backends with atomic lease token semantics."""
 
     governance: QueueGovernanceConfig = QueueGovernanceConfig()
+    field_encryptor: Optional[QueueFieldEncryptor] = None
+
+    def _validate_identifier(self, value: str, field_name: str) -> str:
+        if not isinstance(value, str) or not value:
+            raise QueueLimitError(f"{field_name} must be a non-empty string")
+        max_len = self.governance.max_id_length
+        if max_len and max_len > 0 and len(value) > max_len:
+            raise QueueLimitError(
+                f"{field_name} length {len(value)} exceeds max_id_length={max_len}"
+            )
+        if any(ch in value for ch in ("\r", "\n", "\x00")):
+            raise QueueLimitError(f"{field_name} must not contain control characters")
+        return value
 
     def _validate_payload_size(self, payload_json: str) -> None:
+        if not isinstance(payload_json, str):
+            raise QueueLimitError(
+                f"payload_json must be str, got {type(payload_json).__name__}"
+            )
         max_bytes = self.governance.max_payload_bytes
         if max_bytes and max_bytes > 0:
             size = len(payload_json.encode("utf-8"))
@@ -103,12 +165,30 @@ class QueueBackend(ABC):
                     f"Queue payload size {size} bytes exceeds limit {max_bytes} bytes"
                 )
 
+    def _validate_progress_bytes(self, raw_json: str) -> None:
+        if not isinstance(raw_json, str):
+            raise QueueLimitError(
+                f"TaskResult payload must be str, got {type(raw_json).__name__}"
+            )
+        max_bytes = self.governance.max_progress_bytes
+        if max_bytes and max_bytes > 0:
+            size = len(raw_json.encode("utf-8"))
+            if size > max_bytes:
+                raise QueueLimitError(
+                    f"TaskResult progress size {size} bytes exceeds max_progress_bytes={max_bytes}"
+                )
+
     def _validate_delay_seconds(self, delay_seconds: float) -> float:
-        val = float(delay_seconds)
+        if isinstance(delay_seconds, bool):
+            raise QueueLimitError(f"Boolean delay_seconds is not allowed: {delay_seconds!r}")
+        try:
+            val = float(delay_seconds)
+        except (TypeError, ValueError) as exc:
+            raise QueueLimitError(f"Invalid delay_seconds: {delay_seconds!r}") from exc
         if not math.isfinite(val):
             raise QueueLimitError(f"Non-finite delay_seconds is not allowed: {delay_seconds!r}")
         if val < 0:
-            val = 0.0
+            raise QueueLimitError(f"Negative delay_seconds is not allowed: {delay_seconds!r}")
         max_delay = self.governance.max_delay_seconds
         if max_delay is not None and val > max_delay:
             raise QueueLimitError(
@@ -116,12 +196,88 @@ class QueueBackend(ABC):
             )
         return val
 
+    def _validate_lease_seconds(self, lease_seconds: float) -> float:
+        if isinstance(lease_seconds, bool):
+            raise QueueLimitError(f"Boolean lease_seconds is not allowed: {lease_seconds!r}")
+        try:
+            val = float(lease_seconds)
+        except (TypeError, ValueError) as exc:
+            raise QueueLimitError(f"Invalid lease_seconds: {lease_seconds!r}") from exc
+        if not math.isfinite(val) or val <= 0:
+            raise QueueLimitError(
+                f"lease_seconds must be a positive finite number, got {lease_seconds!r}"
+            )
+        max_lease = self.governance.max_lease_seconds
+        if max_lease is not None and max_lease > 0 and val > max_lease:
+            raise QueueLimitError(
+                f"lease_seconds={val} exceeds max_lease_seconds={max_lease}"
+            )
+        return val
+
+    def _validate_priority(self, priority: Any) -> int:
+        if isinstance(priority, bool):
+            raise QueueLimitError(f"Boolean priority is not allowed: {priority!r}")
+        if isinstance(priority, float):
+            if not math.isfinite(priority):
+                raise QueueLimitError(f"Non-finite priority is not allowed: {priority!r}")
+            return int(priority)
+        if isinstance(priority, int):
+            return priority
+        try:
+            fval = float(priority)
+        except (TypeError, ValueError) as exc:
+            raise QueueLimitError(f"Invalid priority: {priority!r}") from exc
+        if not math.isfinite(fval):
+            raise QueueLimitError(f"Non-finite priority is not allowed: {priority!r}")
+        return int(fval)
+
+    def _validate_max_retries(self, max_retries: Any) -> int:
+        if isinstance(max_retries, bool) or not isinstance(max_retries, int):
+            raise QueueLimitError(
+                f"max_retries must be a non-negative integer, got {max_retries!r}"
+            )
+        if max_retries < 0:
+            raise QueueLimitError(
+                f"max_retries must be >= 0, got {max_retries!r}"
+            )
+        return max_retries
+
+    def _validate_count(
+        self, count: Any, *, max_limit: Optional[int], field_name: str = "count"
+    ) -> int:
+        if isinstance(count, bool) or not isinstance(count, int):
+            raise QueueLimitError(f"{field_name} must be an integer, got {count!r}")
+        if count <= 0:
+            return 0
+        if max_limit is not None and max_limit > 0 and count > max_limit:
+            raise QueueLimitError(
+                f"{field_name}={count} exceeds maximum allowed {max_limit}"
+            )
+        return count
+
+    def _validate_ttl_seconds(
+        self, ttl: Optional[float], *, field_name: str = "max_age_seconds"
+    ) -> Optional[float]:
+        if ttl is None:
+            return None
+        if isinstance(ttl, bool):
+            raise QueueLimitError(f"Boolean {field_name} is not allowed: {ttl!r}")
+        try:
+            val = float(ttl)
+        except (TypeError, ValueError) as exc:
+            raise QueueLimitError(f"Invalid {field_name}: {ttl!r}") from exc
+        if not math.isfinite(val) or val < 0:
+            raise QueueLimitError(
+                f"{field_name} must be a non-negative finite number, got {ttl!r}"
+            )
+        return val
+
     def _truncate_error(self, error: str) -> str:
         text = str(error or "")
+        if not text:
+            return ""
         limit = self.governance.max_error_length
-        if limit and limit > 0 and len(text) > limit:
-            return text[:limit] + "...(truncated)"
-        return text
+        return redact_text(text, max_len=limit if (limit and limit > 0) else 0)
 
     @abstractmethod
     def enqueue(
@@ -215,8 +371,122 @@ class QueueBackend(ABC):
         *,
         lease_token: Optional[str] = None,
     ) -> bool:
-        """Record that a specific pipeline has committed for a task."""
+        """Record that a specific pipeline/chunk has committed for a task."""
         return True
+
+    def verify_lease(self, request_id: str, lease_token: str) -> bool:
+        """Return True iff `lease_token` currently owns an active lease for `request_id`."""
+        return bool(lease_token)
+
+    def is_active_or_dead(self, request_id: str) -> bool:
+        """Return True iff `request_id` currently exists in ready/delayed/processing/dead."""
+        return False
+
+    def has_dead_letter(self, request_id: str) -> bool:
+        """Return True iff `request_id` currently exists in dead letters."""
+        return False
+
+    def enqueue_child_with_progress(
+        self,
+        parent_request_id: str,
+        child_request_id: str,
+        child_payload_json: str,
+        *,
+        lease_token: Optional[str] = None,
+        priority: int = 300,
+        delay_seconds: float = 0.0,
+        max_retries: int = 3,
+    ) -> int:
+        """
+        Atomically verify parent lease, enqueue child request, and record child in parent progress.
+        Returns: 1 = enqueued & recorded, 2 = idempotent skip (already recorded/active/completed),
+                 0 = parent lease stale.
+        """
+        if lease_token and not self.verify_lease(parent_request_id, lease_token):
+            return 0
+        inserted = self.enqueue(
+            child_request_id,
+            child_payload_json,
+            priority=priority,
+            delay_seconds=delay_seconds,
+            max_retries=max_retries,
+        )
+        ok = self.record_child_enqueued(
+            parent_request_id, child_request_id, lease_token=lease_token
+        )
+        if not ok:
+            return 0
+        return 1 if inserted else 2
+
+    def enqueue_child_request(
+        self,
+        parent_request_id: str,
+        child_request,
+        *,
+        child_request_id: Optional[str] = None,
+        run_id: Optional[str] = None,
+        lease_token: Optional[str] = None,
+        delay_seconds: float = 0.0,
+        max_retries: int = 3,
+    ) -> Tuple[str, int]:
+        child_id = (
+            child_request_id
+            or getattr(child_request, "request_id", None)
+            or f"req_{uuid.uuid4().hex}"
+        )
+        if getattr(child_request, "request_id", None) != child_id:
+            try:
+                child_request.request_id = child_id
+            except Exception:
+                pass
+        payload = serialize_request_v2(
+            child_request,
+            request_id=child_id,
+            run_id=run_id,
+            field_encryptor=self.field_encryptor,
+        )
+        status = self.enqueue_child_with_progress(
+            parent_request_id,
+            child_id,
+            payload,
+            lease_token=lease_token,
+            priority=self._validate_priority(getattr(child_request, "priority", 300)),
+            delay_seconds=delay_seconds,
+            max_retries=max_retries,
+        )
+        return child_id, status
+
+    def get_task_result(self, request_id: str) -> Optional[str]:
+        """Return persisted immutable TaskResult JSON for `request_id`, if any."""
+        return None
+
+    def save_task_result(
+        self,
+        request_id: str,
+        result_json: str,
+        *,
+        lease_token: Optional[str] = None,
+        overwrite: bool = False,
+    ) -> Tuple[str, Optional[str]]:
+        """
+        Atomically persist an immutable TaskResult JSON snapshot under lease ownership.
+        Returns ("saved" | "exists" | "stale", stored_or_saved_json_or_None).
+        """
+        self._validate_progress_bytes(result_json)
+        return "saved", result_json
+
+    def reset_task_progress(
+        self,
+        request_id: str,
+        *,
+        lease_token: Optional[str] = None,
+    ) -> bool:
+        """Atomically clear committed pipeline progress and TaskResult for `request_id`."""
+        return True
+
+    def is_completed(self, request_id: str) -> bool:
+        """Return True iff `request_id` currently has an active completed tombstone."""
+        return False
 
     def replay_dead_letter(
         self,
@@ -257,11 +527,16 @@ class QueueBackend(ABC):
                 request.request_id = req_id
             except Exception:
                 pass
-        payload = serialize_request_v2(request, request_id=req_id, run_id=run_id)
+        payload = serialize_request_v2(
+            request,
+            request_id=req_id,
+            run_id=run_id,
+            field_encryptor=self.field_encryptor,
+        )
         inserted = self.enqueue(
             req_id,
             payload,
-            priority=int(getattr(request, "priority", 300)),
+            priority=self._validate_priority(getattr(request, "priority", 300)),
             delay_seconds=delay_seconds,
             max_retries=max_retries,
         )
@@ -284,25 +559,30 @@ class QueueBackend(ABC):
         results = []
         for lease in leases:
             try:
-                req = deserialize_request_v2(lease.payload, parser_registry=parser_registry)
+                req = deserialize_request_v2(
+                    lease.payload,
+                    parser_registry=parser_registry,
+                    field_encryptor=self.field_encryptor,
+                )
             except (DeserializationError, ValueError, TypeError) as exc:
+                redacted_err = redact_exception(exc)
                 log.error(
                     "Poison payload detected during claim_requests for request_id=%s: %s",
                     lease.request_id,
-                    exc,
+                    redacted_err,
                 )
                 try:
                     self.nack(
                         lease.request_id,
                         lease.lease_token,
-                        error=f"{type(exc).__name__}: {exc}",
+                        error=redacted_err,
                         force_dead=True,
                     )
                 except Exception as nack_exc:
                     log.warning(
                         "Failed to dead-letter poison request_id=%s: %s",
                         lease.request_id,
-                        nack_exc,
+                        redact_exception(nack_exc),
                     )
                 continue
             results.append((lease, req))
@@ -368,7 +648,18 @@ class LeaseRenewer:
                 pass
 
     def _run(self) -> None:
-        while not self._stop_event.wait(self._interval):
+        while not self._stop_event.is_set():
+            remaining = self._deadline - time.monotonic()
+            if remaining <= 0.0:
+                self._mark_stale("deadline_elapsed")
+                break
+            wait_s = min(self._interval, remaining)
+            if self._stop_event.wait(wait_s):
+                break
+            attempt_started = time.monotonic()
+            if attempt_started >= self._deadline:
+                self._mark_stale("deadline_elapsed")
+                break
             try:
                 ok = self._queue.renew(
                     self._lease.request_id,
@@ -379,7 +670,7 @@ class LeaseRenewer:
                 log.warning(
                     "Lease renew transient error for %s: %s",
                     self._lease.request_id,
-                    exc,
+                    redact_exception(exc),
                 )
                 if time.monotonic() >= self._deadline:
                     self._mark_stale("renew_error_past_deadline")
@@ -388,7 +679,7 @@ class LeaseRenewer:
 
             if ok:
                 self.renew_count += 1
-                self._deadline = time.monotonic() + self._lease_seconds
+                self._deadline = attempt_started + self._lease_seconds
                 self._lease.lease_expires_at = time.time() + self._lease_seconds
             else:
                 self._mark_stale("stale_token")
@@ -414,9 +705,11 @@ class InMemoryLeaseQueue(QueueBackend):
         clock: Callable[[], float] = time.time,
         *,
         governance: Optional[QueueGovernanceConfig] = None,
+        field_encryptor: Optional[QueueFieldEncryptor] = None,
     ):
         self._clock = clock
         self.governance = governance or QueueGovernanceConfig()
+        self.field_encryptor = field_encryptor
         self._lock = threading.Lock()
         self._ready: Dict[str, int] = {}
         self._delayed: Dict[str, float] = {}
@@ -425,8 +718,70 @@ class InMemoryLeaseQueue(QueueBackend):
         self._lease: Dict[str, Lease] = {}
         self._meta: Dict[str, Dict] = {}
         self._dead: Dict[str, float] = {}
-        self._progress: Dict[str, Dict[str, List[str]]] = {}
+        self._progress_children: Dict[str, Set[str]] = {}
+        self._progress_sinks: Dict[str, Set[str]] = {}
+        self._progress_result: Dict[str, str] = {}
+        self._completed: OrderedDict[str, float] = OrderedDict()
         self._fence_seq: int = 0
+
+    def _clear_progress_locked(self, request_id: str) -> None:
+        self._progress_children.pop(request_id, None)
+        self._progress_sinks.pop(request_id, None)
+        self._progress_result.pop(request_id, None)
+
+    def _is_completed_locked(self, request_id: str, now: float) -> bool:
+        ttl = self.governance.completed_tombstone_ttl_seconds
+        if ttl is None or ttl <= 0:
+            return False
+        completed_at = self._completed.get(request_id)
+        if completed_at is None:
+            return False
+        if (now - completed_at) >= ttl:
+            self._completed.pop(request_id, None)
+            return False
+        return True
+
+    def verify_lease(self, request_id: str, lease_token: str) -> bool:
+        if not lease_token:
+            return False
+        self._validate_identifier(request_id, "request_id")
+        with self._lock:
+            lease = self._lease.get(request_id)
+            return lease is not None and lease.lease_token == lease_token
+
+    def is_active_or_dead(self, request_id: str) -> bool:
+        self._validate_identifier(request_id, "request_id")
+        with self._lock:
+            return request_id in self._payload
+
+    def has_dead_letter(self, request_id: str) -> bool:
+        self._validate_identifier(request_id, "request_id")
+        with self._lock:
+            return request_id in self._dead
+
+    def _record_completed_locked(self, request_id: str, now: float) -> None:
+        ttl = self.governance.completed_tombstone_ttl_seconds
+        if ttl is None or ttl <= 0:
+            return
+        self._completed[request_id] = now
+        self._completed.move_to_end(request_id)
+        cutoff = now - ttl
+        while self._completed:
+            oldest_id, oldest_ts = next(iter(self._completed.items()))
+            if oldest_ts <= cutoff:
+                self._completed.popitem(last=False)
+            else:
+                break
+        max_ts = self.governance.max_completed_tombstones
+        if max_ts and max_ts > 0:
+            while len(self._completed) > max_ts:
+                self._completed.popitem(last=False)
+
+    def is_completed(self, request_id: str) -> bool:
+        self._validate_identifier(request_id, "request_id")
+        now = self._clock()
+        with self._lock:
+            return self._is_completed_locked(request_id, now)
 
     def enqueue(
         self,
@@ -437,12 +792,15 @@ class InMemoryLeaseQueue(QueueBackend):
         delay_seconds: float = 0.0,
         max_retries: int = 3,
     ) -> bool:
+        self._validate_identifier(request_id, "request_id")
         self._validate_payload_size(payload_json)
+        validated_priority = self._validate_priority(priority)
         validated_delay = self._validate_delay_seconds(delay_seconds)
+        validated_retries = self._validate_max_retries(max_retries)
         now = self._clock()
         available_at = now + validated_delay
         with self._lock:
-            if request_id in self._payload:
+            if request_id in self._payload or self._is_completed_locked(request_id, now):
                 return False
             max_q = self.governance.max_queue_size
             if max_q is not None and max_q > 0:
@@ -453,15 +811,15 @@ class InMemoryLeaseQueue(QueueBackend):
                     )
             self._payload[request_id] = payload_json
             self._meta[request_id] = {
-                "priority": int(priority),
+                "priority": validated_priority,
                 "attempts": 0,
-                "max_retries": int(max_retries),
+                "max_retries": validated_retries,
                 "last_error": None,
             }
             if available_at > now:
                 self._delayed[request_id] = available_at
             else:
-                self._ready[request_id] = int(priority)
+                self._ready[request_id] = validated_priority
             return True
 
     def claim(
@@ -471,20 +829,27 @@ class InMemoryLeaseQueue(QueueBackend):
         lease_seconds: float = 60.0,
         count: int = 1,
     ) -> List[Lease]:
-        if count <= 0:
+        self._validate_identifier(worker_id, "worker_id")
+        validated_lease = self._validate_lease_seconds(lease_seconds)
+        validated_count = self._validate_count(
+            count, max_limit=self.governance.max_claim_count, field_name="count"
+        )
+        if validated_count <= 0:
             return []
         now = self._clock()
         token_prefix = uuid.uuid4().hex
         with self._lock:
             due = [rid for rid, ts in self._delayed.items() if ts <= now]
-            for rid in due[: count * 4]:
+            for rid in due[: validated_count * 4]:
                 self._delayed.pop(rid, None)
                 meta = self._meta.get(rid, {"priority": 300})
                 self._ready[rid] = int(meta.get("priority", 300))
 
-            ordered = sorted(self._ready.items(), key=lambda kv: (kv[1], kv[0]))[:count]
+            ordered = sorted(self._ready.items(), key=lambda kv: (kv[1], kv[0]))[
+                :validated_count
+            ]
             claimed: List[Lease] = []
-            expires_at = now + float(lease_seconds)
+            expires_at = now + validated_lease
 
             for idx, (rid, _) in enumerate(ordered, start=1):
                 self._ready.pop(rid, None)
@@ -521,17 +886,21 @@ class InMemoryLeaseQueue(QueueBackend):
         *,
         lease_seconds: float = 60.0,
     ) -> bool:
+        self._validate_identifier(request_id, "request_id")
+        validated_lease = self._validate_lease_seconds(lease_seconds)
         now = self._clock()
         with self._lock:
             lease = self._lease.get(request_id)
             if lease is None or lease.lease_token != lease_token:
                 return False
-            new_exp = now + float(lease_seconds)
+            new_exp = now + validated_lease
             lease.lease_expires_at = new_exp
             self._processing[request_id] = new_exp
             return True
 
     def ack(self, request_id: str, lease_token: str) -> bool:
+        self._validate_identifier(request_id, "request_id")
+        now = self._clock()
         with self._lock:
             lease = self._lease.get(request_id)
             if lease is None or lease.lease_token != lease_token:
@@ -540,7 +909,8 @@ class InMemoryLeaseQueue(QueueBackend):
             self._lease.pop(request_id, None)
             self._payload.pop(request_id, None)
             self._meta.pop(request_id, None)
-            self._progress.pop(request_id, None)
+            self._clear_progress_locked(request_id)
+            self._record_completed_locked(request_id, now)
             return True
 
     def nack(
@@ -552,6 +922,7 @@ class InMemoryLeaseQueue(QueueBackend):
         error: str = "",
         force_dead: bool = False,
     ) -> int:
+        self._validate_identifier(request_id, "request_id")
         validated_delay = self._validate_delay_seconds(delay_seconds)
         safe_error = self._truncate_error(error)
         now = self._clock()
@@ -580,13 +951,19 @@ class InMemoryLeaseQueue(QueueBackend):
         retry_delay_seconds: float = 0.0,
         limit: int = 100,
     ) -> Tuple[int, int]:
-        if int(limit) <= 0:
+        validated_delay = self._validate_delay_seconds(retry_delay_seconds)
+        validated_limit = self._validate_count(
+            limit, max_limit=self.governance.max_reap_limit, field_name="limit"
+        )
+        if validated_limit <= 0:
             return 0, 0
         now = self._clock()
         requeued = 0
         dead = 0
         with self._lock:
-            expired = [rid for rid, exp in self._processing.items() if exp <= now][:limit]
+            expired = [rid for rid, exp in self._processing.items() if exp <= now][
+                :validated_limit
+            ]
             for rid in expired:
                 self._processing.pop(rid, None)
                 self._lease.pop(rid, None)
@@ -597,8 +974,8 @@ class InMemoryLeaseQueue(QueueBackend):
                 if meta["attempts"] > meta["max_retries"]:
                     self._dead[rid] = now
                     dead += 1
-                elif retry_delay_seconds > 0:
-                    self._delayed[rid] = now + float(retry_delay_seconds)
+                elif validated_delay > 0:
+                    self._delayed[rid] = now + validated_delay
                     requeued += 1
                 else:
                     self._ready[rid] = int(meta["priority"])
@@ -615,11 +992,16 @@ class InMemoryLeaseQueue(QueueBackend):
             )
 
     def get_dead_letters(self, limit: int = 100) -> List[DeadLetterEntry]:
-        if int(limit) <= 0:
+        validated_limit = self._validate_count(
+            limit, max_limit=self.governance.max_reap_limit, field_name="limit"
+        )
+        if validated_limit <= 0:
             return []
         with self._lock:
             entries = []
-            for rid, failed_at in sorted(self._dead.items(), key=lambda kv: kv[1])[:limit]:
+            for rid, failed_at in sorted(self._dead.items(), key=lambda kv: kv[1])[
+                :validated_limit
+            ]:
                 meta = self._meta.get(rid, {})
                 entries.append(
                     DeadLetterEntry(
@@ -633,13 +1015,11 @@ class InMemoryLeaseQueue(QueueBackend):
             return entries
 
     def get_task_progress(self, request_id: str) -> Dict[str, List[str]]:
+        self._validate_identifier(request_id, "request_id")
         with self._lock:
-            prog = self._progress.get(request_id)
-            if not prog:
-                return {"children": [], "pipelines": []}
             return {
-                "children": list(prog.get("children", ())),
-                "pipelines": list(prog.get("pipelines", ())),
+                "children": sorted(self._progress_children.get(request_id, ())),
+                "pipelines": sorted(self._progress_sinks.get(request_id, ())),
             }
 
     def _record_progress(
@@ -649,17 +1029,27 @@ class InMemoryLeaseQueue(QueueBackend):
         entry_id: str,
         lease_token: Optional[str] = None,
     ) -> bool:
+        self._validate_identifier(request_id, "request_id")
+        if not isinstance(entry_id, str) or not entry_id:
+            raise QueueLimitError("Progress entry_id must be a non-empty string")
         with self._lock:
-            if lease_token is not None:
+            if lease_token is not None and lease_token != "":
                 lease = self._lease.get(request_id)
                 if lease is None or lease.lease_token != lease_token:
                     return False
-            prog = self._progress.setdefault(
-                request_id, {"children": [], "pipelines": []}
-            )
-            items = prog.setdefault(bucket, [])
+            if bucket == "children":
+                store = self._progress_children
+                max_entries = self.governance.max_children_per_task
+            else:
+                store = self._progress_sinks
+                max_entries = self.governance.max_pipeline_receipts_per_task
+            items = store.setdefault(request_id, set())
             if entry_id not in items:
-                items.append(entry_id)
+                if max_entries and max_entries > 0 and len(items) >= max_entries:
+                    raise QueueLimitError(
+                        f"Task progress bucket {bucket!r} for {request_id!r} exceeded limit {max_entries}"
+                    )
+                items.add(entry_id)
             return True
 
     def record_child_enqueued(
@@ -684,6 +1074,106 @@ class InMemoryLeaseQueue(QueueBackend):
             request_id, "pipelines", pipeline_id, lease_token=lease_token
         )
 
+    def enqueue_child_with_progress(
+        self,
+        parent_request_id: str,
+        child_request_id: str,
+        child_payload_json: str,
+        *,
+        lease_token: Optional[str] = None,
+        priority: int = 300,
+        delay_seconds: float = 0.0,
+        max_retries: int = 3,
+    ) -> int:
+        self._validate_identifier(parent_request_id, "parent_request_id")
+        self._validate_identifier(child_request_id, "child_request_id")
+        self._validate_payload_size(child_payload_json)
+        validated_priority = self._validate_priority(priority)
+        validated_delay = self._validate_delay_seconds(delay_seconds)
+        validated_retries = self._validate_max_retries(max_retries)
+        now = self._clock()
+        available_at = now + validated_delay
+        with self._lock:
+            if lease_token is not None and lease_token != "":
+                lease = self._lease.get(parent_request_id)
+                if lease is None or lease.lease_token != lease_token:
+                    return 0
+            children = self._progress_children.setdefault(parent_request_id, set())
+            if child_request_id in children:
+                return 2
+            max_children = self.governance.max_children_per_task
+            if max_children and max_children > 0 and len(children) >= max_children:
+                raise QueueLimitError(
+                    f"Parent task {parent_request_id!r} exceeded max_children_per_task={max_children}"
+                )
+            if child_request_id in self._payload or self._is_completed_locked(
+                child_request_id, now
+            ):
+                children.add(child_request_id)
+                return 2
+            max_q = self.governance.max_queue_size
+            if max_q is not None and max_q > 0:
+                active = len(self._ready) + len(self._delayed) + len(self._processing)
+                if active >= max_q:
+                    raise QueueFullError(
+                        f"Queue backlog reached max_queue_size={max_q}"
+                    )
+            self._payload[child_request_id] = child_payload_json
+            self._meta[child_request_id] = {
+                "priority": validated_priority,
+                "attempts": 0,
+                "max_retries": validated_retries,
+                "last_error": None,
+            }
+            if available_at > now:
+                self._delayed[child_request_id] = available_at
+            else:
+                self._ready[child_request_id] = validated_priority
+            children.add(child_request_id)
+            return 1
+
+    def get_task_result(self, request_id: str) -> Optional[str]:
+        self._validate_identifier(request_id, "request_id")
+        with self._lock:
+            return self._progress_result.get(request_id)
+
+    def save_task_result(
+        self,
+        request_id: str,
+        result_json: str,
+        *,
+        lease_token: Optional[str] = None,
+        overwrite: bool = False,
+    ) -> Tuple[str, Optional[str]]:
+        self._validate_identifier(request_id, "request_id")
+        self._validate_progress_bytes(result_json)
+        with self._lock:
+            if lease_token is not None and lease_token != "":
+                lease = self._lease.get(request_id)
+                if lease is None or lease.lease_token != lease_token:
+                    return "stale", None
+            existing = self._progress_result.get(request_id)
+            if existing is not None and not overwrite:
+                return "exists", existing
+            self._progress_result[request_id] = result_json
+            return "saved", result_json
+
+    def reset_task_progress(
+        self,
+        request_id: str,
+        *,
+        lease_token: Optional[str] = None,
+    ) -> bool:
+        self._validate_identifier(request_id, "request_id")
+        with self._lock:
+            if lease_token is not None and lease_token != "":
+                lease = self._lease.get(request_id)
+                if lease is None or lease.lease_token != lease_token:
+                    return False
+            self._progress_sinks.pop(request_id, None)
+            self._progress_result.pop(request_id, None)
+            return True
+
     def replay_dead_letter(
         self,
         request_id: str,
@@ -691,14 +1181,31 @@ class InMemoryLeaseQueue(QueueBackend):
         reset_attempts: bool = True,
         delay_seconds: float = 0.0,
     ) -> bool:
+        self._validate_identifier(request_id, "request_id")
         delay = self._validate_delay_seconds(delay_seconds)
         now = self._clock()
         with self._lock:
-            if request_id not in self._dead:
+            failed_at = self._dead.get(request_id)
+            if failed_at is None:
+                return False
+            ttl = self.governance.dead_letter_ttl_seconds
+            if ttl is not None and ttl > 0 and (now - failed_at) >= ttl:
+                self._dead.pop(request_id, None)
+                self._payload.pop(request_id, None)
+                self._meta.pop(request_id, None)
+                self._clear_progress_locked(request_id)
                 return False
             if request_id not in self._payload:
                 self._dead.pop(request_id, None)
+                self._clear_progress_locked(request_id)
                 return False
+            max_q = self.governance.max_queue_size
+            if max_q is not None and max_q > 0:
+                active = len(self._ready) + len(self._delayed) + len(self._processing)
+                if active >= max_q:
+                    raise QueueFullError(
+                        f"Queue backlog reached max_queue_size={max_q}"
+                    )
             self._dead.pop(request_id, None)
             meta = self._meta.setdefault(
                 request_id,
@@ -707,7 +1214,7 @@ class InMemoryLeaseQueue(QueueBackend):
             if reset_attempts:
                 meta["attempts"] = 0
                 meta["last_error"] = None
-                self._progress.pop(request_id, None)
+                self._clear_progress_locked(request_id)
             if delay > 0:
                 self._delayed[request_id] = now + delay
             else:
@@ -715,13 +1222,14 @@ class InMemoryLeaseQueue(QueueBackend):
             return True
 
     def delete_dead_letter(self, request_id: str) -> bool:
+        self._validate_identifier(request_id, "request_id")
         with self._lock:
             if request_id not in self._dead:
                 return False
             self._dead.pop(request_id, None)
             self._payload.pop(request_id, None)
             self._meta.pop(request_id, None)
-            self._progress.pop(request_id, None)
+            self._clear_progress_locked(request_id)
             return True
 
     def purge_expired_dead_letters(
@@ -730,27 +1238,31 @@ class InMemoryLeaseQueue(QueueBackend):
         *,
         limit: int = 500,
     ) -> int:
-        if int(limit) <= 0:
+        validated_limit = self._validate_count(
+            limit, max_limit=self.governance.max_reap_limit, field_name="limit"
+        )
+        if validated_limit <= 0:
             return 0
-        ttl = (
+        raw_ttl = (
             max_age_seconds
             if max_age_seconds is not None
             else self.governance.dead_letter_ttl_seconds
         )
+        ttl = self._validate_ttl_seconds(raw_ttl, field_name="max_age_seconds")
         if ttl is None:
             return 0
-        cutoff = self._clock() - max(0.0, float(ttl))
+        cutoff = self._clock() - ttl
         purged = 0
         with self._lock:
             expired_ids = [
                 rid
                 for rid, failed_at in sorted(self._dead.items(), key=lambda kv: kv[1])
                 if failed_at <= cutoff
-            ][: int(limit)]
+            ][:validated_limit]
             for rid in expired_ids:
                 self._dead.pop(rid, None)
                 self._payload.pop(rid, None)
                 self._meta.pop(rid, None)
-                self._progress.pop(rid, None)
+                self._clear_progress_locked(rid)
                 purged += 1
         return purged

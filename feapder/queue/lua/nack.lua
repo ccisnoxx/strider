@@ -1,8 +1,8 @@
 -- Atomically negative-acknowledge a task only if lease_token matches, using Redis server TIME.
 -- Transitions LEASED -> DELAYED/READY (returns 1) or DEAD if retries exhausted / force_dead (returns 2).
 -- Returns 0 if lease_token is missing or stale.
--- KEYS: [1] ready, [2] delayed, [3] processing, [4] lease, [5] meta, [6] dead
--- ARGV: [1] request_id, [2] lease_token, [3] delay_seconds, [4] error_msg, [5] force_dead
+-- KEYS: [1] ready, [2] delayed, [3] processing, [4] lease, [5] meta, [6] dead, [7] payload
+-- ARGV: [1] request_id, [2] lease_token, [3] delay_seconds, [4] error_msg, [5] force_dead, [6] dead_letter_ttl_seconds
 
 if redis.replicate_commands then
     pcall(redis.replicate_commands)
@@ -14,12 +14,14 @@ local processing_key = KEYS[3]
 local lease_key = KEYS[4]
 local meta_key = KEYS[5]
 local dead_key = KEYS[6]
+local payload_key = KEYS[7]
 
 local request_id = ARGV[1]
 local supplied_token = ARGV[2]
 local delay_seconds = tonumber(ARGV[3]) or 0
 local error_msg = ARGV[4] or ""
 local force_dead = ARGV[5] == "1"
+local dead_ttl = tonumber(ARGV[6]) or 0
 
 local lease_raw = redis.call("HGET", lease_key, request_id)
 if not lease_raw then
@@ -51,6 +53,19 @@ redis.call("HSET", meta_key, request_id, cjson.encode(meta_obj))
 
 if force_dead or attempts > max_retries then
     redis.call("ZADD", dead_key, now, request_id)
+    if dead_ttl > 0 then
+        local active = tonumber(redis.call("ZCARD", ready_key))
+            + tonumber(redis.call("ZCARD", delayed_key))
+            + tonumber(redis.call("ZCARD", processing_key))
+        if active == 0 then
+            local ttl_ms = math.max(1, math.ceil(dead_ttl * 1000))
+            redis.call("PEXPIRE", dead_key, ttl_ms)
+            if payload_key and payload_key ~= "" then
+                redis.call("PEXPIRE", payload_key, ttl_ms)
+            end
+            redis.call("PEXPIRE", meta_key, ttl_ms)
+        end
+    end
     return 2
 end
 

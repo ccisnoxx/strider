@@ -1,7 +1,7 @@
 -- Atomically reap expired leases (processing score <= Redis server TIME) to delayed/ready or dead letter.
 -- Clears lease metadata so stale workers' ack/renew/nack calls are guaranteed to fail.
--- KEYS: [1] ready, [2] delayed, [3] processing, [4] lease, [5] meta, [6] dead
--- ARGV: [1] retry_delay_seconds, [2] limit
+-- KEYS: [1] ready, [2] delayed, [3] processing, [4] lease, [5] meta, [6] dead, [7] payload
+-- ARGV: [1] retry_delay_seconds, [2] limit, [3] dead_letter_ttl_seconds
 
 if redis.replicate_commands then
     pcall(redis.replicate_commands)
@@ -13,9 +13,11 @@ local processing_key = KEYS[3]
 local lease_key = KEYS[4]
 local meta_key = KEYS[5]
 local dead_key = KEYS[6]
+local payload_key = KEYS[7]
 
 local retry_delay = tonumber(ARGV[1]) or 0
 local limit = tonumber(ARGV[2]) or 100
+local dead_ttl = tonumber(ARGV[3]) or 0
 
 local t = redis.call("TIME")
 local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
@@ -50,6 +52,20 @@ for _, req_id in ipairs(expired_ids) do
     else
         redis.call("ZADD", ready_key, priority, req_id)
         requeued = requeued + 1
+    end
+end
+
+if dead > 0 and dead_ttl > 0 then
+    local active = tonumber(redis.call("ZCARD", ready_key))
+        + tonumber(redis.call("ZCARD", delayed_key))
+        + tonumber(redis.call("ZCARD", processing_key))
+    if active == 0 and tonumber(redis.call("ZCARD", dead_key)) > 0 then
+        local ttl_ms = math.max(1, math.ceil(dead_ttl * 1000))
+        redis.call("PEXPIRE", dead_key, ttl_ms)
+        if payload_key and payload_key ~= "" then
+            redis.call("PEXPIRE", payload_key, ttl_ms)
+        end
+        redis.call("PEXPIRE", meta_key, ttl_ms)
     end
 end
 

@@ -13,7 +13,7 @@ import redis
 
 from feapder import Request
 from feapder.core.base_parser import BaseParser
-from feapder.core.serialization import ParserRegistry
+from feapder.core.serialization import ParserRegistry, callback as callback_decorator
 from feapder.queue import (
     InMemoryLeaseQueue,
     LeaseRenewer,
@@ -339,6 +339,7 @@ def test_enqueue_and_claim_requests_with_schema_v2(redis_instance):
     client.flushdb()
 
     class MyParser(BaseParser):
+        @callback_decorator
         def parse_item(self, request, response):
             return []
 
