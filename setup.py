@@ -46,6 +46,7 @@ requires = [
     "loguru>=0.5.3",
     "pyperclip>=1.8.2",
     "terminal-layout>=2.1.3",
+    "packaging>=21.0",
 ]
 
 render_requires = [
