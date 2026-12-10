@@ -9,6 +9,7 @@ Created on 2018-08-13 11:43:01
 """
 import feapder.setting as setting
 from feapder.buffer.request_buffer import RequestBuffer
+from feapder.core.serialization import safe_loads
 from feapder.db.redisdb import RedisDB
 from feapder.network.request import Request
 from feapder.utils.log import log
@@ -28,7 +29,9 @@ class HandleFailedRequests:
 
     def get_failed_requests(self, count=10000):
         failed_requests = self._redisdb.zget(self._table_failed_request, count=count)
-        failed_requests = [eval(failed_request) for failed_request in failed_requests]
+        failed_requests = [
+            safe_loads(failed_request) for failed_request in failed_requests
+        ]
         return failed_requests
 
     def reput_failed_requests_to_requests(self):

@@ -18,6 +18,7 @@ import feapder.utils.tools as tools
 from feapder.buffer.item_buffer import ItemBuffer
 from feapder.buffer.request_buffer import AirSpiderRequestBuffer
 from feapder.core.base_parser import BaseParser
+from feapder.core.serialization import safe_loads
 from feapder.db.memorydb import MemoryDB
 from feapder.network.downloader.errors import (
     HTTPError,
@@ -467,7 +468,7 @@ class ParserControl(threading.Thread):
                                         if used_download_midware_enable:
                                             # 去掉download_midware 添加的属性
                                             original_request = (
-                                                Request.from_dict(eval(request_redis))
+                                                Request.from_dict(safe_loads(request_redis))
                                                 if request_redis
                                                 else result
                                             )
@@ -511,7 +512,7 @@ class ParserControl(threading.Thread):
                             if used_download_midware_enable:
                                 # 去掉download_midware 添加的属性 使用原来的requests
                                 original_request = (
-                                    Request.from_dict(eval(request_redis))
+                                    Request.from_dict(safe_loads(request_redis))
                                     if request_redis
                                     else request
                                 )

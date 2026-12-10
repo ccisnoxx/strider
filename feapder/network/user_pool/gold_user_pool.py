@@ -15,6 +15,7 @@ from enum import Enum, unique
 from typing import Optional, List
 
 from feapder import setting
+from feapder.core.serialization import safe_loads
 from feapder.db.redisdb import RedisDB
 from feapder.network.user_pool.base_user_pool import GoldUser, UserPoolInterface
 from feapder.utils import metrics
@@ -115,7 +116,7 @@ class GoldUserPool(UserPoolInterface):
     def get_user_by_id(self, user_id: str) -> GoldUser:
         user_str = self._redisdb.hget(self._tab_user_pool, user_id)
         if user_str:
-            user = GoldUser(**eval(user_str))
+            user = GoldUser(**safe_loads(user_str))
             return user
 
     def get_user(
@@ -145,7 +146,7 @@ class GoldUserPool(UserPoolInterface):
                     continue
 
                 # 取到用户
-                user = GoldUser(**eval(user_str))
+                user = GoldUser(**safe_loads(user_str))
 
                 # 独占式使用，若为其他爬虫，检查等待使用时间是否超过独占时间，若超过则可以使用
                 if (

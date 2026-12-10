@@ -16,6 +16,13 @@ import threading
 
 import feapder.setting as setting
 import feapder.utils.tools as tools
+from feapder.core.serialization import (
+    DeserializationError,
+    SerializationError,
+    ensure_json_safe,
+    safe_dumps,
+    safe_loads,
+)
 from feapder.db.redisdb import RedisDB
 from feapder.network import user_agent
 from feapder.network.downloader.base import Downloader, RenderDownloader
@@ -332,10 +339,7 @@ class Request:
                     value = value.get_dict()
                 elif isinstance(value, cookiejar.CookieJar):
                     value = {c.name: c.value for c in value}
-                elif not isinstance(
-                    value, (float, int, str, bool, dict, list, tuple)
-                ):
-                    value = tools.dumps_obj(value)
+                value = ensure_json_safe(value, path=key)
 
             request_dict[key] = value
 
@@ -580,9 +584,8 @@ class Request:
         @param expire_time: 过期时间
         @return:
         """
-        self._cache_db.strset(
-            self._cached_redis_key, str(response.to_dict), ex=expire_time
-        )
+        payload = safe_dumps(response.to_dict, allow_bytes_envelope=True)
+        self._cache_db.strset(self._cached_redis_key, payload, ex=expire_time)
 
     def get_response_from_cached(self, save_cached=True, downloader=None):
         """
@@ -605,7 +608,7 @@ class Request:
                 save_cached=save_cached, downloader=downloader
             )
         else:
-            response_dict = eval(response_dict)
+            response_dict = safe_loads(response_dict, restore_bytes=True)
             response_obj = Response.from_dict(response_dict)
         return response_obj
 
@@ -617,7 +620,9 @@ class Request:
         data = dict(request_dict)
         for key, value in data.items():
             if isinstance(value, bytes):
-                data[key] = tools.loads_obj(value)
+                raise DeserializationError(
+                    f"Pickle/bytes payloads are disabled for field {key!r}; use JSON Schema"
+                )
 
         return cls(**data)
 

@@ -64,7 +64,7 @@ def _print_commands():
 def check_new_version():
     try:
         url = "https://pypi.org/simple/feapder/"
-        resp = requests.get(url, timeout=3, verify=False)
+        resp = requests.get(url, timeout=3, verify=True)
         html = resp.text
 
         last_stable_version = re.findall(r"feapder-([\d.]*?).tar.gz", html)[-1]

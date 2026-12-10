@@ -13,6 +13,7 @@ import threading
 
 import feapder.setting as setting
 import feapder.utils.tools as tools
+from feapder.core.serialization import safe_dumps
 from feapder.db.memorydb import MemoryDB
 from feapder.db.redisdb import RedisDB
 from feapder.dedup import Dedup
@@ -91,6 +92,7 @@ class RequestBuffer(AirSpiderRequestBuffer, threading.Thread):
                 log.exception(e)
 
             self._stop_event.wait(1)
+        # 退出前刷出剩余请求与删除队列
         self.flush()
 
     def stop(self):
@@ -107,9 +109,9 @@ class RequestBuffer(AirSpiderRequestBuffer, threading.Thread):
 
     def put_failed_request(self, request, table=None):
         try:
-            request_dict = request.to_dict
+            request_payload = safe_dumps(request.to_dict)
             self._db.zadd(
-                table or self._table_failed_request, request_dict, request.priority
+                table or self._table_failed_request, request_payload, request.priority
             )
         except Exception as e:
             log.exception(e)
@@ -131,54 +133,66 @@ class RequestBuffer(AirSpiderRequestBuffer, threading.Thread):
         prioritys = []
         callbacks = []
 
-        while self._requests_deque:
-            request = self._requests_deque.popleft()
-            self._is_adding_to_db = True
+        try:
+            while self._requests_deque:
+                request = self._requests_deque.popleft()
+                self._is_adding_to_db = True
 
-            if callable(request):
-                # 函数
-                # 注意：应该考虑闭包情况。闭包情况可写成
-                # def test(xxx = xxx):
-                #     # TODO 业务逻辑 使用 xxx
-                # 这么写不会导致xxx为循环结束后的最后一个值
-                callbacks.append(request)
-                continue
+                if callable(request):
+                    # 函数
+                    # 注意：应该考虑闭包情况。闭包情况可写成
+                    # def test(xxx = xxx):
+                    #     # TODO 业务逻辑 使用 xxx
+                    # 这么写不会导致xxx为循环结束后的最后一个值
+                    callbacks.append(request)
+                    continue
 
-            priority = request.priority
+                priority = request.priority
 
-            # 如果需要去重并且库中已重复 则continue
-            if self.is_exist_request(request):
-                continue
-            else:
-                request_list.append(str(request.to_dict))
-                prioritys.append(priority)
+                # 先校验并序列化，避免单条非法 Request 毒化去重集合或丢弃同批合法请求
+                try:
+                    serialized = safe_dumps(request.to_dict)
+                except Exception as exc:
+                    log.error(
+                        "Dropping non-serializable request url=%s error=%s",
+                        getattr(request, "url", None),
+                        exc,
+                    )
+                    continue
 
-            if len(request_list) > MAX_URL_COUNT:
+                # 如果需要去重并且库中已重复 则continue
+                if self.is_exist_request(request):
+                    continue
+                else:
+                    request_list.append(serialized)
+                    prioritys.append(priority)
+
+                if len(request_list) > MAX_URL_COUNT:
+                    self._db.zadd(self._table_request, request_list, prioritys)
+                    request_list = []
+                    prioritys = []
+
+            # 入库
+            if request_list:
                 self._db.zadd(self._table_request, request_list, prioritys)
-                request_list = []
-                prioritys = []
 
-        # 入库
-        if request_list:
-            self._db.zadd(self._table_request, request_list, prioritys)
+            # 执行回调
+            for callback in callbacks:
+                try:
+                    callback()
+                except Exception as e:
+                    log.exception(e)
 
-        # 执行回调
-        for callback in callbacks:
-            try:
-                callback()
-            except Exception as e:
-                log.exception(e)
+            # 删除已做任务
+            if self._del_requests_deque:
+                request_done_list = []
+                while self._del_requests_deque:
+                    request_done_list.append(self._del_requests_deque.popleft())
 
-        # 删除已做任务
-        if self._del_requests_deque:
-            request_done_list = []
-            while self._del_requests_deque:
-                request_done_list.append(self._del_requests_deque.popleft())
+                # 去掉request_list中的requests， 否则可能会将刚添加的request删除
+                request_done_list = list(set(request_done_list) - set(request_list))
 
-            # 去掉request_list中的requests， 否则可能会将刚添加的request删除
-            request_done_list = list(set(request_done_list) - set(request_list))
-
-            if request_done_list:
-                self._db.zrem(self._table_request, request_done_list)
-
-        self._is_adding_to_db = False
+                if request_done_list:
+                    self._db.zrem(self._table_request, request_done_list)
+        finally:
+            self._is_adding_to_db = False

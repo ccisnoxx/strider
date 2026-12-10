@@ -14,6 +14,7 @@ from queue import Queue, Empty
 
 import feapder.setting as setting
 import feapder.utils.tools as tools
+from feapder.core.serialization import safe_loads
 from feapder.db.redisdb import RedisDB
 from feapder.network.request import Request
 from feapder.utils.log import log
@@ -92,7 +93,7 @@ class Collector(threading.Thread):
         for request in requests_list:
             try:
                 request_dict = {
-                    "request_obj": Request.from_dict(eval(request)),
+                    "request_obj": Request.from_dict(safe_loads(request)),
                     "request_redis": request,
                 }
             except Exception as e:

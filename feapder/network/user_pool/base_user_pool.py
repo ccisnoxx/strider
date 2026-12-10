@@ -4,6 +4,7 @@ import random
 import time
 from datetime import datetime
 
+from feapder.core.serialization import safe_dumps
 from feapder.db.redisdb import RedisDB
 from feapder.utils.log import log
 from feapder.utils.tools import get_md5, timestamp_to_date
@@ -93,7 +94,7 @@ class GoldUser(NormalUser):
         self.__dict__.update(ohter.to_dict())
 
     def sycn_to_redis(self):
-        self.redisdb.hset(self.redis_key, self.user_id, self.to_dict())
+        self.redisdb.hset(self.redis_key, self.user_id, safe_dumps(self.to_dict()))
 
     def set_delay_use(self, seconds):
         self._delay_use = seconds

@@ -8,6 +8,7 @@ Created on 2018-08-28 17:38:43
 @email:  boris_liu@foxmail.com
 """
 
+import ast
 import getpass
 import os
 
@@ -108,7 +109,7 @@ class CreateItem:
                     else (
                         column_default != "CURRENT_TIMESTAMP" and column_default or None
                     )
-                    and eval(column_default)
+                    and ast.literal_eval(column_default)
                 )
             except:
                 value = (

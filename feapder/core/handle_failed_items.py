@@ -9,6 +9,7 @@ Created on 2022/11/18 11:33 AM
 """
 import feapder.setting as setting
 from feapder.buffer.item_buffer import ItemBuffer
+from feapder.core.serialization import safe_loads
 from feapder.db.redisdb import RedisDB
 from feapder.network.item import Item, UpdateItem
 from feapder.utils.log import log
@@ -40,7 +41,7 @@ class HandleFailedItems:
                     break
 
                 for data_str in failed_items:
-                    data = eval(data_str)
+                    data = safe_loads(data_str)
 
                     for add in data.get("add"):
                         table = add.get("table")

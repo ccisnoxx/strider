@@ -8,11 +8,15 @@ Created on 2018-06-19 17:17
 @email: boris_liu@foxmail.com
 """
 
+import datetime
+from decimal import Decimal
+import math
 import threading
 from queue import Queue
 
 import feapder.utils.tools as tools
 from feapder import setting
+from feapder.core.serialization import safe_dumps
 from feapder.db.redisdb import RedisDB
 from feapder.dedup import Dedup
 from feapder.network.item import Item, UpdateItem
@@ -22,6 +26,24 @@ from feapder.utils import metrics
 from feapder.utils.log import log
 
 MYSQL_PIPELINE_PATH = "feapder.pipelines.mysql_pipeline.MysqlPipeline"
+
+
+def _normalize_for_failed_dump(value):
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else str(value)
+    if isinstance(value, (datetime.datetime, datetime.date, datetime.time)):
+        return value.isoformat()
+    if isinstance(value, Decimal):
+        return str(value)
+    if isinstance(value, (bytes, bytearray)):
+        return value
+    if isinstance(value, (list, tuple)):
+        return [_normalize_for_failed_dump(v) for v in value]
+    if isinstance(value, dict):
+        return {str(k): _normalize_for_failed_dump(v) for k, v in value.items()}
+    return str(value)
 
 
 class ItemBuffer(threading.Thread):
@@ -120,6 +142,7 @@ class ItemBuffer(threading.Thread):
             while not self._stop_event.is_set():
                 self.flush()
                 self._stop_event.wait(setting.ITEM_UPLOAD_INTERVAL)
+            # 停止前刷出队列中剩余数据
             self.flush()
         finally:
             self.close()
@@ -270,15 +293,12 @@ class ItemBuffer(threading.Thread):
 
                 try:
                     ok = pipeline.update_items(table, datas, update_keys=update_keys)
-                except Exception as exc:
+                except Exception as e:
                     log.error(
-                        "%s 更新数据异常. table: %s error_type=%s error=%s",
-                        pipeline.__class__.__name__,
-                        table,
-                        type(exc).__name__,
-                        exc,
+                        f"{pipeline.__class__.__name__} 更新数据异常. table: {table} error: {e}"
                     )
                     return False
+
                 if not ok:
                     log.error(
                         f"{pipeline.__class__.__name__} 更新数据失败. table: {table}  items: {datas}"
@@ -288,15 +308,12 @@ class ItemBuffer(threading.Thread):
             else:
                 try:
                     ok = pipeline.save_items(table, datas)
-                except Exception as exc:
+                except Exception as e:
                     log.error(
-                        "%s 保存数据异常. table: %s error_type=%s error=%s",
-                        pipeline.__class__.__name__,
-                        table,
-                        type(exc).__name__,
-                        exc,
+                        f"{pipeline.__class__.__name__} 保存数据异常. table: {table} error: {e}"
                     )
                     return False
+
                 if not ok:
                     log.error(
                         f"{pipeline.__class__.__name__} 保存数据失败. table: {table}  items: {datas}"
@@ -309,13 +326,9 @@ class ItemBuffer(threading.Thread):
                 ok = self.mysql_pipeline.update_items(
                     table, datas, update_keys=update_keys
                 )
-            except Exception as exc:
+            except Exception as e:
                 log.error(
-                    "%s 更新数据异常. table: %s error_type=%s error=%s",
-                    self.mysql_pipeline.__class__.__name__,
-                    table,
-                    type(exc).__name__,
-                    exc,
+                    f"{self.mysql_pipeline.__class__.__name__} 更新数据异常. table: {table} error: {e}"
                 )
                 return False
             if not ok:
@@ -332,135 +345,141 @@ class ItemBuffer(threading.Thread):
     ):
         export_success = True
         self._is_adding_to_db = True
-
-        # 去重
-        if setting.ITEM_FILTER_ENABLE:
-            items, items_fingerprints = self.__dedup_items(items, items_fingerprints)
-
-        # 分捡（返回值包含 pipelines_dict）
-        items_dict = self.__pick_items(items)
-        update_items_dict = self.__pick_items(update_items, is_update_item=True)
-
-        # item批量入库
-        failed_items = {"add": [], "update": [], "requests": []}
-        while items_dict:
-            table, datas = items_dict.popitem()
-            used_pipelines = self._item_pipelines.get(table)
-
-            log.debug(
-                """
-                -------------- item 批量入库 --------------
-                表名: %s
-                datas: %s
-                    """
-                % (table, tools.dumps_json(datas, indent=16))
-            )
-
-            if not self.__export_to_db(table, datas, used_pipelines=used_pipelines):
-                export_success = False
-                failed_items["add"].append({"table": table, "datas": datas})
-
-        # 执行批量update
-        while update_items_dict:
-            table, datas = update_items_dict.popitem()
-            used_pipelines = self._item_pipelines.get(table)
-
-            log.debug(
-                """
-                -------------- item 批量更新 --------------
-                表名: %s
-                datas: %s
-                    """
-                % (table, tools.dumps_json(datas, indent=16))
-            )
-
-            update_keys = self._item_update_keys.get(table)
-            if not self.__export_to_db(
-                    table, datas, is_update=True, update_keys=update_keys, used_pipelines=used_pipelines
-            ):
-                export_success = False
-                failed_items["update"].append(
-                    {"table": table, "datas": datas, "update_keys": update_keys}
-                )
-
-        if export_success:
-            # 执行回调
-            while callbacks:
-                try:
-                    callback = callbacks.pop(0)
-                    callback()
-                except Exception as e:
-                    log.exception(e)
-
-            # 删除做过的request
-            if requests:
-                self.redis_db.zrem(self._table_request, requests)
-
-            # 去重入库
+        try:
+            # 去重
             if setting.ITEM_FILTER_ENABLE:
-                if items_fingerprints:
-                    self.__class__.dedup.add(items_fingerprints, skip_check=True)
-        else:
-            failed_items["requests"] = requests
+                items, items_fingerprints = self.__dedup_items(items, items_fingerprints)
 
-            if self.export_retry_times > setting.EXPORT_DATA_MAX_RETRY_TIMES:
-                if self._redis_key != "air_spider":
-                    # 失败的item记录到redis
-                    self.redis_db.sadd(self._table_failed_items, failed_items)
+            # 分捡（返回值包含 pipelines_dict）
+            items_dict = self.__pick_items(items)
+            update_items_dict = self.__pick_items(update_items, is_update_item=True)
 
-                    # 删除做过的request
-                    if requests:
-                        self.redis_db.zrem(self._table_request, requests)
+            # item批量入库
+            failed_items = {"add": [], "update": [], "requests": []}
+            while items_dict:
+                table, datas = items_dict.popitem()
+                used_pipelines = self._item_pipelines.get(table)
 
-                    log.error(
-                        "入库超过最大重试次数，不再重试，数据记录到redis，items:\n {}".format(
-                            tools.dumps_json(failed_items)
-                        )
+                log.debug(
+                    """
+                    -------------- item 批量入库 --------------
+                    表名: %s
+                    datas: %s
+                        """
+                    % (table, tools.dumps_json(datas, indent=16))
+                )
+
+                if not self.__export_to_db(table, datas, used_pipelines=used_pipelines):
+                    export_success = False
+                    failed_items["add"].append({"table": table, "datas": datas})
+
+            # 执行批量update
+            while update_items_dict:
+                table, datas = update_items_dict.popitem()
+                used_pipelines = self._item_pipelines.get(table)
+
+                log.debug(
+                    """
+                    -------------- item 批量更新 --------------
+                    表名: %s
+                    datas: %s
+                        """
+                    % (table, tools.dumps_json(datas, indent=16))
+                )
+
+                update_keys = self._item_update_keys.get(table)
+                if not self.__export_to_db(
+                        table, datas, is_update=True, update_keys=update_keys, used_pipelines=used_pipelines
+                ):
+                    export_success = False
+                    failed_items["update"].append(
+                        {"table": table, "datas": datas, "update_keys": update_keys}
                     )
-                self.export_retry_times = 0
 
-            else:
-                tip = ["入库不成功"]
-                if callbacks:
-                    tip.append("不执行回调")
+            if export_success:
+                # 执行回调
+                while callbacks:
+                    try:
+                        callback = callbacks.pop(0)
+                        callback()
+                    except Exception as e:
+                        log.exception(e)
+
+                # 删除做过的request
                 if requests:
-                    tip.append("不删除任务")
-                    exists = self.redis_db.zexists(self._table_request, requests)
-                    if not isinstance(exists, (list, tuple)):
-                        exists = [exists]
-                    existing_requests = [
-                        req for exist, req in zip(exists, requests) if exist
-                    ]
-                    if existing_requests:
-                        self.redis_db.zadd(self._table_request, existing_requests, 300)
+                    self.redis_db.zrem(self._table_request, requests)
 
+                # 去重入库
                 if setting.ITEM_FILTER_ENABLE:
-                    tip.append("数据不入去重库")
+                    if items_fingerprints:
+                        self.__class__.dedup.add(items_fingerprints, skip_check=True)
+            else:
+                failed_items["requests"] = requests
 
-                if self._redis_key != "air_spider":
-                    tip.append("将自动重试")
+                if self.export_retry_times > setting.EXPORT_DATA_MAX_RETRY_TIMES:
+                    if self._redis_key != "air_spider":
+                        # 失败的item记录到redis（严格使用 JSON 序列化，自动兼容 datetime/Decimal/bytes）
+                        self.redis_db.sadd(
+                            self._table_failed_items,
+                            safe_dumps(
+                                _normalize_for_failed_dump(failed_items),
+                                allow_bytes_envelope=True,
+                            ),
+                        )
 
-                tip.append("失败items:\n {}".format(tools.dumps_json(failed_items)))
-                log.error("，".join(tip))
+                        # 删除做过的request
+                        if requests:
+                            self.redis_db.zrem(self._table_request, requests)
 
-                self.export_falied_times += 1
+                        log.error(
+                            "入库超过最大重试次数，不再重试，数据记录到redis，items:\n {}".format(
+                                tools.dumps_json(failed_items)
+                            )
+                        )
+                    self.export_retry_times = 0
 
-                if self._redis_key != "air_spider":
-                    self.export_retry_times += 1
+                else:
+                    tip = ["入库不成功"]
+                    if callbacks:
+                        tip.append("不执行回调")
+                    if requests:
+                        tip.append("不删除任务")
+                        exists = self.redis_db.zexists(self._table_request, requests)
+                        if not isinstance(exists, (list, tuple)):
+                            exists = [exists]
+                        existing_requests = [
+                            req for exist, req in zip(exists, requests) if exist
+                        ]
+                        if existing_requests:
+                            self.redis_db.zadd(self._table_request, existing_requests, 300)
 
-            if self.export_falied_times > setting.EXPORT_DATA_MAX_FAILED_TIMES:
-                # 报警
-                msg = "《{}》爬虫导出数据失败，失败次数：{}，请检查爬虫是否正常".format(
-                    self._redis_key, self.export_falied_times
-                )
-                log.error(msg)
-                tools.send_msg(
-                    msg=msg,
-                    level="error",
-                    message_prefix="《%s》爬虫导出数据失败" % (self._redis_key),
-                )
+                    if setting.ITEM_FILTER_ENABLE:
+                        tip.append("数据不入去重库")
 
-        self._is_adding_to_db = False
+                    if self._redis_key != "air_spider":
+                        tip.append("将自动重试")
+
+                    tip.append("失败items:\n {}".format(tools.dumps_json(failed_items)))
+                    log.error("，".join(tip))
+
+                    self.export_falied_times += 1
+
+                    if self._redis_key != "air_spider":
+                        self.export_retry_times += 1
+
+                if self.export_falied_times > setting.EXPORT_DATA_MAX_FAILED_TIMES:
+                    # 报警
+                    msg = "《{}》爬虫导出数据失败，失败次数：{}，请检查爬虫是否正常".format(
+                        self._redis_key, self.export_falied_times
+                    )
+                    log.error(msg)
+                    tools.send_msg(
+                        msg=msg,
+                        level="error",
+                        message_prefix="《%s》爬虫导出数据失败" % (self._redis_key),
+                    )
+        finally:
+            self._is_adding_to_db = False
 
     def metric_datas(self, table, datas):
         """

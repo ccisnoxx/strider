@@ -13,6 +13,7 @@ from typing import Optional
 
 import feapder.utils.tools as tools
 from feapder import setting
+from feapder.core.serialization import safe_dumps, safe_loads
 from feapder.db.redisdb import RedisDB
 from feapder.network.user_pool.base_user_pool import UserPoolInterface, GuestUser
 from feapder.utils.log import log
@@ -100,7 +101,7 @@ class GuestUserPool(UserPoolInterface):
 
     def add_user(self, user: GuestUser):
         log.debug("add {}".format(user))
-        self._redisdb.hset(self._tab_user_pool, user.user_id, user.to_dict())
+        self._redisdb.hset(self._tab_user_pool, user.user_id, safe_dumps(user.to_dict()))
 
     def get_user(self, block=True) -> Optional[GuestUser]:
         """
@@ -128,7 +129,7 @@ class GuestUserPool(UserPoolInterface):
                     self.run()
                     continue
 
-                return user_str and GuestUser(**eval(user_str))
+                return user_str and GuestUser(**safe_loads(user_str))
             except Exception as e:
                 log.exception(e)
                 tools.delay_time(1)

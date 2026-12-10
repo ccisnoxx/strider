@@ -16,11 +16,11 @@ import datetime
 import functools
 import hashlib
 import hmac
+import ast
 import html
 import importlib
 import json
 import os
-import pickle
 import random
 import re
 import signal
@@ -58,9 +58,6 @@ except Exception as e:
     pass
 
 os.environ["EXECJS_RUNTIME"] = "Node"  # 设置使用node执行js
-
-# 全局取消ssl证书验证
-ssl._create_default_https_context = ssl._create_unverified_context
 
 TIME_OUT = 30
 TIMER_TIME = 5
@@ -2051,11 +2048,19 @@ def get_random_email(length=None, email_types: list = None, special_characters="
 
 
 def dumps_obj(obj):
-    return pickle.dumps(obj)
+    from feapder.core.serialization import SerializationError
+
+    raise SerializationError(
+        "Untrusted pickle serialization (dumps_obj) is disabled; use JSON Schema serialization"
+    )
 
 
 def loads_obj(obj_str):
-    return pickle.loads(obj_str)
+    from feapder.core.serialization import DeserializationError
+
+    raise DeserializationError(
+        "Untrusted pickle deserialization (loads_obj) is disabled; use JSON Schema serialization"
+    )
 
 
 def get_method(obj, name):
@@ -2324,8 +2329,8 @@ def quick_to_json(text):
         result = get_info(content, regex)
         result = result[0] if isinstance(result[0], tuple) else result
         try:
-            json[result[0]] = eval(result[1].strip())
-        except:
+            json[result[0]] = ast.literal_eval(result[1].strip())
+        except Exception:
             json[result[0]] = result[1].strip()
 
     return json

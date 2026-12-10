@@ -19,6 +19,7 @@ import feapder.utils.tools as tools
 from feapder.core.base_parser import TaskParser
 from feapder.core.exceptions import SpiderRuntimeError
 from feapder.core.scheduler import Scheduler
+from feapder.core.serialization import safe_loads
 from feapder.utils import metrics
 from feapder.db.mysqldb import MysqlDB
 from feapder.db.redisdb import RedisDB
@@ -358,7 +359,7 @@ class TaskSpider(TaskParser, Scheduler):
 
     def get_task_from_redis(self):
         tasks = self._redisdb.zget(self._task_table, count=self._task_limit)
-        tasks = [eval(task) for task in tasks]
+        tasks = [safe_loads(task) for task in tasks]
         return tasks
 
     def get_todo_task_from_mysql(self):

@@ -212,7 +212,9 @@ STOP_LOGS = [
 ]
 
 # 关闭日志打印
-OTHERS_LOG_LEVAL = eval("logging." + setting.OTHERS_LOG_LEVAL)
+OTHERS_LOG_LEVAL = getattr(
+    logging, str(setting.OTHERS_LOG_LEVAL).upper(), logging.ERROR
+)
 for STOP_LOG in STOP_LOGS:
     logging.getLogger(STOP_LOG).setLevel(OTHERS_LOG_LEVAL)
 

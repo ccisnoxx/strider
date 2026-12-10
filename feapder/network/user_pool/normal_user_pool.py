@@ -14,6 +14,7 @@ from typing import Iterable, Optional
 
 import feapder.utils.tools as tools
 from feapder import setting
+from feapder.core.serialization import safe_dumps, safe_loads
 from feapder.db.mysqldb import MysqlDB
 from feapder.db.redisdb import RedisDB
 from feapder.network.user_pool.base_user_pool import UserPoolInterface, NormalUser
@@ -135,7 +136,7 @@ class NormalUserPool(UserPoolInterface):
 
     def add_user(self, user: NormalUser):
         log.debug("add {}".format(user))
-        self._redisdb.hset(self._tab_user_pool, user.user_id, user.to_dict())
+        self._redisdb.hset(self._tab_user_pool, user.user_id, safe_dumps(user.to_dict()))
 
         sql = "update {table_userbase} set {login_state_key} = 1 where id = {user_id}".format(
             table_userbase=self._table_userbase,
@@ -162,7 +163,7 @@ class NormalUserPool(UserPoolInterface):
                     self.run()
                     continue
 
-                return user_str and NormalUser(**eval(user_str))
+                return user_str and NormalUser(**safe_loads(user_str))
             except NotImplementedError:
                 raise
             except Exception as e:
