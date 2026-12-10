@@ -3,7 +3,11 @@
 
 from feapder.control.flask_app import create_control_app
 from feapder.control.models import RunCommand, RunHandle, RunRecord, RunStatus
-from feapder.control.service import RunService, UnknownSpiderError
+from feapder.control.service import (
+    QuotaExceededError,
+    RunService,
+    UnknownSpiderError,
+)
 from feapder.control.store import (
     InMemoryCommandQueue,
     InMemoryRunStore,
@@ -17,6 +21,7 @@ from feapder.control.supervisor import WorkerSupervisor
 __all__ = [
     "InMemoryCommandQueue",
     "InMemoryRunStore",
+    "QuotaExceededError",
     "RedisCommandQueue",
     "RedisRunStore",
     "RunCommand",

@@ -34,6 +34,10 @@ class RunRecord:
     pid: Optional[int] = None
     exit_code: Optional[int] = None
     error: Optional[str] = None
+    supervisor_id: Optional[str] = None
+    host_id: Optional[str] = None
+    owner_lease_expires_at: Optional[float] = None
+    process_started_at: Optional[float] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -47,6 +51,10 @@ class RunRecord:
             "pid": self.pid,
             "exit_code": self.exit_code,
             "error": self.error,
+            "supervisor_id": self.supervisor_id,
+            "host_id": self.host_id,
+            "owner_lease_expires_at": self.owner_lease_expires_at,
+            "process_started_at": self.process_started_at,
         }
 
     @classmethod
@@ -62,6 +70,10 @@ class RunRecord:
             pid=data.get("pid"),
             exit_code=data.get("exit_code"),
             error=data.get("error"),
+            supervisor_id=data.get("supervisor_id"),
+            host_id=data.get("host_id"),
+            owner_lease_expires_at=data.get("owner_lease_expires_at"),
+            process_started_at=data.get("process_started_at"),
         )
 
 
@@ -71,6 +83,7 @@ class RunCommand:
     action: str  # "start" | "stop"
     command_id: str = field(default_factory=lambda: f"cmd_{uuid.uuid4().hex[:12]}")
     created_at: float = field(default_factory=time.time)
+    receipt_token: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -105,7 +118,7 @@ class RunHandle:
         return self._executor.status
 
     def stop(self, graceful: bool = True) -> None:
-        self._executor.stop()
+        self._executor.stop(graceful=graceful)
 
     def join(self, timeout: Optional[float] = None) -> None:
         self._thread.join(timeout=timeout)
