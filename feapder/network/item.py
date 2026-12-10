@@ -9,9 +9,11 @@ Created on 2018-07-26 22:28:10
 """
 
 import re
+from reprlib import recursive_repr
 from typing import List
 
 import feapder.utils.tools as tools
+from feapder.utils.redact import redact_value
 
 
 class ItemMetaclass(type):
@@ -33,8 +35,11 @@ class Item(metaclass=ItemMetaclass):
     def __init__(self, **kwargs):
         self.__dict__ = kwargs
 
+    @recursive_repr("<recursive Item>")
     def __repr__(self):
-        return "<{}: {}>".format(self.item_name, tools.dumps_json(self.to_dict))
+        return "<{}: {}>".format(
+            self.item_name, tools.dumps_json(redact_value(self.to_dict))
+        )
 
     def __getitem__(self, key):
         return self.__dict__[key]
@@ -73,6 +78,7 @@ class Item(metaclass=ItemMetaclass):
                     "__update_key__",
                     "__unique_key__",
                     "__pipelines__",
+                    "__schema_version__",
             ):
                 if key.startswith(f"_{self.__class__.__name__}"):
                     key = key.replace(f"_{self.__class__.__name__}", "")
@@ -133,7 +139,9 @@ class Item(metaclass=ItemMetaclass):
 
     @pipelines.setter
     def pipelines(self, pipelines):
-        if isinstance(pipelines, (tuple, list)):
+        if pipelines is None:
+            self.__pipelines__ = None
+        elif isinstance(pipelines, (tuple, list)):
             self.__pipelines__ = pipelines
         else:
             self.__pipelines__ = (pipelines,)

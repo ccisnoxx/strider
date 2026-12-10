@@ -22,9 +22,27 @@ import threading
 from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Optional, Tuple
 import uuid
 
+from feapder.utils.redact import QueueFieldEncryptor
+
 REQUEST_SCHEMA_VERSION = 2
 
 _BYTES_ENVELOPE_KEY = "__feapder_b64__"
+_ESCAPED_ENVELOPE_KEY = "__feapder_escaped__"
+_SENSITIVE_V2_TOP_FIELDS = ("headers", "cookies", "body", "json")
+_SENSITIVE_V2_OPTION_FIELDS = ("auth", "proxy_auth", "proxies", "proxy")
+
+DEFAULT_MAX_JSON_DEPTH = 64
+DEFAULT_MAX_JSON_NODES = 100_000
+
+_FINGERPRINT_POLICY_FIELDS = frozenset(
+    {
+        "include_method",
+        "include_body",
+        "include_headers",
+        "include_cookies",
+        "include_identity",
+    }
+)
 
 _V2_TOP_LEVEL_FIELDS = frozenset(
     {
@@ -59,6 +77,7 @@ _V2_TOP_LEVEL_FIELDS = frozenset(
         "account_id",
         "region",
         "proxy_key",
+        "fingerprint_policy",
         "options",
     }
 )
@@ -104,6 +123,10 @@ _DISALLOWED_PARSER_METHODS = frozenset(
         "failed_request",
         "start_callback",
         "end_callback",
+        "open",
+        "finish",
+        "seed",
+        "create_worker_parser",
         "close",
         "add_task",
         "update_task_state",
@@ -149,85 +172,212 @@ _DISALLOWED_MIDWARE_METHODS = (_DISALLOWED_PARSER_METHODS - {"download_midware"}
 
 def callback(func: Callable) -> Callable:
     """Explicitly mark a BaseParser method as an allowed Queue V2 callback."""
-    setattr(func, "_feapder_callback", True)
+    target = getattr(func, "__func__", None)
+    if isinstance(func, (staticmethod, classmethod)) and target is not None:
+        setattr(target, "_feapder_callback", True)
+    try:
+        setattr(func, "_feapder_callback", True)
+    except AttributeError:
+        pass
     return func
 
 
 def download_midware(func: Callable) -> Callable:
     """Explicitly mark a BaseParser method as an allowed Queue V2 download middleware."""
-    setattr(func, "_feapder_midware", True)
+    target = getattr(func, "__func__", None)
+    if isinstance(func, (staticmethod, classmethod)) and target is not None:
+        setattr(target, "_feapder_midware", True)
+    try:
+        setattr(func, "_feapder_midware", True)
+    except AttributeError:
+        pass
     return func
 
 
 def ensure_json_safe(
-    value: Any, *, path: str = "root", allow_bytes_envelope: bool = False
+    value: Any,
+    *,
+    path: str = "root",
+    allow_bytes_envelope: bool = False,
+    max_depth: int = DEFAULT_MAX_JSON_DEPTH,
+    max_nodes: int = DEFAULT_MAX_JSON_NODES,
 ) -> Any:
     """Validate and normalize a value into strictly JSON-serializable primitives."""
-    if value is None or isinstance(value, (bool, int, str)):
-        return value
-    if isinstance(value, float):
-        if not math.isfinite(value):
+    node_count = [0]
+
+    def _walk(val: Any, cur_path: str, depth: int) -> Any:
+        if depth > max_depth:
             raise SerializationError(
-                f"Non-finite float {value!r} is not permitted in strict JSON at {path!r}"
+                f"Maximum JSON nesting depth ({max_depth}) exceeded at {cur_path!r}"
             )
-        return value
-    if isinstance(value, (bytes, bytearray)):
-        if allow_bytes_envelope:
-            return {_BYTES_ENVELOPE_KEY: base64.b64encode(bytes(value)).decode("ascii")}
+        node_count[0] += 1
+        if node_count[0] > max_nodes:
+            raise SerializationError(
+                f"Maximum JSON node count ({max_nodes}) exceeded at {cur_path!r}"
+            )
+
+        if val is None or isinstance(val, (bool, int, str)):
+            return val
+        if isinstance(val, float):
+            if not math.isfinite(val):
+                raise SerializationError(
+                    f"Non-finite float {val!r} is not permitted in strict JSON at {cur_path!r}"
+                )
+            return val
+        if isinstance(val, (bytes, bytearray)):
+            if allow_bytes_envelope:
+                return {
+                    _BYTES_ENVELOPE_KEY: base64.b64encode(bytes(val)).decode("ascii")
+                }
+            raise SerializationError(
+                f"Raw bytes are not permitted at {cur_path!r}; encode explicitly or use JSON types"
+            )
+        if isinstance(val, (list, tuple)):
+            return [
+                _walk(item, f"{cur_path}[{idx}]", depth + 1)
+                for idx, item in enumerate(val)
+            ]
+        if isinstance(val, Mapping):
+            result = {}
+            seen_raw_keys: Dict[str, Any] = {}
+            for k, v in val.items():
+                if not isinstance(k, (str, int, float, bool)):
+                    raise SerializationError(
+                        f"Unsupported dict key type {type(k).__name__} at {cur_path!r}"
+                    )
+                if isinstance(k, float) and not math.isfinite(k):
+                    raise SerializationError(
+                        f"Non-finite float key {k!r} is not permitted in strict JSON at {cur_path!r}"
+                    )
+                key_str = str(k)
+                if key_str in result:
+                    prev_k = seen_raw_keys[key_str]
+                    raise SerializationError(
+                        f"JSON object key collision at {cur_path!r}: keys {prev_k!r} and {k!r} "
+                        f"both normalize to {key_str!r}"
+                    )
+                seen_raw_keys[key_str] = k
+                result[key_str] = _walk(v, f"{cur_path}.{key_str}", depth + 1)
+            if allow_bytes_envelope and len(result) == 1 and (
+                _BYTES_ENVELOPE_KEY in result or _ESCAPED_ENVELOPE_KEY in result
+            ):
+                return {_ESCAPED_ENVELOPE_KEY: result}
+            return result
         raise SerializationError(
-            f"Raw bytes are not permitted at {path!r}; encode explicitly or use JSON types"
+            f"Unsupported non-JSON-serializable value of type {type(val).__name__} at {cur_path!r}"
         )
-    if isinstance(value, (list, tuple)):
-        return [
-            ensure_json_safe(
-                item, path=f"{path}[{idx}]", allow_bytes_envelope=allow_bytes_envelope
-            )
-            for idx, item in enumerate(value)
-        ]
-    if isinstance(value, Mapping):
-        result = {}
-        for k, v in value.items():
-            if not isinstance(k, (str, int, float, bool)):
-                raise SerializationError(
-                    f"Unsupported dict key type {type(k).__name__} at {path!r}"
-                )
-            if isinstance(k, float) and not math.isfinite(k):
-                raise SerializationError(
-                    f"Non-finite float key {k!r} is not permitted in strict JSON at {path!r}"
-                )
-            key_str = str(k)
-            result[key_str] = ensure_json_safe(
-                v, path=f"{path}.{key_str}", allow_bytes_envelope=allow_bytes_envelope
-            )
-        return result
-    raise SerializationError(
-        f"Unsupported non-JSON-serializable value of type {type(value).__name__} at {path!r}"
+
+    return _walk(value, path, 0)
+
+
+def _reject_json_constant(const: str) -> Any:
+    raise DeserializationError(
+        f"Non-finite JSON constant {const!r} is not permitted in strict JSON"
     )
 
 
-def _restore_bytes_envelopes(value: Any) -> Any:
-    if isinstance(value, list):
-        return [_restore_bytes_envelopes(item) for item in value]
-    if isinstance(value, dict):
-        if len(value) == 1 and _BYTES_ENVELOPE_KEY in value:
-            raw = value[_BYTES_ENVELOPE_KEY]
-            if not isinstance(raw, str):
-                raise DeserializationError("Invalid base64 bytes envelope")
-            return base64.b64decode(raw.encode("ascii"))
-        return {k: _restore_bytes_envelopes(v) for k, v in value.items()}
-    return value
+def _validate_loaded_structure(
+    value: Any,
+    *,
+    max_depth: int = DEFAULT_MAX_JSON_DEPTH,
+    max_nodes: int = DEFAULT_MAX_JSON_NODES,
+) -> None:
+    """Enforce nesting depth, node count, and finite-float limits on deserialized payloads."""
+    stack: List[Tuple[Any, int]] = [(value, 0)]
+    nodes = 0
+    while stack:
+        cur, depth = stack.pop()
+        if depth > max_depth:
+            raise DeserializationError(
+                f"Maximum JSON nesting depth ({max_depth}) exceeded"
+            )
+        nodes += 1
+        if nodes > max_nodes:
+            raise DeserializationError(
+                f"Maximum JSON node count ({max_nodes}) exceeded"
+            )
+        if isinstance(cur, float) and not math.isfinite(cur):
+            raise DeserializationError(
+                f"Non-finite float {cur!r} is not permitted in deserialized payload"
+            )
+        if isinstance(cur, (list, tuple, set, frozenset)):
+            next_depth = depth + 1
+            for item in cur:
+                stack.append((item, next_depth))
+        elif isinstance(cur, dict):
+            next_depth = depth + 1
+            for v in cur.values():
+                stack.append((v, next_depth))
 
 
-def safe_dumps(data: Any, *, allow_bytes_envelope: bool = False) -> str:
+def _restore_bytes_envelopes(
+    value: Any,
+    *,
+    max_depth: int = DEFAULT_MAX_JSON_DEPTH,
+    max_nodes: int = DEFAULT_MAX_JSON_NODES,
+) -> Any:
+    node_count = [0]
+
+    def _walk(val: Any, depth: int) -> Any:
+        if depth > max_depth:
+            raise DeserializationError(
+                f"Maximum JSON nesting depth ({max_depth}) exceeded"
+            )
+        node_count[0] += 1
+        if node_count[0] > max_nodes:
+            raise DeserializationError(
+                f"Maximum JSON node count ({max_nodes}) exceeded"
+            )
+        if isinstance(val, list):
+            return [_walk(item, depth + 1) for item in val]
+        if isinstance(val, dict):
+            if len(val) == 1 and _ESCAPED_ENVELOPE_KEY in val:
+                inner = val[_ESCAPED_ENVELOPE_KEY]
+                if not isinstance(inner, dict):
+                    raise DeserializationError("Invalid escaped envelope")
+                return {k: _walk(v, depth + 1) for k, v in inner.items()}
+            if len(val) == 1 and _BYTES_ENVELOPE_KEY in val:
+                raw = val[_BYTES_ENVELOPE_KEY]
+                if not isinstance(raw, str):
+                    raise DeserializationError("Invalid base64 bytes envelope")
+                try:
+                    return base64.b64decode(raw.encode("ascii"), validate=True)
+                except (ValueError, UnicodeEncodeError) as exc:
+                    raise DeserializationError(
+                        f"Invalid base64 bytes envelope: {exc}"
+                    ) from exc
+            return {k: _walk(v, depth + 1) for k, v in val.items()}
+        return val
+
+    return _walk(value, 0)
+
+
+def safe_dumps(
+    data: Any,
+    *,
+    allow_bytes_envelope: bool = False,
+    max_depth: int = DEFAULT_MAX_JSON_DEPTH,
+    max_nodes: int = DEFAULT_MAX_JSON_NODES,
+) -> str:
     """Serialize data strictly to UTF-8 JSON (never pickle, never repr)."""
-    normalized = ensure_json_safe(data, allow_bytes_envelope=allow_bytes_envelope)
+    normalized = ensure_json_safe(
+        data,
+        allow_bytes_envelope=allow_bytes_envelope,
+        max_depth=max_depth,
+        max_nodes=max_nodes,
+    )
     return json.dumps(
         normalized, ensure_ascii=False, separators=(",", ":"), allow_nan=False
     )
 
 
 def safe_loads(
-    raw: Any, *, allow_legacy_literal: bool = True, restore_bytes: bool = False
+    raw: Any,
+    *,
+    allow_legacy_literal: bool = True,
+    restore_bytes: bool = False,
+    max_depth: int = DEFAULT_MAX_JSON_DEPTH,
+    max_nodes: int = DEFAULT_MAX_JSON_NODES,
 ) -> Any:
     """
     Safely deserialize JSON payloads (never eval(), never pickle).
@@ -242,19 +392,32 @@ def safe_loads(
         raise DeserializationError(f"Expected str payload, got {type(raw).__name__}")
 
     try:
-        parsed = json.loads(raw)
+        parsed = json.loads(raw, parse_constant=_reject_json_constant)
+    except DeserializationError:
+        raise
+    except RecursionError as rec_exc:
+        raise DeserializationError(
+            f"Maximum JSON nesting depth ({max_depth}) exceeded"
+        ) from rec_exc
     except json.JSONDecodeError as json_exc:
         if not allow_legacy_literal:
             raise DeserializationError(f"Invalid JSON payload: {json_exc}") from json_exc
         try:
             parsed = ast.literal_eval(raw)
+        except RecursionError as rec_exc:
+            raise DeserializationError(
+                f"Maximum JSON nesting depth ({max_depth}) exceeded"
+            ) from rec_exc
         except (ValueError, SyntaxError) as lit_exc:
             raise DeserializationError(
                 f"Payload is neither valid JSON nor a safe Python literal: {lit_exc}"
             ) from lit_exc
 
+    _validate_loaded_structure(parsed, max_depth=max_depth, max_nodes=max_nodes)
     if restore_bytes:
-        parsed = _restore_bytes_envelopes(parsed)
+        parsed = _restore_bytes_envelopes(
+            parsed, max_depth=max_depth, max_nodes=max_nodes
+        )
     return parsed
 
 
@@ -282,18 +445,21 @@ def _extract_callable_name(value: Any, *, field_name: str) -> Optional[str]:
 
 class ParserRegistry:
     """
-    Explicit registry mapping parser names to parser instances or per-worker factories,
-    enforcing an immutable method allowlist built at registration time.
+    Explicit registry mapping parser names to parser instances, per-worker factories,
+    or two-level RunParser coordinators, enforcing an immutable method allowlist built
+    at registration time. Defaults to `strict=True` so arbitrary helper methods cannot
+    be invoked remotely via Queue V2 payloads unless explicitly decorated or allowlisted.
     """
 
     def __init__(
         self,
         parsers: Optional[Iterable[Any]] = None,
         *,
-        strict: bool = False,
+        strict: bool = True,
     ):
         self._parsers: Dict[str, Any] = {}
         self._factories: Dict[str, Callable[[], Any]] = {}
+        self._run_parsers: Dict[str, Any] = {}
         self._locks: Dict[str, threading.Lock] = {}
         self._allowed_callbacks: Dict[str, FrozenSet[str]] = {}
         self._allowed_midwares: Dict[str, FrozenSet[str]] = {}
@@ -301,6 +467,24 @@ class ParserRegistry:
         if parsers:
             for parser in parsers:
                 self.register(parser)
+
+    @staticmethod
+    def _is_run_parser(obj: Any) -> bool:
+        from feapder.core.base_parser import RunParser
+
+        return isinstance(obj, RunParser)
+
+    @staticmethod
+    def _has_explicit_override(cls: type, method_name: str) -> bool:
+        from feapder.core.base_parser import BaseParser
+
+        method = getattr(cls, method_name, None)
+        if not callable(method):
+            return False
+        if issubclass(cls, BaseParser):
+            base_method = getattr(BaseParser, method_name, None)
+            return method is not base_method
+        return True
 
     @staticmethod
     def _is_descriptor_property(parser_obj: Any, attr_name: str) -> bool:
@@ -327,16 +511,22 @@ class ParserRegistry:
                 continue
             if ParserRegistry._is_descriptor_property(cls, attr_name):
                 continue
+            static_attr = inspect.getattr_static(cls, attr_name, None)
+            static_func = getattr(static_attr, "__func__", None)
             raw_attr = getattr(cls, attr_name, None)
-            if (
-                attr_name not in _DISALLOWED_PARSER_METHODS
-                and getattr(raw_attr, "_feapder_callback", False)
-            ):
+            is_cb = bool(
+                getattr(raw_attr, "_feapder_callback", False)
+                or getattr(static_attr, "_feapder_callback", False)
+                or getattr(static_func, "_feapder_callback", False)
+            )
+            is_mw = bool(
+                getattr(raw_attr, "_feapder_midware", False)
+                or getattr(static_attr, "_feapder_midware", False)
+                or getattr(static_func, "_feapder_midware", False)
+            )
+            if attr_name not in _DISALLOWED_PARSER_METHODS and is_cb:
                 decorated_cbs.add(attr_name)
-            if (
-                attr_name not in _DISALLOWED_MIDWARE_METHODS
-                and getattr(raw_attr, "_feapder_midware", False)
-            ):
+            if attr_name not in _DISALLOWED_MIDWARE_METHODS and is_mw:
                 decorated_mws.add(attr_name)
 
         if allowed_callbacks is not None:
@@ -350,7 +540,10 @@ class ParserRegistry:
             }
         elif strict or decorated_cbs:
             cb_set = set(decorated_cbs)
-            if not strict and callable(getattr(parser_obj, "parse", None)):
+            if strict:
+                if ParserRegistry._has_explicit_override(cls, "parse"):
+                    cb_set.add("parse")
+            elif callable(getattr(parser_obj, "parse", None)):
                 cb_set.add("parse")
         else:
             cb_set = set()
@@ -377,7 +570,10 @@ class ParserRegistry:
             }
         elif strict or decorated_mws:
             mw_set = set(decorated_mws)
-            if not strict and callable(getattr(parser_obj, "download_midware", None)):
+            if strict:
+                if ParserRegistry._has_explicit_override(cls, "download_midware"):
+                    mw_set.add("download_midware")
+            elif callable(getattr(parser_obj, "download_midware", None)):
                 mw_set.add("download_midware")
         else:
             mw_set = set()
@@ -403,6 +599,13 @@ class ParserRegistry:
         allowed_callbacks: Optional[Iterable[str]] = None,
         allowed_midwares: Optional[Iterable[str]] = None,
     ) -> str:
+        if self._is_run_parser(parser):
+            return self.register_run_parser(
+                parser,
+                name=name,
+                allowed_callbacks=allowed_callbacks,
+                allowed_midwares=allowed_midwares,
+            )
         parser_name = name or getattr(parser, "name", None) or parser.__class__.__name__
         if not isinstance(parser_name, str) or not parser_name or parser_name.startswith("_"):
             raise ValueError(f"Invalid parser name: {parser_name!r}")
@@ -414,7 +617,54 @@ class ParserRegistry:
         )
         self._parsers[parser_name] = parser
         self._factories.pop(parser_name, None)
+        self._run_parsers.pop(parser_name, None)
         self._locks[parser_name] = threading.Lock()
+        self._allowed_callbacks[parser_name] = cb_set
+        self._allowed_midwares[parser_name] = mw_set
+        return parser_name
+
+    def register_run_parser(
+        self,
+        run_parser: Any,
+        name: Optional[str] = None,
+        *,
+        allowed_callbacks: Optional[Iterable[str]] = None,
+        allowed_midwares: Optional[Iterable[str]] = None,
+    ) -> str:
+        """Register a two-level RunParser whose workers use isolated WorkerParser instances."""
+        if not self._is_run_parser(run_parser):
+            raise TypeError("run_parser must be an instance of feapder.core.base_parser.RunParser")
+        parser_name = (
+            name or getattr(run_parser, "name", None) or run_parser.__class__.__name__
+        )
+        if not isinstance(parser_name, str) or not parser_name or parser_name.startswith("_"):
+            raise ValueError(f"Invalid parser name: {parser_name!r}")
+
+        worker_cls = getattr(run_parser, "worker_parser_cls", None)
+        probe = None
+        if worker_cls is not None and inspect.isclass(worker_cls):
+            probe_target: Any = worker_cls
+        else:
+            probe = run_parser.create_worker_parser("__probe__", None)
+            probe_target = probe
+        try:
+            cb_set, mw_set = self._discover_allowed_methods(
+                probe_target,
+                strict=self.strict,
+                allowed_callbacks=allowed_callbacks,
+                allowed_midwares=allowed_midwares,
+            )
+        finally:
+            if probe is not None and hasattr(probe, "close"):
+                try:
+                    probe.close()
+                except Exception:
+                    pass
+
+        self._run_parsers[parser_name] = run_parser
+        self._parsers.pop(parser_name, None)
+        self._factories.pop(parser_name, None)
+        self._locks.pop(parser_name, None)
         self._allowed_callbacks[parser_name] = cb_set
         self._allowed_midwares[parser_name] = mw_set
         return parser_name
@@ -449,6 +699,7 @@ class ParserRegistry:
                     pass
         self._factories[parser_name] = factory
         self._parsers.pop(parser_name, None)
+        self._run_parsers.pop(parser_name, None)
         self._locks.pop(parser_name, None)
         self._allowed_callbacks[parser_name] = cb_set
         self._allowed_midwares[parser_name] = mw_set
@@ -457,18 +708,50 @@ class ParserRegistry:
     def has_factory(self, parser_name: str) -> bool:
         return parser_name in self._factories
 
-    def create_worker_instance(self, parser_name: str) -> Tuple[Any, bool]:
+    def is_run_parser(self, parser_name: str) -> bool:
+        return parser_name in self._run_parsers
+
+    def get_run_parser(self, parser_name: str) -> Any:
+        if parser_name not in self._run_parsers:
+            raise DeserializationError(f"Parser {parser_name!r} is not a RunParser")
+        return self._run_parsers[parser_name]
+
+    def shared_parsers(self) -> List[Tuple[str, Any]]:
+        return list(self._parsers.items())
+
+    def create_worker_instance(
+        self,
+        parser_name: str,
+        *,
+        worker_id: str = "",
+        run_state: Any = None,
+    ) -> Tuple[Any, bool]:
         """
         Return (parser_instance, owned_by_worker).
-        Factory-registered parsers yield a fresh worker-owned instance; instance-registered
-        parsers return the shared instance with owned_by_worker=False.
+        RunParser / factory-registered parsers yield a fresh worker-owned instance with
+        run_state propagated; instance-registered parsers return the shared instance with
+        owned_by_worker=False.
         """
+        if parser_name in self._run_parsers:
+            return (
+                self._run_parsers[parser_name].create_worker_parser(
+                    worker_id, run_state
+                ),
+                True,
+            )
         if parser_name in self._factories:
-            return self._factories[parser_name](), True
+            inst = self._factories[parser_name]()
+            if isinstance(run_state, Mapping):
+                for attr_k, attr_v in run_state.items():
+                    try:
+                        setattr(inst, attr_k, attr_v)
+                    except Exception:
+                        pass
+            return inst, True
         return self.get(parser_name), False
 
     def get_shared_lock(self, parser_name: str) -> Optional[threading.Lock]:
-        if parser_name in self._factories:
+        if parser_name in self._factories or parser_name in self._run_parsers:
             return None
         parser = self.get(parser_name)
         if getattr(parser, "thread_safe", False):
@@ -480,6 +763,8 @@ class ParserRegistry:
             return self._parsers[parser_name]
         if parser_name in self._factories:
             return self._factories[parser_name]()
+        if parser_name in self._run_parsers:
+            return self._run_parsers[parser_name].create_worker_parser("", None)
         raise DeserializationError(f"Unknown parser_name: {parser_name!r}")
 
     def names(self) -> List[str]:
@@ -487,10 +772,17 @@ class ParserRegistry:
         for name in self._factories:
             if name not in seen:
                 seen.append(name)
+        for name in self._run_parsers:
+            if name not in seen:
+                seen.append(name)
         return seen
 
     def __contains__(self, parser_name: str) -> bool:
-        return parser_name in self._parsers or parser_name in self._factories
+        return (
+            parser_name in self._parsers
+            or parser_name in self._factories
+            or parser_name in self._run_parsers
+        )
 
     def _validate_method_name(
         self, parser_name: str, method_name: str, *, kind: str
@@ -591,6 +883,7 @@ def serialize_request_v2(
     *,
     request_id: Optional[str] = None,
     run_id: Optional[str] = None,
+    field_encryptor: Optional[QueueFieldEncryptor] = None,
 ) -> str:
     """Serialize a Feapder Request into strict JSON Schema V2."""
     url = getattr(request, "url", None)
@@ -666,6 +959,17 @@ def serialize_request_v2(
     if not method:
         method = "POST" if (body is not None or json_body is not None) else "GET"
 
+    fp_policy = getattr(request, "fingerprint_policy", None)
+    fp_policy_payload = None
+    if fp_policy is not None:
+        fp_policy_payload = {
+            "include_method": bool(fp_policy.include_method),
+            "include_body": bool(fp_policy.include_body),
+            "include_headers": [str(h) for h in (fp_policy.include_headers or ())],
+            "include_cookies": bool(fp_policy.include_cookies),
+            "include_identity": [str(f) for f in (fp_policy.include_identity or ())],
+        }
+
     payload = {
         "schema_version": REQUEST_SCHEMA_VERSION,
         "request_id": request_id
@@ -702,16 +1006,117 @@ def serialize_request_v2(
         "proxy_key": getattr(request, "proxy_key", None),
         "options": options,
     }
+    if fp_policy_payload is not None:
+        payload["fingerprint_policy"] = fp_policy_payload
+
+    if field_encryptor is not None:
+        for field_name in _SENSITIVE_V2_TOP_FIELDS:
+            val = payload.get(field_name)
+            if field_name == "headers":
+                if val:
+                    payload[field_name] = field_encryptor.encrypt_value(val)
+            elif val is not None:
+                payload[field_name] = field_encryptor.encrypt_value(val)
+        if options:
+            encrypted_opts = dict(options)
+            for opt_name in _SENSITIVE_V2_OPTION_FIELDS:
+                if opt_name in encrypted_opts and encrypted_opts[opt_name] is not None:
+                    encrypted_opts[opt_name] = field_encryptor.encrypt_value(
+                        encrypted_opts[opt_name]
+                    )
+            payload["options"] = encrypted_opts
+    else:
+        for field_name in _SENSITIVE_V2_TOP_FIELDS:
+            if field_name in payload and payload[field_name] is not None:
+                payload[field_name] = QueueFieldEncryptor.escape_plaintext_envelope(
+                    payload[field_name]
+                )
+        if options:
+            escaped_opts = dict(options)
+            for opt_name in _SENSITIVE_V2_OPTION_FIELDS:
+                if opt_name in escaped_opts and escaped_opts[opt_name] is not None:
+                    escaped_opts[opt_name] = (
+                        QueueFieldEncryptor.escape_plaintext_envelope(
+                            escaped_opts[opt_name]
+                        )
+                    )
+            payload["options"] = escaped_opts
+
     return safe_dumps(payload)
+
+
+def _strict_bool(data: Dict[str, Any], field: str, default: bool) -> bool:
+    if field not in data or data[field] is None:
+        return default
+    val = data[field]
+    if not isinstance(val, bool):
+        raise DeserializationError(
+            f"Request V2 {field!r} must be a boolean, got {type(val).__name__}: {val!r}"
+        )
+    return val
+
+
+def _strict_optional_bool(data: Dict[str, Any], field: str) -> Optional[bool]:
+    if field not in data or data[field] is None:
+        return None
+    val = data[field]
+    if not isinstance(val, bool):
+        raise DeserializationError(
+            f"Request V2 {field!r} must be a boolean or null, got {type(val).__name__}: {val!r}"
+        )
+    return val
+
+
+def _strict_int(data: Dict[str, Any], field: str, default: int) -> int:
+    if field not in data or data[field] is None:
+        return default
+    val = data[field]
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise DeserializationError(
+            f"Request V2 {field!r} must be an integer, got {type(val).__name__}: {val!r}"
+        )
+    return val
+
+
+def _strict_non_neg_number(data: Dict[str, Any], field: str, default: float = 0) -> Any:
+    if field not in data or data[field] is None:
+        return default
+    val = data[field]
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise DeserializationError(
+            f"Request V2 {field!r} must be a number, got {type(val).__name__}: {val!r}"
+        )
+    if isinstance(val, float) and not math.isfinite(val):
+        raise DeserializationError(f"Request V2 {field!r} must be finite, got {val!r}")
+    if val < 0:
+        raise DeserializationError(f"Request V2 {field!r} must be >= 0, got {val!r}")
+    return val
 
 
 def deserialize_request_v2(
     payload_str: str,
     *,
     parser_registry: Optional[ParserRegistry] = None,
+    field_encryptor: Optional[QueueFieldEncryptor] = None,
 ):
     """Deserialize and validate a strict Queue V2 JSON payload into a Feapder Request."""
-    from feapder.network.request import Request
+    from feapder.network.request import FingerprintPolicy, Request
+
+    def _decrypt_sensitive(val: Any, field_name: str) -> Any:
+        if QueueFieldEncryptor.is_escaped_envelope(val):
+            return QueueFieldEncryptor.unescape_plaintext_envelope(val)
+        if QueueFieldEncryptor.is_encrypted_envelope(val):
+            if field_encryptor is None:
+                raise DeserializationError(
+                    f"Encrypted Request V2 field {field_name!r} requires a field_encryptor"
+                )
+            try:
+                return field_encryptor.decrypt_value(val)
+            except Exception as exc:
+                raise DeserializationError(
+                    f"Failed to decrypt Request V2 field {field_name!r}"
+                ) from exc
+        return val
 
     data = safe_loads(payload_str, allow_legacy_literal=False)
     if not isinstance(data, dict):
@@ -733,25 +1138,31 @@ def deserialize_request_v2(
         raise DeserializationError("Request V2 payload requires a non-empty 'url' string")
 
     parser_name = data.get("parser_name")
+    effective_parser_name = parser_name
+    if parser_registry is not None and not effective_parser_name:
+        reg_names = parser_registry.names()
+        if len(reg_names) == 1:
+            effective_parser_name = reg_names[0]
+
     callback = data.get("callback")
     if callback is not None:
         if not isinstance(callback, str) or callback.startswith("_") or "." in callback:
             raise DeserializationError(f"Invalid callback name in payload: {callback!r}")
-    if parser_registry is not None and parser_name:
-        parser_registry.validate_callback(parser_name, callback)
+    if parser_registry is not None and effective_parser_name:
+        parser_registry.validate_callback(effective_parser_name, callback)
 
     download_midware = data.get("download_midware")
     if isinstance(download_midware, list):
         for name in download_midware:
             if not isinstance(name, str) or name.startswith("_") or "." in name:
                 raise DeserializationError(f"Invalid download_midware name: {name!r}")
-            if parser_registry is not None and parser_name:
-                parser_registry.validate_midware(parser_name, name)
+            if parser_registry is not None and effective_parser_name:
+                parser_registry.validate_midware(effective_parser_name, name)
     elif isinstance(download_midware, str):
         if download_midware.startswith("_") or "." in download_midware:
             raise DeserializationError(f"Invalid download_midware name: {download_midware!r}")
-        if parser_registry is not None and parser_name:
-            parser_registry.validate_midware(parser_name, download_midware)
+        if parser_registry is not None and effective_parser_name:
+            parser_registry.validate_midware(effective_parser_name, download_midware)
     elif download_midware is not None and download_midware is not False:
         raise DeserializationError(
             f"Invalid download_midware type: {type(download_midware).__name__}"
@@ -763,14 +1174,20 @@ def deserialize_request_v2(
     unknown_opts = set(options.keys()) - _V2_ALLOWED_OPTIONS
     if unknown_opts:
         raise DeserializationError(f"Disallowed options in payload: {sorted(unknown_opts)}")
+    if options:
+        options = {
+            opt_k: (
+                _decrypt_sensitive(opt_v, f"options.{opt_k}")
+                if opt_k in _SENSITIVE_V2_OPTION_FIELDS
+                else opt_v
+            )
+            for opt_k, opt_v in options.items()
+        }
 
-    try:
-        priority = int(data.get("priority", 300))
-        retry_times = int(data.get("retry_times", 0))
-    except (TypeError, ValueError) as exc:
-        raise DeserializationError(
-            f"Invalid integer field in Request V2 payload: {exc}"
-        ) from exc
+    priority = _strict_int(data, "priority", 300)
+    retry_times = _strict_int(data, "retry_times", 0)
+    if retry_times < 0:
+        raise DeserializationError(f"Request V2 'retry_times' must be >= 0, got {retry_times!r}")
 
     method_val = data.get("method") or "GET"
     if not isinstance(method_val, str):
@@ -786,18 +1203,52 @@ def deserialize_request_v2(
         "parser_name": parser_name,
         "callback": callback,
         "download_midware": download_midware,
-        "filter_repeat": bool(data.get("filter_repeat", True)),
-        "auto_request": bool(data.get("auto_request", True)),
-        "request_sync": bool(data.get("request_sync", False)),
-        "use_session": data.get("use_session"),
-        "random_user_agent": bool(data.get("random_user_agent", True)),
-        "is_abandoned": bool(data.get("is_abandoned", False)),
-        "render": bool(data.get("render", False)),
-        "render_time": data.get("render_time", 0),
-        "make_absolute_links": data.get("make_absolute_links"),
+        "filter_repeat": _strict_bool(data, "filter_repeat", True),
+        "auto_request": _strict_bool(data, "auto_request", True),
+        "request_sync": _strict_bool(data, "request_sync", False),
+        "use_session": _strict_optional_bool(data, "use_session"),
+        "random_user_agent": _strict_bool(data, "random_user_agent", True),
+        "is_abandoned": _strict_bool(data, "is_abandoned", False),
+        "render": _strict_bool(data, "render", False),
+        "render_time": _strict_non_neg_number(data, "render_time", 0),
+        "make_absolute_links": _strict_optional_bool(data, "make_absolute_links"),
     }
 
-    raw_headers = data.get("headers")
+    raw_fp_policy = data.get("fingerprint_policy")
+    if raw_fp_policy is not None:
+        if not isinstance(raw_fp_policy, dict):
+            raise DeserializationError("'fingerprint_policy' must be a JSON object")
+        unknown_fp = set(raw_fp_policy.keys()) - _FINGERPRINT_POLICY_FIELDS
+        if unknown_fp:
+            raise DeserializationError(
+                f"Unexpected fields in fingerprint_policy: {sorted(unknown_fp)}"
+            )
+        raw_inc_headers = raw_fp_policy.get("include_headers", [])
+        if not isinstance(raw_inc_headers, list) or not all(
+            isinstance(x, str) for x in raw_inc_headers
+        ):
+            raise DeserializationError(
+                "fingerprint_policy.include_headers must be a list of strings"
+            )
+        raw_inc_identity = raw_fp_policy.get(
+            "include_identity",
+            ["account_id", "region", "session_scope", "client_profile"],
+        )
+        if not isinstance(raw_inc_identity, list) or not all(
+            isinstance(x, str) for x in raw_inc_identity
+        ):
+            raise DeserializationError(
+                "fingerprint_policy.include_identity must be a list of strings"
+            )
+        req_kwargs["fingerprint_policy"] = FingerprintPolicy(
+            include_method=_strict_bool(raw_fp_policy, "include_method", True),
+            include_body=_strict_bool(raw_fp_policy, "include_body", True),
+            include_headers=tuple(raw_inc_headers),
+            include_cookies=_strict_bool(raw_fp_policy, "include_cookies", False),
+            include_identity=tuple(raw_inc_identity),
+        )
+
+    raw_headers = _decrypt_sensitive(data.get("headers"), "headers")
     if raw_headers is not None:
         if not isinstance(raw_headers, Mapping):
             raise DeserializationError("'headers' must be a JSON object")
@@ -805,12 +1256,15 @@ def deserialize_request_v2(
             req_kwargs["headers"] = dict(raw_headers)
     if data.get("params") is not None:
         req_kwargs["params"] = data["params"]
-    if data.get("body") is not None:
-        req_kwargs["data"] = _restore_bytes_envelopes(data["body"])
-    if data.get("json") is not None:
-        req_kwargs["json"] = data["json"]
-    if data.get("cookies") is not None:
-        req_kwargs["cookies"] = data["cookies"]
+    raw_body = _decrypt_sensitive(data.get("body"), "body")
+    if raw_body is not None:
+        req_kwargs["data"] = _restore_bytes_envelopes(raw_body)
+    raw_json = _decrypt_sensitive(data.get("json"), "json")
+    if raw_json is not None:
+        req_kwargs["json"] = raw_json
+    raw_cookies = _decrypt_sensitive(data.get("cookies"), "cookies")
+    if raw_cookies is not None:
+        req_kwargs["cookies"] = raw_cookies
 
     for opt_k, opt_v in options.items():
         if opt_k == "timeout" and isinstance(opt_v, list) and len(opt_v) == 2:

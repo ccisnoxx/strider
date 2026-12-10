@@ -8,6 +8,7 @@ Created on 2018-07-25 11:41:57
 @email:  boris_liu@foxmail.com
 """
 import os
+from typing import Any, Dict, Iterable, Optional
 
 import feapder.utils.tools as tools
 from feapder.core.exceptions import SpiderRuntimeError
@@ -124,9 +125,68 @@ class BaseParser(object):
         pass
 
 
+class WorkerParser(BaseParser):
+    """Per-worker isolated parser instance created for a single ParserWorker thread."""
+
+    def __init__(
+        self,
+        worker_id: str = "",
+        run_state: Optional[Any] = None,
+    ):
+        self.worker_id = worker_id
+        self.run_state = run_state
+
+    def open(self) -> None:
+        """Initialize worker-local resources on the worker thread before parsing."""
+        pass
+
+    def close(self) -> None:
+        """Release worker-local resources cleanly when the worker thread exits."""
+        pass
+
+
+class RunParser:
+    """
+    Two-level parser coordinator separating run-scoped setup/seeding/teardown
+    from per-worker isolated `WorkerParser` execution.
+    """
+
+    name: Optional[str] = None
+    worker_parser_cls: Optional[type] = None
+
+    def start(self) -> Any:
+        """Initialize run-scoped state once before seeding and workers start."""
+        return {}
+
+    def seed(self) -> Iterable[Any]:
+        """Yield initial Request, Item, or callable seeds for this run."""
+        return ()
+
+    def create_worker_parser(
+        self, worker_id: str, run_state: Any = None
+    ) -> WorkerParser:
+        """Create a thread-exclusive WorkerParser for `worker_id` using `run_state`."""
+        if self.worker_parser_cls is not None:
+            return self.worker_parser_cls(worker_id=worker_id, run_state=run_state)
+        raise NotImplementedError(
+            f"{self.__class__.__name__} must implement create_worker_parser(worker_id, run_state)"
+        )
+
+    def finish(self, run_state: Any = None) -> None:
+        """Finalize run-scoped state once AFTER all worker threads have exited."""
+        pass
+
+    def close(self) -> None:
+        """Optional run-scoped cleanup invoked after finish()."""
+        pass
+
+
+_DEFERRED_MYSQLDB = object()
+
+
 class TaskParser(BaseParser):
     def __init__(self, task_table, task_state, mysqldb=None):
-        self._mysqldb = mysqldb or MysqlDB()  # mysqldb
+        self._mysqldb = None if mysqldb is _DEFERRED_MYSQLDB else (mysqldb or MysqlDB())  # mysqldb
 
         self._task_state = task_state  # mysql中任务表的state字段名
         self._task_table = task_table  # mysql中的任务表
@@ -158,6 +218,22 @@ class TaskParser(BaseParser):
         ---------
         @result:
         """
+        v2_source = self.__dict__.get("_v2_task_source")
+        if v2_source is not None:
+            tid = str(task_id)
+            if state == 1:
+                ok = bool(v2_source.ack_task(tid))
+            else:
+                ok = bool(v2_source.nack_task(tid, permanent=(state == -1)))
+            if ok:
+                mark_fn = self.__dict__.get("_v2_mark_explicit_task")
+                if callable(mark_fn):
+                    mark_fn(tid)
+                else:
+                    tracker = self.__dict__.get("_v2_task_explicit_ack")
+                    if isinstance(tracker, set):
+                        tracker.add(tid)
+            return
 
         kwargs["id"] = task_id
         kwargs[self._task_state] = state
@@ -182,6 +258,16 @@ class TaskParser(BaseParser):
         @param kwargs:
         @return:
         """
+        v2_source = self.__dict__.get("_v2_task_source")
+        if v2_source is not None:
+            mark_fn = self.__dict__.get("_v2_mark_explicit_task")
+            if callable(mark_fn):
+                mark_fn(str(task_id))
+            else:
+                tracker = self.__dict__.get("_v2_task_explicit_ack")
+                if isinstance(tracker, set):
+                    tracker.add(str(task_id))
+
         kwargs["id"] = task_id
         kwargs[self._task_state] = state
 
@@ -215,6 +301,9 @@ class BatchParser(TaskParser):
         ---------
         @result:
         """
+        v2_batch_date = self.__dict__.get("_v2_batch_date")
+        if v2_batch_date:
+            return v2_batch_date
 
         batch_date = os.environ.get("batch_date")
         if not batch_date:

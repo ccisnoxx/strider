@@ -433,11 +433,13 @@ def test_b2_deterministic_child_ids_and_partial_multi_pipeline_retry(local_redis
     class _FanoutParser(BaseParser):
         name = "fanout"
 
+        @callback_decorator
         def parse_parent(self, request, response):
             yield Request("https://example.com/child/1", callback="parse_child")
             yield Request("https://example.com/child/2", callback="parse_child")
             yield _OrderItem(order_id="ord-1")
 
+        @callback_decorator
         def parse_child(self, request, response):
             child_parse_calls.append(request.url)
             return []
@@ -677,7 +679,7 @@ def test_b2_parser_registry_strict_allowlist_blocks_lifecycle_methods():
         def parse_page(self, request, response):
             return []
 
-    reg = ParserRegistry([NormalParser()])
+    reg = ParserRegistry([NormalParser()], strict=False)
     # Lifecycle/framework methods (including download_midware & Spider methods) are blocked as callbacks
     for forbidden in (
         "close",

@@ -15,7 +15,9 @@ from feapder.core.serialization import (
     DeserializationError,
     ParserRegistry,
     SerializationError,
+    callback as callback_decorator,
     deserialize_request_v2,
+    download_midware as midware_decorator,
     safe_dumps,
     safe_loads,
     serialize_request_v2,
@@ -27,9 +29,11 @@ class SampleParser(BaseParser):
     def parse(self, request, response):
         return []
 
+    @callback_decorator
     def parse_detail(self, request, response):
         return []
 
+    @midware_decorator
     def custom_midware(self, request):
         return request
 
