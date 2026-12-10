@@ -40,6 +40,27 @@ class AirSpiderRequestBuffer:
                     to_md5=False, name=dedup_name, **setting.REQUEST_FILTER_SETTING
                 )
 
+    def check_exist_request(self, request) -> bool:
+        """Read-only dedup check without mutating the dedup store."""
+        if (
+            request.filter_repeat
+            and setting.REQUEST_FILTER_ENABLE
+            and self.__class__.dedup is not None
+            and self.__class__.dedup.get(request.fingerprint)
+        ):
+            log.debug("request已存在  url = %s" % request.url)
+            return True
+        return False
+
+    def commit_requests_dedup(self, fingerprints) -> None:
+        """Commit deduplication fingerprints ONLY after queue persistence succeeds."""
+        if (
+            fingerprints
+            and setting.REQUEST_FILTER_ENABLE
+            and self.__class__.dedup is not None
+        ):
+            self.__class__.dedup.add(list(fingerprints), skip_check=True)
+
     def is_exist_request(self, request):
         if (
             request.filter_repeat
@@ -63,6 +84,7 @@ class RequestBuffer(AirSpiderRequestBuffer, threading.Thread):
         threading.Thread.__init__(self)
 
         self._stop_event = threading.Event()
+        self._flush_lock = threading.Lock()
         self._is_adding_to_db = False
 
         self._requests_deque = collections.deque()
@@ -72,6 +94,13 @@ class RequestBuffer(AirSpiderRequestBuffer, threading.Thread):
         self._table_failed_request = setting.TAB_FAILED_REQUESTS.format(
             redis_key=redis_key
         )
+
+    def _get_flush_lock(self) -> threading.Lock:
+        lock = self.__dict__.get("_flush_lock")
+        if lock is None:
+            lock = threading.Lock()
+            self._flush_lock = lock
+        return lock
 
     @property
     def _thread_stop(self):
@@ -129,70 +158,117 @@ class RequestBuffer(AirSpiderRequestBuffer, threading.Thread):
         return self._is_adding_to_db
 
     def __add_request_to_db(self):
-        request_list = []
-        prioritys = []
-        callbacks = []
+        with self._get_flush_lock():
+            request_list = []
+            prioritys = []
+            pending_requests = []
+            pending_fingerprints = []
+            seen_fingerprints = set()
+            persisted_serialized = set()
+            callbacks = []
 
-        try:
-            while self._requests_deque:
-                request = self._requests_deque.popleft()
-                self._is_adding_to_db = True
+            use_legacy_exist_check = (
+                "is_exist_request" in self.__dict__
+                or type(self).is_exist_request is not AirSpiderRequestBuffer.is_exist_request
+            )
 
-                if callable(request):
-                    # 函数
-                    # 注意：应该考虑闭包情况。闭包情况可写成
-                    # def test(xxx = xxx):
-                    #     # TODO 业务逻辑 使用 xxx
-                    # 这么写不会导致xxx为循环结束后的最后一个值
-                    callbacks.append(request)
-                    continue
-
-                priority = request.priority
-
-                # 先校验并序列化，避免单条非法 Request 毒化去重集合或丢弃同批合法请求
+            def _persist_batch():
+                if not request_list:
+                    return
                 try:
-                    serialized = safe_dumps(request.to_dict)
-                except Exception as exc:
-                    log.error(
-                        "Dropping non-serializable request url=%s error=%s",
-                        getattr(request, "url", None),
-                        exc,
-                    )
-                    continue
-
-                # 如果需要去重并且库中已重复 则continue
-                if self.is_exist_request(request):
-                    continue
+                    self._db.zadd(self._table_request, request_list, prioritys)
+                except Exception:
+                    # Rollback unpersisted requests & callbacks back to the front of the deque
+                    # in original order without polluting dedup.
+                    for cb in reversed(callbacks):
+                        self._requests_deque.appendleft(cb)
+                    callbacks.clear()
+                    for req in reversed(pending_requests):
+                        self._requests_deque.appendleft(req)
+                    raise
                 else:
+                    persisted_serialized.update(request_list)
+                    if not use_legacy_exist_check and pending_fingerprints:
+                        try:
+                            self.commit_requests_dedup(pending_fingerprints)
+                        except Exception as dedup_exc:
+                            log.warning(
+                                "RequestBuffer persisted batch to Redis but dedup commit failed: %s",
+                                dedup_exc,
+                            )
+                    request_list.clear()
+                    prioritys.clear()
+                    pending_requests.clear()
+                    pending_fingerprints.clear()
+
+            try:
+                while self._requests_deque:
+                    request = self._requests_deque.popleft()
+                    self._is_adding_to_db = True
+
+                    if callable(request):
+                        # 函数
+                        # 注意：应该考虑闭包情况。闭包情况可写成
+                        # def test(xxx = xxx):
+                        #     # TODO 业务逻辑 使用 xxx
+                        # 这么写不会导致xxx为循环结束后的最后一个值
+                        callbacks.append(request)
+                        continue
+
+                    priority = request.priority
+
+                    # 先校验并序列化，避免单条非法 Request 毒化去重集合或丢弃同批合法请求
+                    try:
+                        serialized = safe_dumps(request.to_dict)
+                    except Exception as exc:
+                        log.error(
+                            "Dropping non-serializable request url=%s error=%s",
+                            getattr(request, "url", None),
+                            exc,
+                        )
+                        continue
+
+                    # 去重检查（默认只读检查，等待 Redis ZADD 成功后再提交去重标记）
+                    if use_legacy_exist_check:
+                        if self.is_exist_request(request):
+                            continue
+                    else:
+                        if request.filter_repeat and setting.REQUEST_FILTER_ENABLE:
+                            fp = request.fingerprint
+                            if fp in seen_fingerprints or self.check_exist_request(request):
+                                continue
+                            seen_fingerprints.add(fp)
+                            pending_fingerprints.append(fp)
+
                     request_list.append(serialized)
                     prioritys.append(priority)
+                    pending_requests.append(request)
 
-                if len(request_list) > MAX_URL_COUNT:
-                    self._db.zadd(self._table_request, request_list, prioritys)
-                    request_list = []
-                    prioritys = []
+                    if len(request_list) > MAX_URL_COUNT:
+                        _persist_batch()
 
-            # 入库
-            if request_list:
-                self._db.zadd(self._table_request, request_list, prioritys)
+                # 入库
+                _persist_batch()
 
-            # 执行回调
-            for callback in callbacks:
-                try:
-                    callback()
-                except Exception as e:
-                    log.exception(e)
+                # 执行回调
+                for callback in callbacks:
+                    try:
+                        callback()
+                    except Exception as e:
+                        log.exception(e)
 
-            # 删除已做任务
-            if self._del_requests_deque:
-                request_done_list = []
-                while self._del_requests_deque:
-                    request_done_list.append(self._del_requests_deque.popleft())
+                # 删除已做任务
+                if self._del_requests_deque:
+                    request_done_list = []
+                    while self._del_requests_deque:
+                        request_done_list.append(self._del_requests_deque.popleft())
 
-                # 去掉request_list中的requests， 否则可能会将刚添加的request删除
-                request_done_list = list(set(request_done_list) - set(request_list))
+                    # 去掉刚持久化的 requests，否则可能会将刚添加的 request 删除
+                    request_done_list = list(
+                        set(request_done_list) - persisted_serialized
+                    )
 
-                if request_done_list:
-                    self._db.zrem(self._table_request, request_done_list)
-        finally:
-            self._is_adding_to_db = False
+                    if request_done_list:
+                        self._db.zrem(self._table_request, request_done_list)
+            finally:
+                self._is_adding_to_db = False

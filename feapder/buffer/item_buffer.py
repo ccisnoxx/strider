@@ -8,11 +8,13 @@ Created on 2018-06-19 17:17
 @email: boris_liu@foxmail.com
 """
 
+import collections
 import datetime
 from decimal import Decimal
+import hashlib
 import math
 import threading
-from queue import Queue
+from queue import Empty, Full, Queue
 
 import feapder.utils.tools as tools
 from feapder import setting
@@ -24,6 +26,7 @@ from feapder.pipelines import BasePipeline
 from feapder.pipelines.mysql_pipeline import MysqlPipeline
 from feapder.utils import metrics
 from feapder.utils.log import log
+from feapder.utils.redact import redact_value
 
 MYSQL_PIPELINE_PATH = "feapder.pipelines.mysql_pipeline.MysqlPipeline"
 
@@ -46,6 +49,20 @@ def _normalize_for_failed_dump(value):
     return str(value)
 
 
+def _compute_batch_key(op: str, table: str, datas, requests) -> str:
+    payload = _normalize_for_failed_dump(
+        {
+            "op": op,
+            "table": table,
+            "requests": list(requests or ()),
+            "datas": datas,
+        }
+    )
+    raw = safe_dumps(payload, allow_bytes_envelope=True)
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+    return f"{op}:{table}:{digest}"
+
+
 class ItemBuffer(threading.Thread):
     dedup = None
     __redis_db = None
@@ -55,6 +72,7 @@ class ItemBuffer(threading.Thread):
             super(ItemBuffer, self).__init__()
 
             self._stop_event = threading.Event()
+            self._flush_lock = threading.Lock()
             self._is_adding_to_db = False
             self._redis_key = redis_key
             self._task_table = task_table
@@ -97,10 +115,50 @@ class ItemBuffer(threading.Thread):
                         **setting.ITEM_FILTER_SETTING,
                     )
 
-            # 导出重试的次数
+            # 按事件/批次隔离的有界重试状态与已成功 Pipeline 集合（防止键漂移导致内存泄漏）
+            self._batch_retry_counts = collections.OrderedDict()
+            self._batch_succeeded_pipelines = collections.OrderedDict()
+            self._air_retry_batches = collections.deque()
+            self.air_failed_items = collections.deque(maxlen=1000)
+
+            # 兼容保留字段：仅同步当前未完成批次的最高重试次数，成功后复位
             self.export_retry_times = 0
             # 导出失败的次数 TODO 非air爬虫使用redis统计
             self.export_falied_times = 0
+
+    def _get_flush_lock(self) -> threading.Lock:
+        lock = self.__dict__.get("_flush_lock")
+        if lock is None:
+            lock = threading.Lock()
+            self._flush_lock = lock
+        return lock
+
+    def _get_retry_counts(self):
+        counts = self.__dict__.get("_batch_retry_counts")
+        if not isinstance(counts, collections.OrderedDict):
+            counts = collections.OrderedDict(counts or {})
+            self._batch_retry_counts = counts
+        return counts
+
+    def _get_succeeded_pipelines_map(self):
+        mapping = self.__dict__.get("_batch_succeeded_pipelines")
+        if not isinstance(mapping, collections.OrderedDict):
+            mapping = collections.OrderedDict(mapping or {})
+            self._batch_succeeded_pipelines = mapping
+        return mapping
+
+    @staticmethod
+    def _set_bounded(mapping: collections.OrderedDict, key, value, maxsize: int = 10000):
+        mapping[key] = value
+        mapping.move_to_end(key)
+        while len(mapping) > maxsize:
+            mapping.popitem(last=False)
+
+    def _get_air_retry_batches(self):
+        return self.__dict__.setdefault("_air_retry_batches", collections.deque())
+
+    def _get_air_failed_items(self):
+        return self.__dict__.setdefault("air_failed_items", collections.deque(maxlen=1000))
 
     @property
     def redis_db(self):
@@ -158,55 +216,83 @@ class ItemBuffer(threading.Thread):
         self._items_queue.put(item)
 
     def flush(self):
-        try:
-            items = []
-            update_items = []
-            requests = []
-            callbacks = []
-            items_fingerprints = []
-            data_count = 0
+        with self._get_flush_lock():
+            popped_raw = []
+            try:
+                # 先处理 AirSpider 上一轮失败待重试批次
+                air_retries = self._get_air_retry_batches()
+                pending_air_count = len(air_retries)
+                for _ in range(pending_air_count):
+                    retry_batch = air_retries.popleft()
+                    self.__add_item_to_db(
+                        retry_batch["items"],
+                        retry_batch["update_items"],
+                        retry_batch["requests"],
+                        retry_batch["callbacks"],
+                        retry_batch["items_fingerprints"],
+                    )
 
-            while not self._items_queue.empty():
-                data = self._items_queue.get_nowait()
-                data_count += 1
+                items = []
+                update_items = []
+                requests = []
+                callbacks = []
+                items_fingerprints = []
+                data_count = 0
 
-                # data 分类
-                if callable(data):
-                    callbacks.append(data)
+                while not self._items_queue.empty():
+                    try:
+                        data = self._items_queue.get_nowait()
+                    except Empty:
+                        break
+                    popped_raw.append(data)
+                    data_count += 1
 
-                elif isinstance(data, UpdateItem):
-                    update_items.append(data)
+                    # data 分类
+                    if callable(data):
+                        callbacks.append(data)
 
-                elif isinstance(data, Item):
-                    items.append(data)
-                    if setting.ITEM_FILTER_ENABLE:
-                        items_fingerprints.append(data.fingerprint)
+                    elif isinstance(data, UpdateItem):
+                        update_items.append(data)
 
-                else:  # request-redis
-                    requests.append(data)
+                    elif isinstance(data, Item):
+                        items.append(data)
+                        if setting.ITEM_FILTER_ENABLE:
+                            items_fingerprints.append(data.fingerprint)
 
-                if data_count >= setting.ITEM_UPLOAD_BATCH_MAX_SIZE:
+                    else:  # request-redis
+                        requests.append(data)
+
+                    if data_count >= setting.ITEM_UPLOAD_BATCH_MAX_SIZE:
+                        self.__add_item_to_db(
+                            items, update_items, requests, callbacks, items_fingerprints
+                        )
+                        popped_raw.clear()
+
+                        items = []
+                        update_items = []
+                        requests = []
+                        callbacks = []
+                        items_fingerprints = []
+                        data_count = 0
+
+                if data_count:
                     self.__add_item_to_db(
                         items, update_items, requests, callbacks, items_fingerprints
                     )
+                    popped_raw.clear()
 
-                    items = []
-                    update_items = []
-                    requests = []
-                    callbacks = []
-                    items_fingerprints = []
-                    data_count = 0
-
-            if data_count:
-                self.__add_item_to_db(
-                    items, update_items, requests, callbacks, items_fingerprints
-                )
-
-        except Exception as e:
-            log.exception(e)
+            except Exception as e:
+                log.exception(e)
+                # 意外异常时尽量将尚未派发的数据回退队列，避免静默丢失
+                for raw_item in popped_raw:
+                    try:
+                        self._items_queue.put_nowait(raw_item)
+                    except Full:
+                        log.error("ItemBuffer rollback failed: queue is full")
+                        break
 
     def get_items_count(self):
-        return self._items_queue.qsize()
+        return self._items_queue.qsize() + len(self._get_air_retry_batches())
 
     def is_adding_to_db(self):
         return self._is_adding_to_db
@@ -282,9 +368,34 @@ class ItemBuffer(threading.Thread):
 
         return datas_dict
 
-    def __export_to_db(self, table, datas, is_update=False, update_keys=(), used_pipelines=None):
+    def __export_to_db(
+        self,
+        table,
+        datas,
+        is_update=False,
+        update_keys=(),
+        used_pipelines=None,
+        batch_key=None,
+    ):
         pipelines = used_pipelines or self._pipelines  # 优先采用指定的pipelines
-        for pipeline in pipelines:
+        succeeded_map = self._get_succeeded_pipelines_map()
+        if batch_key:
+            done_pipelines = succeeded_map.get(batch_key)
+            if done_pipelines is None:
+                done_pipelines = set()
+                self._set_bounded(succeeded_map, batch_key, done_pipelines)
+            else:
+                succeeded_map.move_to_end(batch_key)
+        else:
+            done_pipelines = set()
+
+        for idx, pipeline in enumerate(pipelines):
+            pipeline_id = (
+                f"{idx}:{pipeline.__class__.__module__}.{pipeline.__class__.__qualname__}"
+            )
+            if pipeline_id in done_pipelines:
+                continue
+
             if is_update:
                 if table == self._task_table and not isinstance(
                         pipeline, MysqlPipeline
@@ -301,7 +412,7 @@ class ItemBuffer(threading.Thread):
 
                 if not ok:
                     log.error(
-                        f"{pipeline.__class__.__name__} 更新数据失败. table: {table}  items: {datas}"
+                        f"{pipeline.__class__.__name__} 更新数据失败. table: {table}  items: {redact_value(datas)}"
                     )
                     return False
 
@@ -316,27 +427,34 @@ class ItemBuffer(threading.Thread):
 
                 if not ok:
                     log.error(
-                        f"{pipeline.__class__.__name__} 保存数据失败. table: {table}  items: {datas}"
+                        f"{pipeline.__class__.__name__} 保存数据失败. table: {table}  items: {redact_value(datas)}"
                     )
                     return False
 
+            done_pipelines.add(pipeline_id)
+
         # 若是任务表, 且上面的pipeline里没mysql，则需调用mysql更新任务
         if not self._have_mysql_pipeline and is_update and table == self._task_table:
-            try:
-                ok = self.mysql_pipeline.update_items(
-                    table, datas, update_keys=update_keys
-                )
-            except Exception as e:
-                log.error(
-                    f"{self.mysql_pipeline.__class__.__name__} 更新数据异常. table: {table} error: {e}"
-                )
-                return False
-            if not ok:
-                log.error(
-                    f"{self.mysql_pipeline.__class__.__name__} 更新数据失败. table: {table}  items: {datas}"
-                )
-                return False
+            task_mysql_id = "task_mysql_pipeline"
+            if task_mysql_id not in done_pipelines:
+                try:
+                    ok = self.mysql_pipeline.update_items(
+                        table, datas, update_keys=update_keys
+                    )
+                except Exception as e:
+                    log.error(
+                        f"{self.mysql_pipeline.__class__.__name__} 更新数据异常. table: {table} error: {e}"
+                    )
+                    return False
+                if not ok:
+                    log.error(
+                        f"{self.mysql_pipeline.__class__.__name__} 更新数据失败. table: {table}  items: {redact_value(datas)}"
+                    )
+                    return False
+                done_pipelines.add(task_mysql_id)
 
+        if batch_key:
+            succeeded_map.pop(batch_key, None)
         self.metric_datas(table=table, datas=datas)
         return True
 
@@ -345,10 +463,19 @@ class ItemBuffer(threading.Thread):
     ):
         export_success = True
         self._is_adding_to_db = True
+        retry_counts = self._get_retry_counts()
+        succeeded_map = self._get_succeeded_pipelines_map()
+
+        orig_items = list(items)
+        orig_update_items = list(update_items)
+        orig_fingerprints = list(items_fingerprints)
+
         try:
             # 去重
             if setting.ITEM_FILTER_ENABLE:
                 items, items_fingerprints = self.__dedup_items(items, items_fingerprints)
+                orig_items = list(items)
+                orig_fingerprints = list(items_fingerprints)
 
             # 分捡（返回值包含 pipelines_dict）
             items_dict = self.__pick_items(items)
@@ -356,9 +483,15 @@ class ItemBuffer(threading.Thread):
 
             # item批量入库
             failed_items = {"add": [], "update": [], "requests": []}
+            failed_batch_keys = []
+            failed_add_tables = set()
+            failed_update_tables = set()
+            succeeded_batch_keys = []
+
             while items_dict:
                 table, datas = items_dict.popitem()
                 used_pipelines = self._item_pipelines.get(table)
+                batch_key = _compute_batch_key("add", table, datas, requests)
 
                 log.debug(
                     """
@@ -366,17 +499,27 @@ class ItemBuffer(threading.Thread):
                     表名: %s
                     datas: %s
                         """
-                    % (table, tools.dumps_json(datas, indent=16))
+                    % (table, tools.dumps_json(redact_value(datas), indent=16))
                 )
 
-                if not self.__export_to_db(table, datas, used_pipelines=used_pipelines):
+                if not self.__export_to_db(
+                    table,
+                    datas,
+                    used_pipelines=used_pipelines,
+                    batch_key=batch_key,
+                ):
                     export_success = False
+                    failed_batch_keys.append(batch_key)
+                    failed_add_tables.add(table)
                     failed_items["add"].append({"table": table, "datas": datas})
+                else:
+                    succeeded_batch_keys.append(batch_key)
 
             # 执行批量update
             while update_items_dict:
                 table, datas = update_items_dict.popitem()
                 used_pipelines = self._item_pipelines.get(table)
+                batch_key = _compute_batch_key("update", table, datas, requests)
 
                 log.debug(
                     """
@@ -384,17 +527,31 @@ class ItemBuffer(threading.Thread):
                     表名: %s
                     datas: %s
                         """
-                    % (table, tools.dumps_json(datas, indent=16))
+                    % (table, tools.dumps_json(redact_value(datas), indent=16))
                 )
 
                 update_keys = self._item_update_keys.get(table)
                 if not self.__export_to_db(
-                        table, datas, is_update=True, update_keys=update_keys, used_pipelines=used_pipelines
+                    table,
+                    datas,
+                    is_update=True,
+                    update_keys=update_keys,
+                    used_pipelines=used_pipelines,
+                    batch_key=batch_key,
                 ):
                     export_success = False
+                    failed_batch_keys.append(batch_key)
+                    failed_update_tables.add(table)
                     failed_items["update"].append(
                         {"table": table, "datas": datas, "update_keys": update_keys}
                     )
+                else:
+                    succeeded_batch_keys.append(batch_key)
+
+            # 清理本次已成功批次的独立重试计数
+            for bk in succeeded_batch_keys:
+                retry_counts.pop(bk, None)
+                succeeded_map.pop(bk, None)
 
             if export_success:
                 # 执行回调
@@ -413,10 +570,21 @@ class ItemBuffer(threading.Thread):
                 if setting.ITEM_FILTER_ENABLE:
                     if items_fingerprints:
                         self.__class__.dedup.add(items_fingerprints, skip_check=True)
+
+                # 成功后同步/复位兼容计数
+                self.export_retry_times = max(retry_counts.values(), default=0)
             else:
                 failed_items["requests"] = requests
+                legacy_forced_retry = (
+                    self.export_retry_times if not retry_counts else 0
+                )
+                current_batch_retries = max(
+                    (retry_counts.get(bk, 0) for bk in failed_batch_keys),
+                    default=0,
+                )
+                effective_retries = max(current_batch_retries, legacy_forced_retry)
 
-                if self.export_retry_times > setting.EXPORT_DATA_MAX_RETRY_TIMES:
+                if effective_retries > setting.EXPORT_DATA_MAX_RETRY_TIMES:
                     if self._redis_key != "air_spider":
                         # 失败的item记录到redis（严格使用 JSON 序列化，自动兼容 datetime/Decimal/bytes）
                         self.redis_db.sadd(
@@ -433,10 +601,21 @@ class ItemBuffer(threading.Thread):
 
                         log.error(
                             "入库超过最大重试次数，不再重试，数据记录到redis，items:\n {}".format(
-                                tools.dumps_json(failed_items)
+                                tools.dumps_json(redact_value(failed_items))
                             )
                         )
-                    self.export_retry_times = 0
+                    else:
+                        self._get_air_failed_items().append(failed_items)
+                        log.error(
+                            "AirSpider 入库超过最大重试次数，已记录到内存失败队列，items:\n {}".format(
+                                tools.dumps_json(redact_value(failed_items))
+                            )
+                        )
+
+                    for bk in failed_batch_keys:
+                        retry_counts.pop(bk, None)
+                        succeeded_map.pop(bk, None)
+                    self.export_retry_times = max(retry_counts.values(), default=0)
 
                 else:
                     tip = ["入库不成功"]
@@ -458,14 +637,41 @@ class ItemBuffer(threading.Thread):
 
                     if self._redis_key != "air_spider":
                         tip.append("将自动重试")
+                    else:
+                        tip.append("AirSpider 将在内存中自动重试")
+                        # 仅保留失败表对应的 items，避免同批中已成功表被重复写入
+                        retry_items = []
+                        retry_fps = []
+                        for idx_it, it in enumerate(orig_items):
+                            t_name = self._item_tables.get(it.item_name) or it.table_name
+                            if t_name in failed_add_tables:
+                                retry_items.append(it)
+                                if idx_it < len(orig_fingerprints):
+                                    retry_fps.append(orig_fingerprints[idx_it])
+                        retry_update_items = [
+                            it
+                            for it in orig_update_items
+                            if (self._item_tables.get(it.item_name) or it.table_name)
+                            in failed_update_tables
+                        ]
+                        self._get_air_retry_batches().append(
+                            {
+                                "items": retry_items,
+                                "update_items": retry_update_items,
+                                "requests": list(requests),
+                                "callbacks": list(callbacks),
+                                "items_fingerprints": retry_fps,
+                            }
+                        )
 
-                    tip.append("失败items:\n {}".format(tools.dumps_json(failed_items)))
+                    tip.append("失败items:\n {}".format(tools.dumps_json(redact_value(failed_items))))
                     log.error("，".join(tip))
 
                     self.export_falied_times += 1
 
-                    if self._redis_key != "air_spider":
-                        self.export_retry_times += 1
+                    for bk in failed_batch_keys:
+                        self._set_bounded(retry_counts, bk, retry_counts.get(bk, 0) + 1)
+                    self.export_retry_times = max(retry_counts.values(), default=0)
 
                 if self.export_falied_times > setting.EXPORT_DATA_MAX_FAILED_TIMES:
                     # 报警
