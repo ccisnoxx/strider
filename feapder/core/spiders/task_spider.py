@@ -8,6 +8,7 @@ Created on 2020/4/22 12:06 AM
 @email: boris_liu@foxmail.com
 """
 
+import inspect
 import os
 import time
 import warnings
@@ -35,8 +36,8 @@ CONSOLE_PIPELINE_PATH = "feapder.pipelines.console_pipeline.ConsolePipeline"
 class TaskSpider(TaskParser, Scheduler):
     def __init__(
         self,
-        redis_key,
-        task_table,
+        redis_key=None,
+        task_table=None,
         task_table_type="mysql",
         task_keys=None,
         task_state="state",
@@ -54,6 +55,7 @@ class TaskSpider(TaskParser, Scheduler):
         keep_alive=None,
         batch_interval=0,
         use_mysql=True,
+        use_runtime_v2=True,
         **kwargs,
     ):
         """
@@ -96,9 +98,142 @@ class TaskSpider(TaskParser, Scheduler):
         @param task_order_by: 取任务时的排序条件 如 id desc
         @param batch_interval: 抓取时间间隔 默认为0 天为单位 多次启动时，只有当前时间与第一次抓取结束的时间间隔大于指定的时间间隔时，爬虫才启动
         @param use_mysql: 是否使用mysql数据库
+        @param use_runtime_v2: 是否运行在统一 RuntimeExecutor + Queue V2 + TaskSource 内核上（默认 True）
         ---------
         @result:
         """
+        self._use_runtime_v2 = bool(use_runtime_v2)
+        self._task_runner = None
+        self._v2_owned_task_source = False
+
+        if self._use_runtime_v2:
+            from feapder.core.legacy_adapter import (
+                build_runtime_config_from_spider,
+                validate_v2_migration_args,
+            )
+            from feapder.utils.tail_thread import TailThread
+
+            TailThread.__init__(self)
+            self._parsers = []
+            self._task_table = task_table
+            self._task_keys = task_keys
+            self._task_table_type = task_table_type
+            self._task_state = task_state
+            self._min_task_count = min_task_count
+            self._check_task_interval = check_task_interval
+            self._task_limit = task_limit
+            self._task_condition = task_condition
+            self._task_order_by = task_order_by
+            self._begin_callback = begin_callback
+            self._end_callback = end_callback
+            self._v2_stop_requested = False
+            self._is_more_parsers = True
+
+            if "auto_stop_when_spider_done" in kwargs:
+                resolved_keep_alive = not bool(kwargs.pop("auto_stop_when_spider_done"))
+            else:
+                resolved_keep_alive = keep_alive
+
+            self._v2_task_source = kwargs.pop("task_source", None)
+            self._v2_explicit_redis_key = redis_key
+            self._v2_queue_backend = kwargs.pop("queue_backend", "redis")
+            self._v2_thread_count = thread_count
+            self._v2_keep_alive = resolved_keep_alive
+            self._v2_queue = kwargs.pop("queue", None)
+            self._v2_pipelines = kwargs.pop("pipelines", None)
+            self._v2_pipeline_factory = kwargs.pop("pipeline_factory", None)
+            self._v2_downloader_factory = kwargs.pop("downloader_factory", None)
+            self._v2_render_downloader_factory = kwargs.pop(
+                "render_downloader_factory", None
+            )
+            self._v2_receipt_store = kwargs.pop("receipt_store", None)
+            self._v2_item_dedup = kwargs.pop("item_dedup", None)
+            self._v2_queue_governance = kwargs.pop("queue_governance", None)
+            self._v2_custom_setting = kwargs.pop("custom_setting", None)
+            self._v2_parameters = kwargs.pop("parameters", None)
+            self._v2_strict_callbacks = bool(kwargs.pop("strict_callbacks", False))
+            self._v2_run_id = kwargs.pop("run_id", None)
+            self._v2_worker_group_id = kwargs.pop("worker_group_id", None)
+            raw_strict_run_id = kwargs.pop("strict_run_id", None)
+            if raw_strict_run_id is not None:
+                self._v2_strict_run_id = bool(raw_strict_run_id)
+            elif self._v2_explicit_redis_key and self._v2_run_id is None:
+                # Explicit shared `redis_key` without pinned `run_id` implies multi-process
+                # sharing or restart-resume; avoid dead-lettering tasks from sibling runs.
+                self._v2_strict_run_id = False
+            else:
+                self._v2_strict_run_id = True
+            self._v2_result_conflict_policy = kwargs.pop(
+                "result_conflict_policy", "dead_letter"
+            )
+            self._v2_persist_task_result = bool(
+                kwargs.pop("persist_task_result", True)
+            )
+            self._v2_fail_on_start_callback_error = bool(
+                kwargs.pop("fail_on_start_callback_error", True)
+            )
+            self._v2_grace_period_seconds = float(
+                kwargs.pop("grace_period_seconds", 10.0)
+            )
+            self._v2_lease_seconds = kwargs.pop("lease_seconds", None)
+            self._v2_max_dispatch_retries = int(
+                kwargs.pop("max_dispatch_retries", 3)
+            )
+            self._v2_queue_partitions = int(kwargs.pop("queue_partitions", 1))
+            self._v2_enable_priority_fairness = bool(
+                kwargs.pop("enable_priority_fairness", False)
+            )
+            self._v2_high_priority_threshold = int(
+                kwargs.pop("high_priority_threshold", 100)
+            )
+            self._v2_high_priority_burst_limit = int(
+                kwargs.pop("high_priority_burst_limit", 4)
+            )
+            self._v2_field_encryptor = kwargs.pop("field_encryptor", None)
+            self._v2_hook_event_sink = kwargs.pop("hook_event_sink", None)
+            self._v2_clock = kwargs.pop("clock", time.time)
+
+            validate_v2_migration_args(
+                spider_cls=self.__class__.__name__,
+                delete_keys=delete_keys,
+                related_redis_key=related_redis_key,
+                related_batch_record=related_batch_record,
+                batch_interval=batch_interval,
+                allow_batch_interval=False,
+                unknown_kwargs=kwargs,
+            )
+
+            if self._v2_task_source is None and self._task_table_type == "mysql" and not self._task_keys:
+                raise ValueError("TaskSpider(task_table_type='mysql') requires task_keys or an explicit task_source")
+
+            preview_cfg = build_runtime_config_from_spider(
+                self,
+                redis_key=self._v2_explicit_redis_key,
+                queue_backend=self._v2_queue_backend,
+                thread_count=self._v2_thread_count,
+                keep_alive=self._v2_keep_alive,
+                grace_period_seconds=self._v2_grace_period_seconds,
+                lease_seconds=self._v2_lease_seconds,
+                custom_setting=self._v2_custom_setting,
+                parameters=self._v2_parameters,
+                queue_governance=self._v2_queue_governance,
+                worker_group_id=self._v2_worker_group_id,
+                strict_run_id=self._v2_strict_run_id,
+                result_conflict_policy=self._v2_result_conflict_policy,
+                persist_task_result=self._v2_persist_task_result,
+                fail_on_start_callback_error=self._v2_fail_on_start_callback_error,
+                queue_partitions=self._v2_queue_partitions,
+                enable_priority_fairness=self._v2_enable_priority_fairness,
+                high_priority_threshold=self._v2_high_priority_threshold,
+                high_priority_burst_limit=self._v2_high_priority_burst_limit,
+            )
+            self._v2_config = preview_cfg
+            self._redis_key = preview_cfg.queue_id
+            self._thread_count = preview_cfg.thread_count
+            self._keep_alive = preview_cfg.keep_alive
+            self._mysqldb = None
+            return
+
         Scheduler.__init__(
             self,
             redis_key=redis_key,
@@ -148,6 +283,27 @@ class TaskSpider(TaskParser, Scheduler):
         self._is_more_parsers = True  # 多模版类爬虫
 
     def add_parser(self, parser, **kwargs):
+        if getattr(self, "_use_runtime_v2", False):
+            if inspect.isclass(parser):
+                from feapder.core.base_parser import TaskParser, _DEFERRED_MYSQLDB
+
+                if issubclass(parser, TaskParser):
+                    inst = parser(
+                        self._task_table,
+                        self._task_state,
+                        _DEFERRED_MYSQLDB,
+                        **kwargs,
+                    )
+                else:
+                    inst = parser(**kwargs)
+                    inst._task_table = self._task_table
+                    inst._task_state = self._task_state
+                    inst._mysqldb = None
+            else:
+                inst = parser
+            self._parsers.append(inst)
+            return
+
         parser = parser(
             self._task_table,
             self._task_state,
@@ -156,6 +312,79 @@ class TaskSpider(TaskParser, Scheduler):
         )  # parser 实例化
         self._parsers.append(parser)
 
+    def _ensure_task_runner(self):
+        if self._task_runner is not None:
+            return self._task_runner
+        from feapder.core.serialization import ParserRegistry
+        from feapder.core.task_runtime import (
+            MysqlTaskSource,
+            RedisTaskSource,
+            TaskBatchRunner,
+        )
+
+        source = self._v2_task_source
+        if source is None:
+            if self._task_table_type == "mysql":
+                source = MysqlTaskSource(
+                    self._task_table,
+                    self._task_keys,
+                    task_state=self._task_state,
+                    task_condition=self._task_condition,
+                    task_order_by=self._task_order_by,
+                    mysql_config=self._v2_config.mysql,
+                )
+            elif self._task_table_type == "redis":
+                source = RedisTaskSource(
+                    self._task_table,
+                    redis_config=self._v2_config.redis,
+                )
+            else:
+                raise ValueError(
+                    f"Unsupported task_table_type={self._task_table_type!r}; "
+                    "expected 'mysql', 'redis', or explicit task_source"
+                )
+            self._v2_owned_task_source = True
+            self._v2_task_source = source
+
+        parsers = list(self._parsers) if self._parsers else [self]
+        registry = ParserRegistry(strict=self._v2_strict_callbacks)
+        for p in parsers:
+            registry.register(p)
+
+        self._task_runner = TaskBatchRunner(
+            self._v2_config,
+            parser_registry=registry,
+            task_source=source,
+            batch_coordinator=None,
+            min_task_count=self._min_task_count,
+            task_limit=self._task_limit,
+            check_task_interval=self._check_task_interval,
+            max_dispatch_retries=self._v2_max_dispatch_retries,
+            queue=self._v2_queue,
+            pipelines=self._v2_pipelines,
+            pipeline_factory=self._v2_pipeline_factory,
+            downloader_factory=self._v2_downloader_factory,
+            render_downloader_factory=self._v2_render_downloader_factory,
+            receipt_store=self._v2_receipt_store,
+            item_dedup=self._v2_item_dedup,
+            run_id=self._v2_run_id,
+            field_encryptor=self._v2_field_encryptor,
+            hook_event_sink=self._v2_hook_event_sink,
+            clock=self._v2_clock,
+        )
+        return self._task_runner
+
+    def stop_spider(self):
+        if getattr(self, "_use_runtime_v2", False):
+            self._v2_stop_requested = True
+            if self._task_runner is not None:
+                self._task_runner.stop(graceful=True)
+            return
+        super(TaskSpider, self).stop_spider()
+
+    def stop(self):
+        self.stop_spider()
+
     def start_monitor_task(self):
         """
         @summary: 监控任务状态
@@ -163,6 +392,15 @@ class TaskSpider(TaskParser, Scheduler):
         ---------
         @result:
         """
+        if getattr(self, "_use_runtime_v2", False):
+            from feapder.core.exceptions import MigrationError
+
+            raise MigrationError(
+                "TaskSpider.start_monitor_task() is replaced under Runtime V2: "
+                "call spider.run() directly (TaskBatchRunner unifies task claiming and execution), "
+                "or pass use_runtime_v2=False for the legacy two-process monitor/worker split."
+            )
+
         if not self._parsers:  # 不是多模版模式， 将自己注入到parsers，自己为模版
             self._is_more_parsers = False
             self._parsers.append(self)
@@ -509,6 +747,21 @@ class TaskSpider(TaskParser, Scheduler):
         ---------
         @result:
         """
+        if getattr(self, "_use_runtime_v2", False):
+            if getattr(self, "_v2_stop_requested", False):
+                return
+            runner = self._ensure_task_runner()
+            if callable(self._begin_callback):
+                self._begin_callback()
+            try:
+                runner.run_blocking()
+            finally:
+                if callable(self._end_callback):
+                    self._end_callback()
+                if self._v2_owned_task_source and self._v2_task_source is not None:
+                    self._v2_task_source.close()
+            return
+
         try:
             if not self.is_reach_next_spider_time():
                 return
@@ -613,14 +866,14 @@ class DebugTaskSpider(TaskSpider):
             raise Exception("task_id 与 task 不能同时为空")
 
         kwargs["redis_key"] = kwargs["redis_key"] + "_debug"
+        debug_settings = dict(self.__class__.__debug_custom_setting__)
         if not save_to_db:
-            self.__class__.__debug_custom_setting__["ITEM_PIPELINES"] = [
-                CONSOLE_PIPELINE_PATH
-            ]
-        self.__class__.__custom_setting__.update(
-            self.__class__.__debug_custom_setting__
-        )
+            debug_settings["ITEM_PIPELINES"] = [CONSOLE_PIPELINE_PATH]
+        merged_custom = dict(getattr(self.__class__, "__custom_setting__", {}) or {})
+        merged_custom.update(debug_settings)
+        self.__class__.__custom_setting__ = merged_custom
 
+        kwargs.setdefault("use_runtime_v2", False)
         super(DebugTaskSpider, self).__init__(*args, **kwargs)
 
         self._task_id = task_id

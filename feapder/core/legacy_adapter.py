@@ -10,6 +10,7 @@ import threading
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
 import feapder.setting as setting
+from feapder.core.exceptions import MigrationError
 from feapder.core.runtime import (
     MysqlConfig,
     PipelineConfig,
@@ -26,6 +27,75 @@ from feapder.network.downloader.base import Downloader
 from feapder.pipelines import BasePipeline
 from feapder.pipelines.receipt import SinkReceiptStore
 from feapder.queue.base import QueueBackend, QueueGovernanceConfig
+from feapder.utils.redact import QueueFieldEncryptor
+
+_UNSUPPORTED_V2_SETTINGS = frozenset(
+    {
+        "COLLECTOR_SLEEP_TIME",
+        "COLLECTOR_TASK_COUNT",
+        "DELETE_KEYS",
+        "SPIDER_DEBUG",
+        "USE_PICKLE",
+        "REDIS_DB_TYPE",
+    }
+)
+
+
+def validate_v2_custom_setting(overrides: Dict[str, Any], *, spider_name: str = "") -> None:
+    """Reject removed/incompatible legacy `__custom_setting__` keys instead of silently ignoring."""
+    if not overrides:
+        return
+    bad = sorted(k for k in overrides if k in _UNSUPPORTED_V2_SETTINGS)
+    if bad:
+        prefix = f"{spider_name}: " if spider_name else ""
+        raise MigrationError(
+            f"{prefix}Unsupported legacy setting(s) under Runtime V2: {bad}. "
+            "Remove them, migrate to RuntimeConfig/QueueGovernanceConfig, or pass "
+            "use_runtime_v2=False to opt into feapder.legacy.Scheduler."
+        )
+
+
+def validate_v2_migration_args(
+    *,
+    spider_cls: str,
+    delete_keys: Any = (),
+    wait_lock: Any = True,
+    related_redis_key: Any = None,
+    related_batch_record: Any = None,
+    batch_interval: Any = 0,
+    allow_batch_interval: bool = False,
+    unknown_kwargs: Optional[Dict[str, Any]] = None,
+) -> None:
+    """Fail fast with MigrationError when unsupported legacy kwargs are supplied under Runtime V2."""
+    if delete_keys:
+        raise MigrationError(
+            f"{spider_cls}: 'delete_keys' is not supported under Runtime V2; each run uses an "
+            "isolated queue namespace (<spider_name>:<run_id>) instead of Redis wildcard deletion. "
+            "Remove 'delete_keys' or pass use_runtime_v2=False to opt into feapder.legacy.Scheduler."
+        )
+    if wait_lock is False:
+        raise MigrationError(
+            f"{spider_cls}: 'wait_lock=False' is not supported under Runtime V2; Queue V2 enforces "
+            "atomic Lua lease ownership. Pass use_runtime_v2=False to opt into feapder.legacy.Scheduler."
+        )
+    if related_redis_key is not None or related_batch_record is not None:
+        raise MigrationError(
+            f"{spider_cls}: 'related_redis_key' and 'related_batch_record' are not supported under "
+            "Runtime V2; orchestrate cross-spider dependencies via Control Plane or BatchCoordinator. "
+            "Pass use_runtime_v2=False to opt into feapder.legacy.Scheduler."
+        )
+    if not allow_batch_interval and batch_interval:
+        raise MigrationError(
+            f"{spider_cls}: 'batch_interval' is not supported on {spider_cls} under Runtime V2; "
+            "use BatchSpider (BatchCoordinator) or Control Plane scheduling, or pass "
+            "use_runtime_v2=False to opt into feapder.legacy.Scheduler."
+        )
+    if unknown_kwargs:
+        raise MigrationError(
+            f"{spider_cls}: unsupported legacy parameter(s) under Runtime V2: "
+            f"{sorted(unknown_kwargs.keys())}. Remove them or pass use_runtime_v2=False "
+            "to opt into feapder.legacy.Scheduler."
+        )
 
 
 def _merged_setting_dict(
@@ -46,6 +116,8 @@ def _merged_setting_dict(
             overrides.update(base_cs)
     if custom_setting:
         overrides.update(custom_setting)
+
+    validate_v2_custom_setting(overrides, spider_name=cls.__name__)
 
     def _get(key: str, default: Any = None) -> Any:
         if key in overrides:
@@ -101,9 +173,19 @@ def build_runtime_config_from_spider(
     thread_count: Optional[int] = None,
     keep_alive: Optional[bool] = None,
     grace_period_seconds: float = 10.0,
+    lease_seconds: Optional[float] = None,
     custom_setting: Optional[Dict[str, Any]] = None,
     parameters: Optional[Dict[str, Any]] = None,
     queue_governance: Optional[QueueGovernanceConfig] = None,
+    worker_group_id: Optional[str] = None,
+    strict_run_id: bool = True,
+    result_conflict_policy: str = "dead_letter",
+    persist_task_result: bool = True,
+    fail_on_start_callback_error: bool = True,
+    queue_partitions: int = 1,
+    enable_priority_fairness: bool = False,
+    high_priority_threshold: int = 100,
+    high_priority_burst_limit: int = 4,
 ) -> RuntimeConfig:
     """
     Build an isolated, immutable RuntimeConfig from a legacy Spider/AirSpider class
@@ -120,12 +202,16 @@ def build_runtime_config_from_spider(
 
     merged = _merged_setting_dict(spider_cls_or_instance, custom_setting=custom_setting)
     curl_cfg = merged["CURL_CFFI"]
-    lease_seconds = float(merged["REQUEST_LOST_TIMEOUT"])
+    resolved_lease = (
+        float(lease_seconds)
+        if lease_seconds is not None
+        else float(merged["REQUEST_LOST_TIMEOUT"])
+    )
     redis_host, redis_port = _parse_redis_host_port(merged["REDISDB_IP_PORTS"])
 
     return RuntimeConfig(
         spider_name=resolved_name,
-        queue_id=redis_key or merged["REDIS_KEY"] or resolved_name,
+        queue_id=redis_key or merged["REDIS_KEY"] or None,
         thread_count=int(
             thread_count if thread_count is not None else merged["SPIDER_THREAD_COUNT"]
         ),
@@ -164,8 +250,8 @@ def build_runtime_config_from_spider(
         ),
         retry=RetryConfig(
             max_retries=merged["SPIDER_MAX_RETRY_TIMES"],
-            lease_seconds=lease_seconds,
-            renew_interval_seconds=min(20.0, max(0.05, lease_seconds / 3.0)),
+            lease_seconds=resolved_lease,
+            renew_interval_seconds=min(20.0, max(0.05, resolved_lease / 3.0)),
         ),
         pipeline=PipelineConfig(
             pipelines=merged["ITEM_PIPELINES"],
@@ -175,6 +261,15 @@ def build_runtime_config_from_spider(
         parameters=tuple(sorted((parameters or {}).items())),
         queue_backend=queue_backend,
         queue_governance=queue_governance or QueueGovernanceConfig(),
+        worker_group_id=worker_group_id,
+        strict_run_id=strict_run_id,
+        result_conflict_policy=result_conflict_policy,
+        persist_task_result=persist_task_result,
+        fail_on_start_callback_error=bool(fail_on_start_callback_error),
+        queue_partitions=queue_partitions,
+        enable_priority_fairness=enable_priority_fairness,
+        high_priority_threshold=high_priority_threshold,
+        high_priority_burst_limit=high_priority_burst_limit,
     )
 
 
@@ -227,6 +322,7 @@ class LegacySpiderAdapter:
         thread_count: Optional[int] = None,
         keep_alive: Optional[bool] = None,
         grace_period_seconds: float = 10.0,
+        lease_seconds: Optional[float] = None,
         custom_setting: Optional[Dict[str, Any]] = None,
         parameters: Optional[Dict[str, Any]] = None,
         queue: Optional[QueueBackend] = None,
@@ -242,6 +338,17 @@ class LegacySpiderAdapter:
         strict_callbacks: bool = False,
         queue_governance: Optional[QueueGovernanceConfig] = None,
         run_id: Optional[str] = None,
+        worker_group_id: Optional[str] = None,
+        strict_run_id: bool = True,
+        result_conflict_policy: str = "dead_letter",
+        persist_task_result: bool = True,
+        fail_on_start_callback_error: bool = True,
+        queue_partitions: int = 1,
+        enable_priority_fairness: bool = False,
+        high_priority_threshold: int = 100,
+        high_priority_burst_limit: int = 4,
+        field_encryptor: Optional[QueueFieldEncryptor] = None,
+        hook_event_sink: Optional[Callable[[Any], None]] = None,
     ):
         self.config = build_runtime_config_from_spider(
             spider_cls_or_instance,
@@ -251,9 +358,19 @@ class LegacySpiderAdapter:
             thread_count=thread_count,
             keep_alive=keep_alive,
             grace_period_seconds=grace_period_seconds,
+            lease_seconds=lease_seconds,
             custom_setting=custom_setting,
             parameters=parameters,
             queue_governance=queue_governance,
+            worker_group_id=worker_group_id,
+            strict_run_id=strict_run_id,
+            result_conflict_policy=result_conflict_policy,
+            persist_task_result=persist_task_result,
+            fail_on_start_callback_error=fail_on_start_callback_error,
+            queue_partitions=queue_partitions,
+            enable_priority_fairness=enable_priority_fairness,
+            high_priority_threshold=high_priority_threshold,
+            high_priority_burst_limit=high_priority_burst_limit,
         )
 
         self.registry = ParserRegistry(strict=strict_callbacks)
@@ -295,6 +412,8 @@ class LegacySpiderAdapter:
             receipt_store=receipt_store,
             item_dedup=item_dedup,
             run_id=run_id,
+            field_encryptor=field_encryptor,
+            hook_event_sink=hook_event_sink,
         )
         self.executor = RuntimeExecutor(self.context)
         self._handle = None

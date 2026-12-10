@@ -46,7 +46,7 @@ class Spider(
         auto_start_requests=None,
         batch_interval=0,
         wait_lock=True,
-        use_runtime_v2=False,
+        use_runtime_v2=True,
         **kwargs
     ):
         """
@@ -74,6 +74,7 @@ class Spider(
             from feapder.core.legacy_adapter import (
                 _merged_setting_dict,
                 build_runtime_config_from_spider,
+                validate_v2_migration_args,
             )
             from feapder.utils.tail_thread import TailThread
 
@@ -108,6 +109,50 @@ class Spider(
             self._v2_parameters = kwargs.pop("parameters", None)
             self._v2_strict_callbacks = bool(kwargs.pop("strict_callbacks", False))
             self._v2_run_id = kwargs.pop("run_id", None)
+            self._v2_worker_group_id = kwargs.pop("worker_group_id", None)
+            raw_strict_run_id = kwargs.pop("strict_run_id", None)
+            if raw_strict_run_id is not None:
+                self._v2_strict_run_id = bool(raw_strict_run_id)
+            elif self._v2_explicit_redis_key and self._v2_run_id is None:
+                # Explicit shared `redis_key` without pinned `run_id` implies multi-process
+                # sharing or restart-resume; avoid dead-lettering tasks from sibling runs.
+                self._v2_strict_run_id = False
+            else:
+                self._v2_strict_run_id = True
+            self._v2_result_conflict_policy = kwargs.pop(
+                "result_conflict_policy", "dead_letter"
+            )
+            self._v2_persist_task_result = bool(
+                kwargs.pop("persist_task_result", True)
+            )
+            self._v2_fail_on_start_callback_error = bool(
+                kwargs.pop("fail_on_start_callback_error", True)
+            )
+            self._v2_grace_period_seconds = float(
+                kwargs.pop("grace_period_seconds", 10.0)
+            )
+            self._v2_lease_seconds = kwargs.pop("lease_seconds", None)
+            self._v2_queue_partitions = int(kwargs.pop("queue_partitions", 1))
+            self._v2_enable_priority_fairness = bool(
+                kwargs.pop("enable_priority_fairness", False)
+            )
+            self._v2_high_priority_threshold = int(
+                kwargs.pop("high_priority_threshold", 100)
+            )
+            self._v2_high_priority_burst_limit = int(
+                kwargs.pop("high_priority_burst_limit", 4)
+            )
+            self._v2_field_encryptor = kwargs.pop("field_encryptor", None)
+            self._v2_hook_event_sink = kwargs.pop("hook_event_sink", None)
+
+            validate_v2_migration_args(
+                spider_cls=self.__class__.__name__,
+                delete_keys=delete_keys,
+                wait_lock=wait_lock,
+                batch_interval=batch_interval,
+                allow_batch_interval=False,
+                unknown_kwargs=kwargs,
+            )
 
             merged_v2 = _merged_setting_dict(self, custom_setting=self._v2_custom_setting)
             preview_cfg = build_runtime_config_from_spider(
@@ -116,9 +161,16 @@ class Spider(
                 queue_backend=self._v2_queue_backend,
                 thread_count=self._v2_thread_count,
                 keep_alive=self._v2_keep_alive,
+                grace_period_seconds=self._v2_grace_period_seconds,
+                lease_seconds=self._v2_lease_seconds,
                 custom_setting=self._v2_custom_setting,
                 parameters=self._v2_parameters,
                 queue_governance=self._v2_queue_governance,
+                fail_on_start_callback_error=self._v2_fail_on_start_callback_error,
+                queue_partitions=self._v2_queue_partitions,
+                enable_priority_fairness=self._v2_enable_priority_fairness,
+                high_priority_threshold=self._v2_high_priority_threshold,
+                high_priority_burst_limit=self._v2_high_priority_burst_limit,
             )
             self._redis_key = preview_cfg.queue_id
             self._thread_count = preview_cfg.thread_count
@@ -152,6 +204,27 @@ class Spider(
         self._is_show_not_task = False
 
     def start_monitor_task(self, *args, **kws):
+        if getattr(self, "_use_runtime_v2", False):
+            adapter = self._ensure_runtime_adapter()
+            try:
+                while not getattr(self, "_v2_stop_requested", False):
+                    stats = adapter.context.queue.stats()
+                    if stats.active < self._min_task_count:
+                        adapter.executor.seed_start_requests()
+                    else:
+                        log.info(
+                            "Queue V2 中尚有%s条积压任务，暂时不派发新任务",
+                            stats.active,
+                        )
+                    if not self._keep_alive:
+                        break
+                    time.sleep(self._check_task_interval)
+            finally:
+                if self._v2_queue is None:
+                    adapter.context.close()
+                    self._runtime_adapter = None
+            return
+
         if not self.is_reach_next_spider_time():
             return
 
@@ -268,6 +341,8 @@ class Spider(
             queue_backend=self._v2_queue_backend,
             thread_count=self._thread_count,
             keep_alive=self._keep_alive,
+            grace_period_seconds=self._v2_grace_period_seconds,
+            lease_seconds=self._v2_lease_seconds,
             custom_setting=spider_overrides or None,
             parameters=self._v2_parameters,
             queue=self._v2_queue,
@@ -281,6 +356,17 @@ class Spider(
             strict_callbacks=self._v2_strict_callbacks,
             queue_governance=self._v2_queue_governance,
             run_id=self._v2_run_id,
+            worker_group_id=self._v2_worker_group_id,
+            strict_run_id=self._v2_strict_run_id,
+            result_conflict_policy=self._v2_result_conflict_policy,
+            persist_task_result=self._v2_persist_task_result,
+            fail_on_start_callback_error=self._v2_fail_on_start_callback_error,
+            queue_partitions=self._v2_queue_partitions,
+            enable_priority_fairness=self._v2_enable_priority_fairness,
+            high_priority_threshold=self._v2_high_priority_threshold,
+            high_priority_burst_limit=self._v2_high_priority_burst_limit,
+            field_encryptor=self._v2_field_encryptor,
+            hook_event_sink=self._v2_hook_event_sink,
         )
         return self._runtime_adapter
 
@@ -366,14 +452,14 @@ class DebugSpider(Spider):
             raise Exception("request 与 request_dict 不能同时为null")
 
         kwargs["redis_key"] = kwargs["redis_key"] + "_debug"
+        debug_settings = dict(self.__class__.__debug_custom_setting__)
         if not save_to_db:
-            self.__class__.__debug_custom_setting__["ITEM_PIPELINES"] = [
-                CONSOLE_PIPELINE_PATH
-            ]
-        self.__class__.__custom_setting__.update(
-            self.__class__.__debug_custom_setting__
-        )
+            debug_settings["ITEM_PIPELINES"] = [CONSOLE_PIPELINE_PATH]
+        merged_custom = dict(getattr(self.__class__, "__custom_setting__", {}) or {})
+        merged_custom.update(debug_settings)
+        self.__class__.__custom_setting__ = merged_custom
 
+        kwargs.setdefault("use_runtime_v2", False)
         super(DebugSpider, self).__init__(*args, **kwargs)
 
         self._request = request or Request.from_dict(request_dict)

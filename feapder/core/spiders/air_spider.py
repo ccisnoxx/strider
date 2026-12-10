@@ -30,17 +30,38 @@ class AirSpider(BaseParser, TailThread):
         self,
         thread_count=None,
         *,
-        use_runtime_v2=False,
+        use_runtime_v2=True,
         queue=None,
         pipelines=None,
+        pipeline_factory=None,
         downloader_factory=None,
         render_downloader_factory=None,
         receipt_store=None,
+        item_dedup=None,
+        queue_governance=None,
+        parameters=None,
+        strict_callbacks=False,
+        run_id=None,
+        worker_group_id=None,
+        strict_run_id=True,
+        result_conflict_policy="dead_letter",
+        persist_task_result=True,
+        fail_on_start_callback_error=True,
+        grace_period_seconds=10.0,
+        lease_seconds=None,
+        custom_setting=None,
+        queue_partitions=1,
+        enable_priority_fairness=False,
+        high_priority_threshold=100,
+        high_priority_burst_limit=4,
+        field_encryptor=None,
+        hook_event_sink=None,
+        **kwargs,
     ):
         """
         基于内存队列的爬虫，不支持分布式
         :param thread_count: 线程数
-        :param use_runtime_v2: 是否直接运行在统一的 RuntimeExecutor + Queue V2 内核上（不污染全局 setting）
+        :param use_runtime_v2: 是否直接运行在统一的 RuntimeExecutor + Queue V2 内核上（默认 True，不污染全局 setting）
         """
         super(AirSpider, self).__init__()
         self._use_runtime_v2 = bool(use_runtime_v2)
@@ -48,18 +69,46 @@ class AirSpider(BaseParser, TailThread):
         self._stop_event = threading.Event()
 
         if self._use_runtime_v2:
-            from feapder.core.legacy_adapter import LegacySpiderAdapter
+            from feapder.core.legacy_adapter import (
+                LegacySpiderAdapter,
+                validate_v2_migration_args,
+            )
+
+            validate_v2_migration_args(
+                spider_cls=self.__class__.__name__,
+                unknown_kwargs=kwargs,
+            )
 
             self._runtime_adapter = LegacySpiderAdapter(
                 self,
                 queue_backend="memory",
                 thread_count=thread_count,
                 keep_alive=False,
+                grace_period_seconds=grace_period_seconds,
+                lease_seconds=lease_seconds,
+                custom_setting=custom_setting,
+                parameters=parameters,
                 queue=queue,
                 pipelines=pipelines,
+                pipeline_factory=pipeline_factory,
                 downloader_factory=downloader_factory,
                 render_downloader_factory=render_downloader_factory,
                 receipt_store=receipt_store,
+                item_dedup=item_dedup,
+                strict_callbacks=strict_callbacks,
+                queue_governance=queue_governance,
+                run_id=run_id,
+                worker_group_id=worker_group_id,
+                strict_run_id=strict_run_id,
+                result_conflict_policy=result_conflict_policy,
+                persist_task_result=persist_task_result,
+                fail_on_start_callback_error=fail_on_start_callback_error,
+                queue_partitions=queue_partitions,
+                enable_priority_fairness=enable_priority_fairness,
+                high_priority_threshold=high_priority_threshold,
+                high_priority_burst_limit=high_priority_burst_limit,
+                field_encryptor=field_encryptor,
+                hook_event_sink=hook_event_sink,
             )
             self._thread_count = self._runtime_adapter.config.thread_count
             self._parser_controls = []
@@ -76,7 +125,7 @@ class AirSpider(BaseParser, TailThread):
         self._memory_db = MemoryDB()
         self._parser_controls = []
         self._owned_threads = []
-        self._item_buffer = ItemBuffer(redis_key=self.name)
+        self._item_buffer = ItemBuffer(redis_key=self.name, is_air_spider=True)
         self._request_buffer = AirSpiderRequestBuffer(
             db=self._memory_db, dedup_name=self.name
         )

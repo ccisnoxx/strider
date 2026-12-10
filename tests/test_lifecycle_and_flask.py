@@ -108,7 +108,7 @@ def test_air_spider_start_stop_join_and_cleanup_without_blocking_external_thread
             return []
 
     try:
-        spider = StoppableAirSpider(thread_count=2)
+        spider = StoppableAirSpider(thread_count=2, use_runtime_v2=False)
         spider._item_buffer._pipelines = [TrackingPipeline()]
         spider.start()
         time.sleep(0.1)
@@ -137,7 +137,13 @@ def test_task_spider_and_batch_spider_raise_runtime_error_instead_of_os_exit(mon
     monkeypatch.setattr(setting, "ITEM_PIPELINES", [])
 
     # TaskSpider: fatal exception cleans up resources and raises SpiderRuntimeError(exit_code=137)
-    ts = TaskSpider(redis_key="ts_err", task_table="t", task_keys=["id"], use_mysql=False)
+    ts = TaskSpider(
+        redis_key="ts_err",
+        task_table="t",
+        task_keys=["id"],
+        use_mysql=False,
+        use_runtime_v2=False,
+    )
     ts.is_reach_next_spider_time = lambda: True
     ts._start = MagicMock(side_effect=RuntimeError("boom-task"))
     ts.send_msg = MagicMock()
@@ -158,6 +164,7 @@ def test_task_spider_and_batch_spider_raise_runtime_error_instead_of_os_exit(mon
         batch_name="b",
         batch_interval=1,
         task_keys=["id"],
+        use_runtime_v2=False,
     )
     bs.create_batch_record_table = MagicMock(side_effect=RuntimeError("boom-batch"))
     bs.send_msg = MagicMock()

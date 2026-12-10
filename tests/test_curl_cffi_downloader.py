@@ -526,7 +526,7 @@ def test_air_spider_end_to_end_with_curl_cffi_downloader(http_server, monkeypatc
         def parse_json(self, request, response):
             collected.append(("json", response.json["name"]))
 
-    spider = LocalCurlSpider(thread_count=2)
+    spider = LocalCurlSpider(thread_count=2, use_runtime_v2=False)
     # Run synchronously inside test thread to avoid TailThread interaction in Python 3.12+
     spider.run()
 
