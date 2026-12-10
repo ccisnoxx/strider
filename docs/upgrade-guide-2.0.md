@@ -70,6 +70,23 @@ Feapder 2.0 的设计原则是 **“外部爬虫开发 API 尽量兼容，内部
 
 ---
 
+## 3.7 统一内核（`LegacySpiderAdapter` / `use_runtime_v2=True`）与生产治理（2.0.0a1）
+
+- **单内核统一迁移路径**：现有 `AirSpider` / `Spider` / `BaseParser` 子类现可直接通过 `AirSpider(use_runtime_v2=True)`、`Spider(redis_key=..., use_runtime_v2=True)` 或 `LegacySpiderAdapter(MySpider)` 运行在单一 `RuntimeExecutor + Queue V2` 内核上（不污染全局 `feapder.setting`），并已补齐 `start_callback`/`end_callback`、`Item.pre_to_db()`、Item 级 `pipelines`、Item 去重、`request_sync=True`、`render=True`、`exception_request()`、`failed_request()` 以及 `start_requests()` 产出 `Item`/`callable` 等既有契约。经典 `Scheduler` 仅保留作兼容过渡。
+- **所有权与并发契约**：
+  - `BasePipeline` 默认 `thread_safe = False`，由专用单线程 `_SinkDispatcher` 串行调用；如需每 Worker 独立 Pipeline 可传 `pipeline_factory`。
+  - `ParserRegistry` 支持 `register_factory()`（每 Worker 独占 Parser 实例）、`@callback` / `@download_midware` 显式声明与不可变方法白名单（自动拦截生命周期与非白名单方法）。
+- **分布式时钟、Fencing 与幂等收据**：
+  - Queue V2 所有 Lua 状态机统一使用 Redis 服务端 `TIME`（免受多主机时钟偏移影响），返回单调递增 `fencing_token`，支持 `QueueGovernanceConfig`（payload 上限、错误截断、最大队列积压、`dead_letter_ttl_seconds` 批量清理与 `replay_dead_letter`/`delete_dead_letter`）。
+  - 提供 `feapder.pipelines.receipt`（`SinkReceiptStore`、`MysqlReceiptStore`、`IdempotentPipelineWrapper`、`ChildRequestOutboxPublisher`）用于在非幂等外部存储上强制执行 `UNIQUE(run_id, request_id, item_key, pipeline_name)` 与单调 `fencing_token` 防呆。
+- **控制面与 `RedisDB` 升级注意**：
+  - `RedisCommandQueue` 已切换为带 `receipt_token` 的可靠队列（key 命名空间 `fc:{namespace}:commands:*`）；滚动升级前请先排空旧版 `{namespace}:commands` 队列。
+  - `create_control_app()` 支持 `auth_token` / `authenticator`、`max_content_length`（默认 1 MiB）、`rate_limit_per_minute` 与 `RunService(max_active_runs=...)` 配额控制。
+  - `RedisDB` 已移除全局 `redis.connection.Encoder` monkey patch、消除每次操作的额外 `PING`、将重连改为有界可取消退避，并将 `getkeys()` / `current_status()` / `clear()` 迁移至非阻塞 `SCAN` 与 `UNLINK`。
+  - `feapder/__init__.py` 不再修改全局 `sys.path[0]`（CLI 子命令在 `feapder/commands/cmdline.py` 中显式加载项目路径）；`Request.fingerprint` 现支持可配置 `FingerprintPolicy`（默认纳入 HTTP `method` 与账号/会话/地区上下文；如从 1.x 滚动升级并复用存量去重库，建议切换去重 key 命名空间或重建指纹）；`Request`/`MysqlDB`/`ItemBuffer`/`ParserControl` 日志均已接入 `feapder.utils.redact` 脱敏。
+
+---
+
 ## 4. 双栈回滚方案
 
 若个别旧站点短期依赖 `requests` 特定行为，可按站点单独回滚而不影响其他爬虫：

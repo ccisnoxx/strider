@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - master
+  pull_request:
+    branches:
+      - master
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install redis-server for Queue V2 and control-plane Redis tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y redis-server
+
+      - name: Install core + control + compat dependencies and pytest
+        run: |
+          python -m pip install --upgrade pip setuptools wheel build
+          python -m pip install -e ".[control,requests_compat]" pytest
+
+      - name: Run core, Queue V2, runtime, control-plane and regression tests
+        run: |
+          pytest \
+            tests/test_baseline.py \
+            tests/test_lifecycle_and_flask.py \
+            tests/test_mysql_error_handling.py \
+            tests/test_distributed_dedup_hotfix.py \
+            tests/test_curl_cffi_downloader.py \
+            tests/test_serialization_and_tls.py \
+            tests/test_queue_v2_redis_lua.py \
+            tests/test_runtime_and_flask_control.py \
+            tests/test_zero_requests_core.py \
+            tests/test_review_regressions.py \
+            tests/test_audit_remediation_batch1_batch2.py \
+            tests/test_audit_remediation_batch3.py \
+            -v
+
+      - name: Build wheel smoke check
+        run: |
+          python -m build --wheel --no-isolation --outdir dist .
