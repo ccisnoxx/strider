@@ -10,8 +10,6 @@ import time
 from collections import Counter
 from typing import Any
 
-from influxdb import InfluxDBClient
-
 from feapder import setting
 from feapder.utils.log import log
 from feapder.utils.tools import aio_wrap, ensure_float, ensure_int
@@ -52,7 +50,7 @@ class MetricsEmitter:
         """
         self.pending_points = queue.Queue()
         self.batch_size = batch_size
-        self.influxdb: InfluxDBClient = influxdb
+        self.influxdb = influxdb
         self.tagkv = {}
         self.max_timer_seq = max_timer_seq
         self.lock = threading.Lock()
@@ -374,6 +372,13 @@ def init(
         ]
     ):
         return
+
+    try:
+        from influxdb import InfluxDBClient
+    except ImportError as exc:
+        raise ImportError(
+            'InfluxDB metrics require optional dependency: pip install "feapder[metrics]"'
+        ) from exc
 
     influxdb_client = InfluxDBClient(
         host=influxdb_host,

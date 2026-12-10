@@ -11,7 +11,7 @@ import time
 from urllib import parse
 
 import redis
-import requests
+from curl_cffi import requests as curl_requests
 
 from feapder import setting
 from feapder.utils import tools
@@ -85,9 +85,12 @@ def get_proxy_from_http(proxy_source_url, **kwargs):
         # 超过更新间隔
         update_flag = 1
     if update_flag:
-        response = requests.get(proxy_source_url, timeout=20)
-        with open(os.path.join(proxy_path, filename), "w") as f:
-            f.write(response.text)
+        response = curl_requests.get(proxy_source_url, timeout=20)
+        try:
+            with open(os.path.join(proxy_path, filename), "w") as f:
+                f.write(response.text)
+        finally:
+            response.close()
     return get_proxy_from_file(filename)
 
 
@@ -201,7 +204,7 @@ def check_proxy(
                 "https": "http://{}:{}".format(ip, port),
             }
         try:
-            r = requests.get(
+            r = curl_requests.get(
                 "http://www.baidu.com", proxies=proxies, timeout=timeout, stream=True
             )
             ok = 1

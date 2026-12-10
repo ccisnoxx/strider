@@ -1,187 +1,103 @@
-# FEAPDER
+# Feapder 2.0
 
-![](https://img.shields.io/badge/python-3.6-brightgreen)
-![](https://img.shields.io/github/watchers/Boris-code/feapder?style=social)
-![](https://img.shields.io/github/stars/Boris-code/feapder?style=social)
-![](https://img.shields.io/github/forks/Boris-code/feapder?style=social)
-[![Downloads](https://pepy.tech/badge/feapder)](https://pepy.tech/project/feapder)
-[![Downloads](https://pepy.tech/badge/feapder/month)](https://pepy.tech/project/feapder)
-[![Downloads](https://pepy.tech/badge/feapder/week)](https://pepy.tech/project/feapder)
+保留 Feapder 经典的爬虫开发 API（`AirSpider` / `Spider` / `TaskSpider` / `BatchSpider`、`yield Request / Item`、callback、XPath / CSS / Pipeline），全面重写运行时内核的企业级 Python 爬虫框架。
 
-## 简介
+## 核心特性
 
-1. feapder是一款上手简单，功能强大的Python爬虫框架，内置AirSpider、Spider、TaskSpider、BatchSpider四种爬虫解决不同场景的需求。
-2. 支持断点续爬、监控报警、浏览器渲染、海量数据去重等功能。
-3. 更有功能强大的爬虫管理系统feaplat为其提供方便的部署及调度
+- **原生 `curl_cffi` 传输层**：默认采用同步 `curl_cffi.Session`（每 Worker 线程独占 Session、按业务/代理/指纹上下文隔离、LRU 淘汰关闭、默认开启 TLS 校验与 `stream=False`），核心依赖已移除 `requests` 与 `urllib3`。
+- **独立 `Response` 与统一 `TransportError`**：`Response` 不再继承 `requests.models.Response`，提供统一异常体系（`DnsError`、`ProxyError`、`ConnectTimeout`、`ReadTimeout`、`TlsError`、`UnsupportedTransportOption` 等）。
+- **Queue V2 原子租约状态机**：基于同 hash-tag Redis Key（`fq:{queue_id}:*`）与 6 个原子 Lua 脚本（`enqueue` / `claim` / `renew` / `ack` / `nack` / `reap`），提供 `lease_token` 防 stale ack、长任务后台续租（`LeaseRenewer`）、延迟退避与死信队列。
+- **序列化与传输安全**：全面移除 `eval()`、`pickle` 与全局禁用 SSL，引入严格 `schema_version=2` JSON 协议与显式 `ParserRegistry`。
+- **可靠生命周期与 MySQL 治理**：移除 `TailThread` 全局线程阻塞和全部 `os._exit()`；`MysqlDB` 支持 Fail-Fast 初始化、日志/URL 密码脱敏、按 `errno` 仅重试瞬时错误、失败自动回滚与连接防泄漏。
+- **配置隔离与 Flask 控制面解耦**：不可变 `RuntimeConfig` / `RuntimeContext` 消除全局 `setting` 污染；Flask 控制面仅写入运行记录、发布命令并返回 HTTP `202`，由 `WorkerSupervisor` 以独立子进程执行爬虫并响应 `SIGTERM` 优雅停机。
 
-读音: `[ˈfiːpdə]`
+## 环境要求与安装
 
-![feapder](http://markdown-media.oss-cn-beijing.aliyuncs.com/2023/09/04/feapder.jpg)
+- **Python 3.10+**（生产推荐统一 **Python 3.11**）
+- 推荐固定 `curl_cffi` 版本（已在 `0.17.1` 验证）
 
+```bash
+# 核心安装（默认 curl_cffi，无 requests / urllib3 核心依赖）
+pip install .
 
-## 文档地址
-
-- 官方文档：https://feapder.com
-- github：https://github.com/Boris-code/feapder
-- 更新日志：https://github.com/Boris-code/feapder/releases
-- 爬虫管理系统：http://feapder.com/#/feapder_platform/feaplat
-
-
-## 环境要求：
-
-- Python 3.6.0+
-- Works on Linux, Windows, macOS
-
-## 安装
-
-From PyPi:
-
-精简版
-
-```shell
-pip install feapder
+# 按需安装可选扩展
+pip install ".[control]"         # Flask 控制面 API
+pip install ".[render]"          # Playwright / Selenium 浏览器渲染
+pip install ".[metrics]"         # InfluxDB 打点监控
+pip install ".[requests_compat]" # 旧版 RequestsDownloader 兼容回滚
+pip install ".[all]"             # 全量扩展
 ```
 
-浏览器渲染版：
-```shell
-pip install "feapder[render]"
-```
+## 快速开始
 
-完整版：
-
-```shell
-pip install "feapder[all]"
-```
-
-三个版本区别：
-
-1. 精简版：不支持浏览器渲染、不支持基于内存去重、不支持入库mongo
-2. 浏览器渲染版：不支持基于内存去重、不支持入库mongo
-3. 完整版：支持所有功能
-
-完整版可能会安装出错，若安装出错，请参考[安装问题](docs/question/安装问题.md)
-
-## 小试一下
-
-创建爬虫
-
-```shell
-feapder create -s first_spider
-```
-
-创建后的爬虫代码如下：
+### 1. 兼容既有 `AirSpider` 写法
 
 ```python
 import feapder
 
 
-class FirstSpider(feapder.AirSpider):
+class DemoSpider(feapder.AirSpider):
+    __custom_setting__ = dict(
+        CURL_CFFI=dict(impersonate="chrome152", verify=True, max_sessions=64),
+        ITEM_PIPELINES=[],
+    )
+
     def start_requests(self):
-        yield feapder.Request("https://www.baidu.com")
+        yield feapder.Request("https://example.com")
 
     def parse(self, request, response):
-        print(response)
+        print(response.status_code, response.xpath("//title/text()").extract_first())
 
 
 if __name__ == "__main__":
-    FirstSpider().start()
-        
+    DemoSpider(thread_count=2).run_blocking()
 ```
 
-直接运行，打印如下：
+### 2. 2.0 推荐写法：`RuntimeConfig` + `Queue V2` + `RuntimeExecutor`
 
-```shell
-Thread-2|2021-02-09 14:55:11,373|request.py|get_response|line:283|DEBUG|
-                -------------- FirstSpider.parse request for ----------------
-                url  = https://www.baidu.com
-                method = GET
-                body = {'timeout': 22, 'stream': True, 'verify': False, 'headers': {'User-Agent': 'Mozilla/5.0 (Windows NT 6.1; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/27.0.1453.93 Safari/537.36'}}
+```python
+from feapder import Item, Request
+from feapder.core.base_parser import BaseParser
+from feapder.core.runtime import (
+    RetryConfig,
+    RuntimeConfig,
+    RuntimeContext,
+    RuntimeExecutor,
+    TransportConfig,
+)
+from feapder.core.serialization import ParserRegistry
+from feapder.queue import RedisLeaseQueue
 
-<Response [200]>
-Thread-2|2021-02-09 14:55:11,610|parser_control.py|run|line:415|DEBUG| parser 等待任务...
-FirstSpider|2021-02-09 14:55:14,620|air_spider.py|run|line:80|INFO| 无任务，爬虫结束
+
+class ProductParser(BaseParser):
+    def start_requests(self):
+        yield Request("https://example.com/api/products", callback=self.parse_list)
+
+    def parse_list(self, request, response):
+        for row in response.json.get("items", []):
+            yield Item(table_name="products", **row)
+
+
+cfg = RuntimeConfig(
+    spider_name="product_spider",
+    thread_count=4,
+    transport=TransportConfig(impersonate="chrome152", verify=True),
+    retry=RetryConfig(max_retries=3, lease_seconds=60.0, renew_interval_seconds=20.0),
+)
+ctx = RuntimeContext(
+    cfg,
+    queue=RedisLeaseQueue("product_spider", host="127.0.0.1", port=6379),
+    parser_registry=ParserRegistry([ProductParser()]),
+)
+RuntimeExecutor(ctx).run_blocking()
 ```
 
-代码解释如下：
+## 文档导航
 
-1. start_requests： 生产任务
-2. parse： 解析数据
+- [Feapder 2.0 升级指南](docs/upgrade-guide-2.0.md)
+- [Feapder 2.0 API 使用文档](docs/api-reference.md)
+- [PR-01 ~ PR-11 分批提交与合入方案](docs/pr-split-plan.md)
 
+## License
 
-## 感谢以下代理赞助商
-
-<!-- SPONSOR_START expires=2026-08-22 timezone=Asia/Shanghai -->
-
-### LokiProxy
-
-> 支持免费测试，住宅代理低至 $0.48/GB，移动代理低至 $0.91/GB，不限量住宅代理仅 $12/小时即可体验 ⚡， 支持ASN精准定位及无限并发会话，高稳定、高性价比
-<a href="https://www.lokiproxy.com/?utm_t=1&utm_i=158" target="_blank">
-
-![](https://markdown-media.oss-cn-beijing.aliyuncs.com/2026/07/21/17846416079896.jpg)
-</a>
-
-链接：	<a href="https://www.lokiproxy.com/?utm_t=1&utm_i=158" target="_blank">
-https://www.lokiproxy.com
-</a>
-
-<!-- SPONSOR_END -->
-
-<!-- SPONSOR_START expires=2026-09-21 timezone=Asia/Shanghai -->
-
-## Glorycloud
-
-<a href="https://www.glorycloud.com/?link=6e6511">
-
-![](https://markdown-media.oss-cn-beijing.aliyuncs.com/2026/08/21/filemediaphoto13414img178730796112535glorycloud.png)
-
-</a>
-
-链接：	<a href="https://www.glorycloud.com/?link=6e6511">https://www.glorycloud.com/?link=6e6511</a>
-
-<!-- SPONSOR_END -->
-
-
-## 参与贡献
-
-贡献之前请先阅读 [贡献指南](./CONTRIBUTING.md)
-
-感谢所有做过贡献的人!
-
-<a href="https://github.com/Boris-code/feapder/graphs/contributors">
-  <img src="https://contrib.rocks/image?repo=Boris-code/feapder" />
-</a>
-
-## 爬虫工具推荐
-
-1. 爬虫在线工具库：http://www.spidertools.cn
-2. 爬虫管理系统：http://feapder.com/#/feapder_platform/feaplat
-3. 验证码识别库：https://github.com/sml2h3/ddddocr
-
-## 微信赞赏
-
-如果您觉得这个项目帮助到了您，您可以帮作者买一杯咖啡表示鼓励 🍹
-
-也可和作者交个朋友，解决您在使用过程中遇到的问题
-
-
-![赞赏码](http://markdown-media.oss-cn-beijing.aliyuncs.com/2021/03/16/zan-shang-ma.png)
-
-## 学习交流
-
-<table border="0"> 
-    <tr> 
-     <td> 知识星球：17321694 </td> 
-     <td> 作者微信： boris_tm </td> 
-     <td> QQ群号：521494615</td>
-    </tr> 
-    <tr> 
-    <td> <img src="http://markdown-media.oss-cn-beijing.aliyuncs.com/2020/02/16/zhi-shi-xing-qiu.jpeg" width=250px>
- </td> 
-     <td> <img src="http://markdown-media.oss-cn-beijing.aliyuncs.com/2021/07/12/er-wei-ma.jpeg?x-oss-process=style/markdown-media" width="250px" /> </td> 
-     <td> <img src="http://markdown-media.oss-cn-beijing.aliyuncs.com/2024/04/28/17142933285892.jpg" width="250px" /> </td> 
-    </tr> 
-  </table> 
-
-
-
-  加好友备注：feapder
+[MIT](./LICENSE)

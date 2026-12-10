@@ -51,8 +51,8 @@
 # KEEP_ALIVE = False  # 爬虫是否常驻
 
 # 下载
-# DOWNLOADER = "feapder.network.downloader.RequestsDownloader"  # 请求下载器
-# SESSION_DOWNLOADER = "feapder.network.downloader.RequestsSessionDownloader"
+# DOWNLOADER = "feapder.network.downloader.CurlCffiDownloader"  # 请求下载器
+# SESSION_DOWNLOADER = "feapder.network.downloader.CurlCffiSessionDownloader"
 # RENDER_DOWNLOADER = "feapder.network.downloader.SeleniumDownloader"  # 渲染下载器
 # # RENDER_DOWNLOADER="feapder.network.downloader.PlaywrightDownloader"
 # MAKE_ABSOLUTE_LINKS = True  # 自动转成绝对连接

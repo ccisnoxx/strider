@@ -42,9 +42,7 @@ from urllib import request
 from urllib.parse import urljoin
 
 import redis
-import requests
-import six
-from requests.cookies import RequestsCookieJar
+from curl_cffi import requests as curl_requests
 from w3lib.url import canonicalize_url as _canonicalize_url
 
 import feapder.setting as setting
@@ -253,6 +251,16 @@ def func_timeout(timeout):
 ########################【网页解析相关】###############################
 
 
+def _cookies_to_dict(cookies):
+    if cookies is None:
+        return {}
+    if hasattr(cookies, "get_dict") and callable(cookies.get_dict):
+        return cookies.get_dict()
+    if isinstance(cookies, dict):
+        return dict(cookies)
+    return {c.name: c.value for c in cookies}
+
+
 # @log_function_time
 def get_html_by_requests(
     url, headers=None, code="utf-8", data=None, proxies={}, with_response=False
@@ -260,12 +268,15 @@ def get_html_by_requests(
     html = ""
     r = None
     try:
+        proxy_arg = proxies or None
         if data:
-            r = requests.post(
-                url, headers=headers, timeout=TIME_OUT, data=data, proxies=proxies
+            r = curl_requests.post(
+                url, headers=headers, timeout=TIME_OUT, data=data, proxies=proxy_arg
             )
         else:
-            r = requests.get(url, headers=headers, timeout=TIME_OUT, proxies=proxies)
+            r = curl_requests.get(
+                url, headers=headers, timeout=TIME_OUT, proxies=proxy_arg
+            )
 
         if code:
             r.encoding = code
@@ -294,24 +305,24 @@ def get_json_by_requests(
     json = {}
     response = None
     try:
-        # response = requests.get(url, params = params)
+        proxy_arg = proxies or None
         if data:
-            response = requests.post(
+            response = curl_requests.post(
                 url,
                 headers=headers,
                 data=data,
                 params=params,
                 timeout=TIME_OUT,
-                proxies=proxies,
+                proxies=proxy_arg,
                 cookies=cookies,
             )
         else:
-            response = requests.get(
+            response = curl_requests.get(
                 url,
                 headers=headers,
                 params=params,
                 timeout=TIME_OUT,
-                proxies=proxies,
+                proxies=proxy_arg,
                 cookies=cookies,
             )
         response.encoding = "utf-8"
@@ -328,8 +339,7 @@ def get_json_by_requests(
 
 
 def get_cookies(response):
-    cookies = requests.utils.dict_from_cookiejar(response.cookies)
-    return cookies
+    return _cookies_to_dict(response.cookies)
 
 
 def get_cookies_from_str(cookie_str):
@@ -368,7 +378,9 @@ def get_cookies_jar(cookies):
     @result: cookie jar
     """
 
-    cookie_jar = RequestsCookieJar()
+    from feapder.network.response import ResponseCookies
+
+    cookie_jar = ResponseCookies()
     for cookie in cookies:
         cookie_jar.set(cookie["name"], cookie["value"])
 
@@ -397,7 +409,7 @@ def get_cookies_from_selenium_cookie(cookies):
 
 def cookiesjar2str(cookies):
     str_cookie = ""
-    for k, v in requests.utils.dict_from_cookiejar(cookies).items():
+    for k, v in _cookies_to_dict(cookies).items():
         str_cookie += k
         str_cookie += "="
         str_cookie += v
@@ -816,7 +828,7 @@ def is_valid_proxy(proxy, check_url=None):
         }
         response = None
         try:
-            response = requests.get(
+            response = curl_requests.get(
                 check_url, headers=headers, proxies=proxies, stream=True, timeout=20
             )
             is_valid = True
@@ -2416,10 +2428,10 @@ def _is_listlike(x):
     True
     >>> _is_listlike((x for x in range(3)))
     True
-    >>> _is_listlike(six.moves.xrange(5))
+    >>> _is_listlike(range(5))
     True
     """
-    return hasattr(x, "__iter__") and not isinstance(x, (six.text_type, bytes))
+    return hasattr(x, "__iter__") and not isinstance(x, (str, bytes))
 
 
 ###################
@@ -2537,8 +2549,8 @@ def dingding_warning(
     headers = {"Content-Type": "application/json"}
 
     try:
-        response = requests.post(
-            url, headers=headers, data=json.dumps(data).encode("utf8")
+        response = curl_requests.post(
+            url, headers=headers, data=json.dumps(data).encode("utf8"), timeout=TIME_OUT
         )
         result = response.json()
         response.close()
@@ -2611,7 +2623,9 @@ def linkedsee_warning(message, rate_limit=3600, message_prefix=None, token=None)
     url = "http://www.linkedsee.com/alarm/zabbix"
 
     data = {"content": message}
-    response = requests.post(url, data=json.dumps(data), headers=headers)
+    response = curl_requests.post(
+        url, data=json.dumps(data), headers=headers, timeout=TIME_OUT
+    )
     return response
 
 
@@ -2652,8 +2666,8 @@ def wechat_warning(
     headers = {"Content-Type": "application/json"}
 
     try:
-        response = requests.post(
-            url, headers=headers, data=json.dumps(data).encode("utf8")
+        response = curl_requests.post(
+            url, headers=headers, data=json.dumps(data).encode("utf8"), timeout=TIME_OUT
         )
         result = response.json()
         response.close()
@@ -2706,8 +2720,8 @@ def feishu_warning(message, message_prefix=None, rate_limit=None, url=None, user
     headers = {"Content-Type": "application/json"}
 
     try:
-        response = requests.post(
-            url, headers=headers, data=json.dumps(data).encode("utf8")
+        response = curl_requests.post(
+            url, headers=headers, data=json.dumps(data).encode("utf8"), timeout=TIME_OUT
         )
         result = response.json()
         response.close()
@@ -2755,8 +2769,8 @@ def qmsg_warning(
     headers = {"Content-Type": "application/json"}
 
     try:
-        response = requests.post(
-            url, headers=headers, data=json.dumps(data).encode("utf8")
+        response = curl_requests.post(
+            url, headers=headers, data=json.dumps(data).encode("utf8"), timeout=TIME_OUT
         )
         result = response.json()
         response.close()

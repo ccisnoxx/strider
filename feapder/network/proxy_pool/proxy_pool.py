@@ -9,7 +9,7 @@ Created on 2022/10/19 10:40 AM
 """
 from queue import Queue
 
-import requests
+from curl_cffi import requests as curl_requests
 
 import feapder.setting as setting
 from feapder.network.proxy_pool.base import BaseProxyPool
@@ -32,9 +32,11 @@ class ProxyPool(BaseProxyPool):
 
     @tools.retry(3, interval=5)
     def pull_proxies(self):
-        resp = requests.get(self.proxy_api)
-        proxies = resp.text.strip()
-        resp.close()
+        resp = curl_requests.get(self.proxy_api, timeout=setting.REQUEST_TIMEOUT)
+        try:
+            proxies = resp.text.strip()
+        finally:
+            resp.close()
         if "{" in proxies or not proxies:
             raise Exception("获取代理失败", proxies)
         # 使用 /r/n 分隔
