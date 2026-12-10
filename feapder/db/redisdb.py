@@ -8,49 +8,65 @@ Created on 2016-11-16 16:25
 """
 import time
 from typing import Union, List
+from urllib import parse
 
 import redis
 from redis.cluster import ClusterNode, RedisCluster
-from redis.connection import Encoder as _Encoder
 from redis.exceptions import ConnectionError, TimeoutError
-from redis.exceptions import DataError
 from redis.sentinel import Sentinel
 
 import feapder.setting as setting
 from feapder.utils.log import log
 
 
-class Encoder(_Encoder):
-    def encode(self, value):
-        "Return a bytestring or bytes-like representation of the value"
-        if isinstance(value, (bytes, memoryview)):
-            return value
-        # elif isinstance(value, bool):
-        #     # special case bool since it is a subclass of int
-        #     raise DataError(
-        #         "Invalid input of type: 'bool'. Convert to a "
-        #         "bytes, string, int or float first."
-        #     )
-        elif isinstance(value, float):
-            value = repr(value).encode()
-        elif isinstance(value, int):
-            # python 2 repr() on longs is '123L', so use str() instead
-            value = str(value).encode()
-        elif isinstance(value, (list, dict, tuple)):
-            value = str(value)
-        elif not isinstance(value, str):
-            # a value we don't know how to deal with. throw an error
-            typename = type(value).__name__
-            raise DataError(
-                "Invalid input of type: '%s'. Convert to a "
-                "bytes, string, int or float first." % typename
+def _encode_redis_value(value):
+    """
+    Encode legacy Python container/bool values locally for RedisDB methods without
+    monkey-patching global `redis.connection.Encoder`.
+    """
+    if isinstance(value, bool):
+        return str(value)
+    if isinstance(value, (list, dict, tuple)):
+        return str(value)
+    return value
+
+
+def _redact_redis_url(url: str) -> str:
+    try:
+        parsed = parse.urlparse(url)
+        netloc = parsed.netloc
+        if parsed.password:
+            host = parsed.hostname or ""
+            if ":" in host and not host.startswith("["):
+                host = f"[{host}]"
+            netloc = f"{host}:{parsed.port}" if parsed.port else host
+            if parsed.username:
+                netloc = f"{parsed.username}:***@{netloc}"
+            else:
+                netloc = f":***@{netloc}"
+
+        query = parsed.query
+        if query:
+            redacted_pairs = []
+            for k, v in parse.parse_qsl(query, keep_blank_values=True):
+                if k.lower() in ("password", "passwd", "pwd") and v:
+                    redacted_pairs.append((k, "***"))
+                else:
+                    redacted_pairs.append((k, v))
+            query = parse.urlencode(redacted_pairs, safe="*")
+
+        return parse.urlunparse(
+            (
+                parsed.scheme,
+                netloc,
+                parsed.path,
+                parsed.params,
+                query,
+                parsed.fragment,
             )
-        if isinstance(value, str):
-            value = value.encode(self.encoding, self.encoding_errors)
-        return value
-
-
-redis.connection.Encoder = Encoder
+        )
+    except Exception:
+        return "<redacted-redis-url>"
 
 
 class RedisDB:
@@ -86,10 +102,26 @@ class RedisDB:
             user_pass = setting.REDISDB_USER_PASS
         if service_name is None:
             service_name = setting.REDISDB_SERVICE_NAME
-        if kwargs is None:
-            kwargs = setting.REDISDB_KWARGS
+
+        merged_kwargs = dict(getattr(setting, "REDISDB_KWARGS", {}) or {})
+        merged_kwargs.update(kwargs)
+
+        self._max_reconnect_retries = max(
+            1, int(merged_kwargs.pop("max_reconnect_retries", 5))
+        )
+        self._reconnect_deadline = max(
+            0.1, float(merged_kwargs.pop("reconnect_deadline", 30.0))
+        )
+        self._reconnect_backoff = max(
+            0.01, float(merged_kwargs.pop("reconnect_backoff", 0.5))
+        )
+        self._stop_event = merged_kwargs.pop("stop_event", None)
+        merged_kwargs.setdefault("socket_connect_timeout", 5)
+        merged_kwargs.setdefault("socket_timeout", 10)
+        merged_kwargs.setdefault("health_check_interval", 30)
 
         self._is_redis_cluster = False
+        self._closed = False
 
         self.__redis = None
         self._url = url
@@ -99,32 +131,60 @@ class RedisDB:
         self._decode_responses = decode_responses
         self._service_name = service_name
         self._max_connections = max_connections
-        self._kwargs = kwargs
+        self._kwargs = merged_kwargs
         self.get_connect()
 
     def __repr__(self):
         if self._url:
-            return "<Redisdb url:{}>".format(self._url)
+            return "<Redisdb url:{}>".format(_redact_redis_url(self._url))
 
+        masked_pass = "***" if self._user_pass else None
         return "<Redisdb ip_ports: {} db:{} user_pass:{}>".format(
-            self._ip_ports, self._db, self._user_pass
+            self._ip_ports, self._db, masked_pass
         )
 
     @property
     def _redis(self):
-        try:
-            if not self.__redis.ping():
-                raise ConnectionError("unable to connect to redis")
-        except:
-            self._reconnect()
-
+        if self.__dict__.get("_closed", False):
+            raise ConnectionError("RedisDB client is closed")
+        if self.__redis is None:
+            self.get_connect()
         return self.__redis
 
     @_redis.setter
     def _redis(self, val):
         self.__redis = val
 
+    @staticmethod
+    def _close_client_safely(client):
+        if client is None:
+            return
+        try:
+            if hasattr(client, "close"):
+                client.close()
+        except Exception:
+            pass
+        try:
+            pool = getattr(client, "connection_pool", None)
+            if pool is not None and hasattr(pool, "disconnect"):
+                pool.disconnect()
+        except Exception:
+            pass
+
+    def close(self):
+        self._closed = True
+        client = self.__redis
+        self.__redis = None
+        self._close_client_safely(client)
+
+    def _filtered_kwargs(self, exclude):
+        return {k: v for k, v in self._kwargs.items() if k not in exclude}
+
     def get_connect(self):
+        if self.__dict__.get("_closed", False):
+            raise ConnectionError("RedisDB client is closed")
+        old_client = self.__redis
+        new_client = None
         # 获取数据库连接
         try:
             if not self._url:
@@ -145,51 +205,103 @@ class RedisDB:
                     if self._service_name:
                         # log.debug("使用redis哨兵模式")
                         hosts = [(node.host, node.port) for node in startup_nodes]
-                        sentinel = Sentinel(hosts, socket_timeout=3, **self._kwargs)
-                        self._redis = sentinel.master_for(
+                        sentinel_kwargs = self._filtered_kwargs(
+                            {
+                                "health_check_interval",
+                                "host",
+                                "port",
+                                "db",
+                                "max_connections",
+                                "decode_responses",
+                            }
+                        )
+                        sentinel = Sentinel(
+                            hosts,
+                            socket_timeout=sentinel_kwargs.pop("socket_timeout", 3),
+                            **sentinel_kwargs,
+                        )
+                        master_kwargs = self._filtered_kwargs(
+                            {
+                                "password",
+                                "db",
+                                "redis_class",
+                                "decode_responses",
+                                "max_connections",
+                                "host",
+                                "port",
+                            }
+                        )
+                        new_client = sentinel.master_for(
                             self._service_name,
                             password=self._user_pass,
                             db=self._db,
                             redis_class=redis.Redis,
                             decode_responses=self._decode_responses,
                             max_connections=self._max_connections,
-                            **self._kwargs,
+                            **master_kwargs,
                         )
                         self._is_redis_cluster = False
 
                     else:
                         # log.debug("使用redis集群模式")
-                        self._redis = RedisCluster(
+                        cluster_kwargs = self._filtered_kwargs(
+                            {
+                                "health_check_interval",
+                                "startup_nodes",
+                                "decode_responses",
+                                "password",
+                                "max_connections",
+                                "host",
+                                "port",
+                                "db",
+                            }
+                        )
+                        new_client = RedisCluster(
                             startup_nodes=startup_nodes,
                             decode_responses=self._decode_responses,
                             password=self._user_pass,
                             max_connections=self._max_connections,
-                            **self._kwargs,
+                            **cluster_kwargs,
                         )
                         self._is_redis_cluster = True
                 else:
                     ip, port = ip_ports[0].split(":")
-                    self._redis = redis.Redis(
+                    standalone_kwargs = self._filtered_kwargs(
+                        {
+                            "host",
+                            "port",
+                            "db",
+                            "password",
+                            "decode_responses",
+                            "max_connections",
+                        }
+                    )
+                    new_client = redis.Redis(
                         host=ip,
                         port=port,
                         db=self._db,
                         password=self._user_pass,
                         decode_responses=self._decode_responses,
                         max_connections=self._max_connections,
-                        **self._kwargs,
+                        **standalone_kwargs,
                     )
                     self._is_redis_cluster = False
             else:
-                self._redis = redis.Redis.from_url(
-                    self._url, decode_responses=self._decode_responses, **self._kwargs
+                url_kwargs = self._filtered_kwargs({"decode_responses", "url"})
+                new_client = redis.Redis.from_url(
+                    self._url, decode_responses=self._decode_responses, **url_kwargs
                 )
                 self._is_redis_cluster = False
 
+            ok = new_client.ping()
         except Exception as e:
+            self._close_client_safely(new_client)
             raise e
 
-        # 不要写成self._redis.ping() 否则循环调用了
-        return self.__redis.ping()
+        self.__redis = new_client
+        if old_client is not None and old_client is not new_client:
+            self._close_client_safely(old_client)
+        return ok
 
     @classmethod
     def from_url(cls, url):
@@ -219,11 +331,11 @@ class RedisDB:
             if not self._is_redis_cluster:
                 pipe.multi()
             for value in values:
-                pipe.sadd(table, value)
+                pipe.sadd(table, _encode_redis_value(value))
             pipe.execute()
 
         else:
-            return self._redis.sadd(table, values)
+            return self._redis.sadd(table, _encode_redis_value(values))
 
     def sget(self, table, count=1, is_pop=True):
         """
@@ -272,10 +384,10 @@ class RedisDB:
             if not self._is_redis_cluster:
                 pipe.multi()
             for value in values:
-                pipe.srem(table, value)
+                pipe.srem(table, _encode_redis_value(value))
             pipe.execute()
         else:
-            self._redis.srem(table, values)
+            self._redis.srem(table, _encode_redis_value(values))
 
     def sget_count(self, table):
         return self._redis.scard(table)
@@ -295,15 +407,12 @@ class RedisDB:
         cursor = "0"
         while cursor != 0:
             cursor, data = self._redis.sscan(table, cursor=cursor, count=500)
-            for item in data:
-                # pipe.srem(table, item)
-                self._redis.srem(table, item)
-
-            # pipe.execute()
+            if data:
+                self._redis.srem(table, *data)
 
     def sismember(self, table, key):
         "Return a boolean indicating if ``value`` is a member of set ``name``"
-        return self._redis.sismember(table, key)
+        return self._redis.sismember(table, _encode_redis_value(key))
 
     def zadd(self, table, values, prioritys=0):
         """
@@ -327,13 +436,13 @@ class RedisDB:
                 pipe.multi()
             for value, priority in zip(values, prioritys):
                 pipe.execute_command(
-                    "ZADD", table, priority, value
+                    "ZADD", table, priority, _encode_redis_value(value)
                 )  # 为了兼容2.x与3.x版本的redis
             return pipe.execute()
 
         else:
             return self._redis.execute_command(
-                "ZADD", table, prioritys, values
+                "ZADD", table, prioritys, _encode_redis_value(values)
             )  # 为了兼容2.x与3.x版本的redis
 
     def zget(self, table, count=1, is_pop=True):
@@ -411,12 +520,18 @@ class RedisDB:
 
         """
         cmd = self._redis.register_script(lua)
+        if isinstance(is_pop, str):
+            is_pop_bool = is_pop.strip().lower() in ("1", "true", "yes")
+        else:
+            is_pop_bool = bool(is_pop)
+        is_pop_flag = "1" if is_pop_bool else "0"
         if count:
             res = cmd(
-                keys=[table], args=[table, priority_min, priority_max, is_pop, count]
+                keys=[table],
+                args=[table, priority_min, priority_max, is_pop_flag, count],
             )
         else:
-            res = cmd(keys=[table], args=[table, priority_min, priority_max, is_pop])
+            res = cmd(keys=[table], args=[table, priority_min, priority_max, is_pop_flag])
 
         return res
 
@@ -523,7 +638,7 @@ class RedisDB:
         return res
 
     def zincrby(self, table, amount, value):
-        return self._redis.zincrby(table, amount, value)
+        return self._redis.zincrby(table, amount, _encode_redis_value(value))
 
     def zget_count(self, table, priority_min=None, priority_max=None):
         """
@@ -552,9 +667,9 @@ class RedisDB:
         """
 
         if isinstance(values, list):
-            self._redis.zrem(table, *values)
+            self._redis.zrem(table, *(_encode_redis_value(v) for v in values))
         else:
-            self._redis.zrem(table, values)
+            self._redis.zrem(table, _encode_redis_value(values))
 
     def zexists(self, table, values):
         """
@@ -570,7 +685,7 @@ class RedisDB:
             if not self._is_redis_cluster:
                 pipe.multi()
             for value in values:
-                pipe.zscore(table, value)
+                pipe.zscore(table, _encode_redis_value(value))
             is_exists_temp = pipe.execute()
             for is_exist in is_exists_temp:
                 if is_exist != None:
@@ -579,7 +694,7 @@ class RedisDB:
                     is_exists.append(0)
 
         else:
-            is_exists = self._redis.zscore(table, values)
+            is_exists = self._redis.zscore(table, _encode_redis_value(values))
             is_exists = 1 if is_exists != None else 0
 
         return is_exists
@@ -591,11 +706,11 @@ class RedisDB:
             if not self._is_redis_cluster:
                 pipe.multi()
             for value in values:
-                pipe.lpush(table, value)
+                pipe.lpush(table, _encode_redis_value(value))
             pipe.execute()
 
         else:
-            return self._redis.lpush(table, values)
+            return self._redis.lpush(table, _encode_redis_value(values))
 
     def lpop(self, table, count=1):
         """
@@ -656,7 +771,7 @@ class RedisDB:
         ---------
         @result: 删除的条数
         """
-        return self._redis.lrem(table, num, value)
+        return self._redis.lrem(table, num, _encode_redis_value(value))
 
     def lrange(self, table, start=0, end=-1):
         return self._redis.lrange(table, start, end)
@@ -673,7 +788,7 @@ class RedisDB:
         ---------
         @result: 1 新插入； 0 覆盖
         """
-        return self._redis.hset(table, key, value)
+        return self._redis.hset(table, key, _encode_redis_value(value))
 
     def hset_batch(self, table, datas):
         """
@@ -689,7 +804,7 @@ class RedisDB:
         if not self._is_redis_cluster:
             pipe.multi()
         for key, value in datas:
-            pipe.hset(table, key, value)
+            pipe.hset(table, key, _encode_redis_value(value))
         return pipe.execute()
 
     def hincrby(self, table, key, increment):
@@ -816,7 +931,7 @@ class RedisDB:
         Returns:
 
         """
-        return self._redis.set(table, value, **kwargs)
+        return self._redis.set(table, _encode_redis_value(value), **kwargs)
 
     def str_incrby(self, table, value):
         return self._redis.incrby(table, value)
@@ -827,8 +942,9 @@ class RedisDB:
     def strlen(self, table):
         return self._redis.strlen(table)
 
-    def getkeys(self, regex):
-        return self._redis.keys(regex)
+    def getkeys(self, regex, count=500):
+        """Non-blocking incremental key lookup using SCAN (never blocking KEYS)."""
+        return list(self._redis.scan_iter(match=regex, count=count))
 
     def exists_key(self, key):
         return self._redis.exists(key)
@@ -857,27 +973,69 @@ class RedisDB:
 
     def clear(self, table):
         try:
-            self._redis.delete(table)
+            client = self._redis
+            if hasattr(client, "unlink"):
+                try:
+                    client.unlink(table)
+                    return
+                except redis.exceptions.ResponseError:
+                    # Fallback for Pika or Redis < 4.0 where UNLINK is unsupported
+                    pass
+            client.delete(table)
         except Exception as e:
             log.error(e)
 
     def get_redis_obj(self):
         return self._redis
 
-    def _reconnect(self):
-        # 检测连接状态, 当数据库重启或设置 timeout 导致断开连接时自动重连
-        retry_count = 0
-        while True:
-            try:
-                retry_count += 1
-                log.error(f"redis 连接断开, 重新连接 {retry_count}")
-                if self.get_connect():
-                    log.info(f"redis 连接成功")
-                    return True
-            except (ConnectionError, TimeoutError) as e:
-                log.error(f"连接失败 e: {e}")
+    def _reconnect(self, *, max_retries=None, deadline_seconds=None, stop_event=None):
+        """
+        Bounded, cancellable reconnect with exponential backoff.
+        Raises ConnectionError if closed, cancelled, or retries/deadline are exhausted.
+        """
+        if self.__dict__.get("_closed", False):
+            raise ConnectionError("RedisDB client is closed")
+        retries = (
+            self._max_reconnect_retries
+            if max_retries is None
+            else max(1, int(max_retries))
+        )
+        deadline_sec = (
+            self._reconnect_deadline
+            if deadline_seconds is None
+            else max(0.0, float(deadline_seconds))
+        )
+        cancel_event = stop_event if stop_event is not None else self._stop_event
+        deadline = time.monotonic() + deadline_sec
+        backoff = self._reconnect_backoff
+        last_exc = None
 
-            time.sleep(2)
+        for attempt in range(1, retries + 1):
+            if cancel_event is not None and cancel_event.is_set():
+                raise ConnectionError("Redis reconnect cancelled by stop_event")
+            try:
+                log.error(f"redis 连接断开, 重新连接 {attempt}/{retries}")
+                if self.get_connect():
+                    log.info("redis 连接成功")
+                    return True
+            except (ConnectionError, TimeoutError, OSError) as exc:
+                last_exc = exc
+                log.error(f"连接失败 attempt={attempt}/{retries} e: {exc}")
+
+            remaining = deadline - time.monotonic()
+            if attempt >= retries or remaining <= 0:
+                break
+            wait_sec = min(backoff, remaining, 5.0)
+            if cancel_event is not None:
+                if cancel_event.wait(wait_sec):
+                    raise ConnectionError("Redis reconnect cancelled by stop_event")
+            else:
+                time.sleep(wait_sec)
+            backoff = min(5.0, backoff * 2.0)
+
+        raise ConnectionError(
+            f"Redis reconnect failed after {retries} attempts (deadline={deadline_sec:.1f}s)"
+        ) from last_exc
 
     def __getattr__(self, name):
         return getattr(self._redis, name)
@@ -922,9 +1080,9 @@ class RedisDB:
                 header_style="title",
             )
 
-            keys = self._redis.execute_command("keys *")
+            keys = list(self._redis.scan_iter(match="*", count=500))
             for key in tqdm(keys):
-                key_type = self._redis.execute_command("type {}".format(key))
+                key_type = self._redis.type(key)
                 if key_type == "set":
                     value_count = self._redis.scard(key)
                 elif key_type == "zset":
