@@ -8,7 +8,7 @@ Created on 2018-07-29 22:48:30
 @email:  boris_liu@foxmail.com
 """
 import threading
-from typing import Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import feapder.utils.tools as tools
 from feapder.db.mysqldb import MysqlDB
@@ -17,16 +17,41 @@ from feapder.utils.log import log
 
 
 class MysqlPipeline(BasePipeline):
-    def __init__(self):
-        self._to_db = None
+    def __init__(
+        self,
+        mysql_config: Optional[Any] = None,
+        *,
+        db: Optional[MysqlDB] = None,
+    ):
+        self._mysql_config = mysql_config
+        self._to_db = db
         self._db_lock = threading.Lock()
+
+    @classmethod
+    def from_runtime_config(cls, config: Any) -> "MysqlPipeline":
+        return cls(mysql_config=getattr(config, "mysql", None))
 
     @property
     def to_db(self):
         if self._to_db is None:
             with self._db_lock:
                 if self._to_db is None:
-                    self._to_db = MysqlDB()
+                    cfg = self._mysql_config
+                    if cfg is not None:
+                        self._to_db = MysqlDB(
+                            ip=cfg.host,
+                            port=cfg.port,
+                            db=cfg.database,
+                            user_name=cfg.username,
+                            user_pass=cfg.password,
+                            charset=cfg.charset,
+                            max_retries=cfg.max_retries,
+                            connect_timeout=cfg.connect_timeout,
+                            read_timeout=cfg.read_timeout,
+                            write_timeout=cfg.write_timeout,
+                        )
+                    else:
+                        self._to_db = MysqlDB()
 
         return self._to_db
 

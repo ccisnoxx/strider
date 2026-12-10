@@ -17,6 +17,10 @@ class BasePipeline(metaclass=abc.ABCMeta):
     pipeline 是单线程的，批量保存数据的操作，不建议在这里写网络请求代码，如下载图片等
     """
 
+    # By default BasePipeline is single-threaded per contract; only subclasses
+    # explicitly verified for concurrent calls may set thread_safe = True.
+    thread_safe: bool = False
+
     @abc.abstractmethod
     def save_items(self, table, items: List[Dict]) -> bool:
         """

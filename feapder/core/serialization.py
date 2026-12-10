@@ -12,10 +12,14 @@ Eliminates eval() and untrusted pickle deserialization:
 import ast
 import base64
 from collections.abc import Mapping
+import functools
+import hashlib
 import http.cookiejar as cookiejar
+import inspect
 import json
 import math
-from typing import Any, Callable, Dict, Iterable, List, Optional
+import threading
+from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Optional, Tuple
 import uuid
 
 REQUEST_SCHEMA_VERSION = 2
@@ -89,6 +93,70 @@ class SerializationError(ValueError):
 
 class DeserializationError(ValueError):
     """Raised when a serialized payload fails schema or security validation."""
+
+
+_DISALLOWED_PARSER_METHODS = frozenset(
+    {
+        "start_requests",
+        "download_midware",
+        "validate",
+        "exception_request",
+        "failed_request",
+        "start_callback",
+        "end_callback",
+        "close",
+        "add_task",
+        "update_task_state",
+        "update_task",
+        "update_task_batch",
+        "name",
+        "batch_date",
+        # Spider / Scheduler / Thread lifecycle methods that must never be invoked as callbacks
+        "start",
+        "run",
+        "run_blocking",
+        "stop",
+        "stop_spider",
+        "join",
+        "is_alive",
+        "add_parser",
+        "delete_tables",
+        "init_task",
+        "init_metrics",
+        "spider_begin",
+        "spider_end",
+        "start_monitor_task",
+        "distribute_task",
+        "reset_task",
+        "check_task_status",
+        "heartbeat",
+        "heartbeat_start",
+        "heartbeat_stop",
+        "have_alive_spider",
+        "all_thread_is_done",
+        "is_reach_next_spider_time",
+        "record_end_time",
+        "send_msg",
+        "save_cached",
+        "to_DebugSpider",
+    }
+)
+
+_DISALLOWED_MIDWARE_METHODS = (_DISALLOWED_PARSER_METHODS - {"download_midware"}) | {
+    "parse"
+}
+
+
+def callback(func: Callable) -> Callable:
+    """Explicitly mark a BaseParser method as an allowed Queue V2 callback."""
+    setattr(func, "_feapder_callback", True)
+    return func
+
+
+def download_midware(func: Callable) -> Callable:
+    """Explicitly mark a BaseParser method as an allowed Queue V2 download middleware."""
+    setattr(func, "_feapder_midware", True)
+    return func
 
 
 def ensure_json_safe(
@@ -213,52 +281,309 @@ def _extract_callable_name(value: Any, *, field_name: str) -> Optional[str]:
 
 
 class ParserRegistry:
-    """Explicit registry mapping parser names to parser instances and allowed methods."""
+    """
+    Explicit registry mapping parser names to parser instances or per-worker factories,
+    enforcing an immutable method allowlist built at registration time.
+    """
 
-    def __init__(self, parsers: Optional[Iterable[Any]] = None):
+    def __init__(
+        self,
+        parsers: Optional[Iterable[Any]] = None,
+        *,
+        strict: bool = False,
+    ):
         self._parsers: Dict[str, Any] = {}
+        self._factories: Dict[str, Callable[[], Any]] = {}
+        self._locks: Dict[str, threading.Lock] = {}
+        self._allowed_callbacks: Dict[str, FrozenSet[str]] = {}
+        self._allowed_midwares: Dict[str, FrozenSet[str]] = {}
+        self.strict = bool(strict)
         if parsers:
             for parser in parsers:
                 self.register(parser)
 
-    def register(self, parser: Any, name: Optional[str] = None) -> str:
+    @staticmethod
+    def _is_descriptor_property(parser_obj: Any, attr_name: str) -> bool:
+        try:
+            static_attr = inspect.getattr_static(parser_obj, attr_name)
+        except AttributeError:
+            return False
+        return isinstance(static_attr, (property, functools.cached_property))
+
+    @staticmethod
+    def _discover_allowed_methods(
+        parser_obj: Any,
+        *,
+        strict: bool,
+        allowed_callbacks: Optional[Iterable[str]] = None,
+        allowed_midwares: Optional[Iterable[str]] = None,
+    ) -> Tuple[FrozenSet[str], FrozenSet[str]]:
+        cls = parser_obj if inspect.isclass(parser_obj) else parser_obj.__class__
+
+        decorated_cbs = set()
+        decorated_mws = set()
+        for attr_name in dir(cls):
+            if attr_name.startswith("_"):
+                continue
+            if ParserRegistry._is_descriptor_property(cls, attr_name):
+                continue
+            raw_attr = getattr(cls, attr_name, None)
+            if (
+                attr_name not in _DISALLOWED_PARSER_METHODS
+                and getattr(raw_attr, "_feapder_callback", False)
+            ):
+                decorated_cbs.add(attr_name)
+            if (
+                attr_name not in _DISALLOWED_MIDWARE_METHODS
+                and getattr(raw_attr, "_feapder_midware", False)
+            ):
+                decorated_mws.add(attr_name)
+
+        if allowed_callbacks is not None:
+            cb_set = {
+                m
+                for m in allowed_callbacks
+                if isinstance(m, str)
+                and m
+                and not m.startswith("_")
+                and m not in _DISALLOWED_PARSER_METHODS
+            }
+        elif strict or decorated_cbs:
+            cb_set = set(decorated_cbs)
+            if not strict and callable(getattr(parser_obj, "parse", None)):
+                cb_set.add("parse")
+        else:
+            cb_set = set()
+            for attr_name in dir(parser_obj):
+                if (
+                    attr_name.startswith("_")
+                    or attr_name in _DISALLOWED_PARSER_METHODS
+                    or attr_name in decorated_mws
+                ):
+                    continue
+                if ParserRegistry._is_descriptor_property(parser_obj, attr_name):
+                    continue
+                if callable(getattr(parser_obj, attr_name, None)):
+                    cb_set.add(attr_name)
+
+        if allowed_midwares is not None:
+            mw_set = {
+                m
+                for m in allowed_midwares
+                if isinstance(m, str)
+                and m
+                and not m.startswith("_")
+                and m not in _DISALLOWED_MIDWARE_METHODS
+            }
+        elif strict or decorated_mws:
+            mw_set = set(decorated_mws)
+            if not strict and callable(getattr(parser_obj, "download_midware", None)):
+                mw_set.add("download_midware")
+        else:
+            mw_set = set()
+            for attr_name in dir(parser_obj):
+                if (
+                    attr_name.startswith("_")
+                    or attr_name in _DISALLOWED_MIDWARE_METHODS
+                    or attr_name in decorated_cbs
+                ):
+                    continue
+                if ParserRegistry._is_descriptor_property(parser_obj, attr_name):
+                    continue
+                if callable(getattr(parser_obj, attr_name, None)):
+                    mw_set.add(attr_name)
+
+        return frozenset(cb_set), frozenset(mw_set)
+
+    def register(
+        self,
+        parser: Any,
+        name: Optional[str] = None,
+        *,
+        allowed_callbacks: Optional[Iterable[str]] = None,
+        allowed_midwares: Optional[Iterable[str]] = None,
+    ) -> str:
         parser_name = name or getattr(parser, "name", None) or parser.__class__.__name__
         if not isinstance(parser_name, str) or not parser_name or parser_name.startswith("_"):
             raise ValueError(f"Invalid parser name: {parser_name!r}")
+        cb_set, mw_set = self._discover_allowed_methods(
+            parser,
+            strict=self.strict,
+            allowed_callbacks=allowed_callbacks,
+            allowed_midwares=allowed_midwares,
+        )
         self._parsers[parser_name] = parser
+        self._factories.pop(parser_name, None)
+        self._locks[parser_name] = threading.Lock()
+        self._allowed_callbacks[parser_name] = cb_set
+        self._allowed_midwares[parser_name] = mw_set
         return parser_name
 
+    def register_factory(
+        self,
+        factory: Callable[[], Any],
+        name: Optional[str] = None,
+        *,
+        allowed_callbacks: Optional[Iterable[str]] = None,
+        allowed_midwares: Optional[Iterable[str]] = None,
+    ) -> str:
+        """Register a per-worker Parser factory so each worker owns an isolated instance."""
+        if not callable(factory):
+            raise TypeError("parser factory must be callable")
+        probe = factory()
+        try:
+            parser_name = name or getattr(probe, "name", None) or probe.__class__.__name__
+            if not isinstance(parser_name, str) or not parser_name or parser_name.startswith("_"):
+                raise ValueError(f"Invalid parser name: {parser_name!r}")
+            cb_set, mw_set = self._discover_allowed_methods(
+                probe,
+                strict=self.strict,
+                allowed_callbacks=allowed_callbacks,
+                allowed_midwares=allowed_midwares,
+            )
+        finally:
+            if hasattr(probe, "close"):
+                try:
+                    probe.close()
+                except Exception:
+                    pass
+        self._factories[parser_name] = factory
+        self._parsers.pop(parser_name, None)
+        self._locks.pop(parser_name, None)
+        self._allowed_callbacks[parser_name] = cb_set
+        self._allowed_midwares[parser_name] = mw_set
+        return parser_name
+
+    def has_factory(self, parser_name: str) -> bool:
+        return parser_name in self._factories
+
+    def create_worker_instance(self, parser_name: str) -> Tuple[Any, bool]:
+        """
+        Return (parser_instance, owned_by_worker).
+        Factory-registered parsers yield a fresh worker-owned instance; instance-registered
+        parsers return the shared instance with owned_by_worker=False.
+        """
+        if parser_name in self._factories:
+            return self._factories[parser_name](), True
+        return self.get(parser_name), False
+
+    def get_shared_lock(self, parser_name: str) -> Optional[threading.Lock]:
+        if parser_name in self._factories:
+            return None
+        parser = self.get(parser_name)
+        if getattr(parser, "thread_safe", False):
+            return None
+        return self._locks.get(parser_name)
+
     def get(self, parser_name: str) -> Any:
-        if parser_name not in self._parsers:
-            raise DeserializationError(f"Unknown parser_name: {parser_name!r}")
-        return self._parsers[parser_name]
+        if parser_name in self._parsers:
+            return self._parsers[parser_name]
+        if parser_name in self._factories:
+            return self._factories[parser_name]()
+        raise DeserializationError(f"Unknown parser_name: {parser_name!r}")
 
     def names(self) -> List[str]:
-        return list(self._parsers.keys())
+        seen = list(self._parsers.keys())
+        for name in self._factories:
+            if name not in seen:
+                seen.append(name)
+        return seen
 
     def __contains__(self, parser_name: str) -> bool:
-        return parser_name in self._parsers
+        return parser_name in self._parsers or parser_name in self._factories
 
-    def resolve_method(self, parser_name: str, method_name: str) -> Callable:
+    def _validate_method_name(
+        self, parser_name: str, method_name: str, *, kind: str
+    ) -> None:
+        if parser_name not in self:
+            raise DeserializationError(f"Unknown parser_name: {parser_name!r}")
+        disallowed = (
+            _DISALLOWED_PARSER_METHODS
+            if kind == "callback"
+            else _DISALLOWED_MIDWARE_METHODS
+        )
         if (
             not isinstance(method_name, str)
             or not method_name
             or method_name.startswith("_")
             or "." in method_name
+            or method_name in disallowed
         ):
             raise DeserializationError(
-                f"Disallowed method name {method_name!r} on parser {parser_name!r}"
+                f"Disallowed {kind} name {method_name!r} on parser {parser_name!r}"
             )
-        parser = self.get(parser_name)
-        method = getattr(parser, method_name, None)
+        allowlist = (
+            self._allowed_callbacks.get(parser_name, frozenset())
+            if kind == "callback"
+            else self._allowed_midwares.get(parser_name, frozenset())
+        )
+        if method_name not in allowlist:
+            raise DeserializationError(
+                f"{kind.capitalize()} {method_name!r} is not in allowlist for parser {parser_name!r}"
+            )
+
+    def resolve_method(
+        self, parser_name: str, method_name: str, *, parser: Any = None
+    ) -> Callable:
+        self._validate_method_name(parser_name, method_name, kind="download_midware")
+        target = parser if parser is not None else self.get(parser_name)
+        method = getattr(target, method_name, None)
         if not callable(method):
             raise DeserializationError(
                 f"Parser {parser_name!r} has no callable method {method_name!r}"
             )
         return method
 
-    def resolve_callback(self, parser_name: str, callback_name: Optional[str]) -> Callable:
-        return self.resolve_method(parser_name, callback_name or "parse")
+    def resolve_callback(
+        self, parser_name: str, callback_name: Optional[str], *, parser: Any = None
+    ) -> Callable:
+        resolved_name = callback_name or "parse"
+        self._validate_method_name(parser_name, resolved_name, kind="callback")
+        target = parser if parser is not None else self.get(parser_name)
+        method = getattr(target, resolved_name, None)
+        if not callable(method):
+            raise DeserializationError(
+                f"Parser {parser_name!r} has no callable callback {resolved_name!r}"
+            )
+        return method
+
+    def validate_callback(self, parser_name: str, callback_name: Optional[str]) -> None:
+        self._validate_method_name(parser_name, callback_name or "parse", kind="callback")
+
+    def validate_midware(self, parser_name: str, method_name: str) -> None:
+        self._validate_method_name(parser_name, method_name, kind="download_midware")
+
+
+def compute_deterministic_child_request_id(
+    run_id: str,
+    parent_request_id: str,
+    child_request: Any,
+    child_index: int = 0,
+) -> str:
+    """
+    Compute a deterministic, collision-resistant request_id for a child Request
+    derived from a parent task so parent retries do not multiply child tasks.
+    """
+    encoded = serialize_request_v2(
+        child_request, request_id="_canonical_", run_id="_canonical_"
+    )
+    payload_obj = json.loads(encoded)
+    payload_obj.pop("request_id", None)
+    payload_obj.pop("run_id", None)
+    canonical = json.dumps(
+        {
+            "run_id": run_id or "",
+            "parent_request_id": parent_request_id or "",
+            "child_index": int(child_index),
+            "payload": payload_obj,
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:32]
+    return f"req_{digest}"
 
 
 def serialize_request_v2(
@@ -413,7 +738,7 @@ def deserialize_request_v2(
         if not isinstance(callback, str) or callback.startswith("_") or "." in callback:
             raise DeserializationError(f"Invalid callback name in payload: {callback!r}")
     if parser_registry is not None and parser_name:
-        parser_registry.resolve_callback(parser_name, callback)
+        parser_registry.validate_callback(parser_name, callback)
 
     download_midware = data.get("download_midware")
     if isinstance(download_midware, list):
@@ -421,12 +746,12 @@ def deserialize_request_v2(
             if not isinstance(name, str) or name.startswith("_") or "." in name:
                 raise DeserializationError(f"Invalid download_midware name: {name!r}")
             if parser_registry is not None and parser_name:
-                parser_registry.resolve_method(parser_name, name)
+                parser_registry.validate_midware(parser_name, name)
     elif isinstance(download_midware, str):
         if download_midware.startswith("_") or "." in download_midware:
             raise DeserializationError(f"Invalid download_midware name: {download_midware!r}")
         if parser_registry is not None and parser_name:
-            parser_registry.resolve_method(parser_name, download_midware)
+            parser_registry.validate_midware(parser_name, download_midware)
     elif download_midware is not None and download_midware is not False:
         raise DeserializationError(
             f"Invalid download_midware type: {type(download_midware).__name__}"
