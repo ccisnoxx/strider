@@ -50,6 +50,10 @@ requires = [
     "terminal-layout>=2.1.3",
 ]
 
+curl_cffi_requires = [
+    "curl_cffi>=0.14.0",
+]
+
 render_requires = [
     "webdriver-manager>=4.0.0",
     "playwright>=1.40.0",
@@ -60,7 +64,7 @@ all_requires = [
     "bitarray>=2.8.0",
     "PyExecJS>=1.5.1",
     "pymongo>=4.0.0",
-] + render_requires
+] + render_requires + curl_cffi_requires
 
 setuptools.setup(
     name="feapder",
@@ -73,7 +77,11 @@ setuptools.setup(
     long_description=long_description,
     long_description_content_type="text/markdown",
     install_requires=requires,
-    extras_require={"all": all_requires, "render": render_requires},
+    extras_require={
+        "all": all_requires,
+        "render": render_requires,
+        "curl_cffi": curl_cffi_requires,
+    },
     entry_points={"console_scripts": ["feapder = feapder.commands.cmdline:execute"]},
     url="https://github.com/Boris-code/feapder.git",
     packages=packages,

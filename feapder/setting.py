@@ -150,8 +150,18 @@ DEFAULT_USERAGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_14_2) AppleWebKit
 USE_SESSION = False
 
 # 下载
-DOWNLOADER = "feapder.network.downloader.RequestsDownloader"  # 请求下载器
+DOWNLOADER = "feapder.network.downloader.RequestsDownloader"  # 请求下载器（可切换为 CurlCffiDownloader）
 SESSION_DOWNLOADER = "feapder.network.downloader.RequestsSessionDownloader"
+# curl_cffi 下载器默认配置（切换为 CurlCffiDownloader / CurlCffiSessionDownloader 时生效）
+CURL_CFFI = dict(
+    impersonate=None,  # 建议锁定具体版本，如 "chrome136" / "chrome152"，生产不建议使用浮动别名 "chrome"
+    verify=True,  # 默认开启 TLS 证书校验；自签名证书可配置 CA bundle 路径
+    trust_env=False,  # 默认不读取环境变量代理，防止意外代理串联
+    default_headers=True,  # 启用 impersonate 时使用与之匹配的内置请求头
+    retry=0,  # 禁止在传输层与 Feapder 层双重重试
+    max_sessions=64,  # 单 Worker 线程 LRU Session 缓存上限
+    allow_floating_impersonate=False,  # 是否允许 "chrome" 等浮动别名
+)
 RENDER_DOWNLOADER = "feapder.network.downloader.SeleniumDownloader"  # 渲染下载器
 # RENDER_DOWNLOADER="feapder.network.downloader.PlaywrightDownloader"
 MAKE_ABSOLUTE_LINKS = True  # 自动转成绝对连接
