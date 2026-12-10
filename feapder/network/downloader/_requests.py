@@ -17,10 +17,11 @@ from feapder.network.response import Response
 
 class RequestsDownloader(Downloader):
     def download(self, request) -> Response:
+        is_stream = bool(request.requests_kwargs.get("stream", False))
         response = requests.request(
             request.method, request.url, **request.requests_kwargs
         )
-        response = Response(response)
+        response = Response.from_requests(response, stream=is_stream)
         return response
 
 
@@ -39,8 +40,9 @@ class RequestsSessionDownloader(Downloader):
         return self.__class__.session
 
     def download(self, request) -> Response:
+        is_stream = bool(request.requests_kwargs.get("stream", False))
         response = self._session.request(
             request.method, request.url, **request.requests_kwargs
         )
-        response = Response(response)
+        response = Response.from_requests(response, stream=is_stream)
         return response

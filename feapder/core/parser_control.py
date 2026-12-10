@@ -19,6 +19,12 @@ from feapder.buffer.item_buffer import ItemBuffer
 from feapder.buffer.request_buffer import AirSpiderRequestBuffer
 from feapder.core.base_parser import BaseParser
 from feapder.db.memorydb import MemoryDB
+from feapder.network.downloader.errors import (
+    HTTPError,
+    InvalidRequestError,
+    TlsError,
+    TransportError,
+)
 from feapder.network.item import Item
 from feapder.network.request import Request
 from feapder.utils import metrics
@@ -40,7 +46,15 @@ class ParserControl(threading.Thread):
 
     _hook_parsers = set()
 
-    def __init__(self, collector, redis_key, request_buffer, item_buffer):
+    def __init__(
+        self,
+        collector,
+        redis_key,
+        request_buffer,
+        item_buffer,
+        downloader=None,
+        session_downloader=None,
+    ):
         super(ParserControl, self).__init__()
         self._parsers = []
         self._collector = collector
@@ -49,6 +63,9 @@ class ParserControl(threading.Thread):
         self._item_buffer = item_buffer
 
         self._stop_event = threading.Event()
+        self._init_worker_downloaders(
+            downloader=downloader, session_downloader=session_downloader
+        )
 
     @property
     def _thread_stop(self):
@@ -61,21 +78,134 @@ class ParserControl(threading.Thread):
         else:
             self._stop_event.clear()
 
+    def _init_worker_downloaders(self, downloader=None, session_downloader=None):
+        self._injected_downloader = downloader
+        self._injected_session_downloader = session_downloader
+        self._worker_downloader = None
+        self._worker_downloader_path = None
+        self._worker_session_downloader = None
+        self._worker_session_downloader_path = None
+        self._closed_event = threading.Event()
+
+    def _resolve_worker_downloader(self, request):
+        if request.render:
+            return None
+
+        use_session = (
+            setting.USE_SESSION if request.use_session is None else request.use_session
+        )
+        if use_session:
+            if self._injected_session_downloader is not None:
+                return self._injected_session_downloader
+            if (
+                Request.session_downloader is not None
+                and Request.session_downloader is not Request._auto_session_downloader
+            ):
+                return Request.session_downloader
+            if (
+                self._worker_session_downloader is None
+                or self._worker_session_downloader_path != setting.SESSION_DOWNLOADER
+            ):
+                if self._worker_session_downloader is not None:
+                    try:
+                        self._worker_session_downloader.close()
+                    except Exception:
+                        pass
+                dl = tools.import_cls(setting.SESSION_DOWNLOADER)()
+                if hasattr(dl, "open"):
+                    dl.open(self)
+                self._worker_session_downloader = dl
+                self._worker_session_downloader_path = setting.SESSION_DOWNLOADER
+            return self._worker_session_downloader
+
+        if self._injected_downloader is not None:
+            return self._injected_downloader
+        if (
+            Request.downloader is not None
+            and Request.downloader is not Request._auto_downloader
+        ):
+            return Request.downloader
+        if (
+            self._worker_downloader is None
+            or self._worker_downloader_path != setting.DOWNLOADER
+        ):
+            if self._worker_downloader is not None:
+                try:
+                    self._worker_downloader.close()
+                except Exception:
+                    pass
+            dl = tools.import_cls(setting.DOWNLOADER)()
+            if hasattr(dl, "open"):
+                dl.open(self)
+            self._worker_downloader = dl
+            self._worker_downloader_path = setting.DOWNLOADER
+        return self._worker_downloader
+
+    def _close_worker_downloaders(self):
+        for attr in ("_worker_downloader", "_worker_session_downloader"):
+            dl = getattr(self, attr, None)
+            if dl is not None:
+                try:
+                    dl.close()
+                except Exception:
+                    pass
+                setattr(self, attr, None)
+
+    @staticmethod
+    def _is_download_exception(exc: Exception, exception_type: str) -> bool:
+        return (
+            isinstance(exc, TransportError)
+            or exception_type.startswith("requests")
+            or exception_type.startswith("curl_cffi")
+        )
+
+    @staticmethod
+    def _is_abandoned_exception(exc: Exception) -> bool:
+        if isinstance(exc, InvalidRequestError) or "Invalid URL" in str(exc):
+            return True
+        if isinstance(exc, TransportError) and not getattr(exc, "retryable", True):
+            # TlsError may recover after rotating a bad/MITM proxy
+            if not isinstance(exc, TlsError):
+                return True
+        return False
+
+    @staticmethod
+    def _should_drop_proxy_on_exception(exc: Exception) -> bool:
+        if isinstance(exc, InvalidRequestError):
+            return False
+        if isinstance(exc, HTTPError) and not getattr(exc, "retryable", False):
+            return False
+        return True
+
+    @staticmethod
+    def _format_request_for_log(request):
+        if setting.LOG_LEVEL != "DEBUG":
+            return request
+        try:
+            return tools.dumps_json(request.to_dict, indent=28)
+        except Exception:
+            return repr(request)
+
     def run(self):
-        while not self._thread_stop:
-            try:
-                request = self._collector.get_request()
-                if not request:
-                    if not self.is_show_tip:
-                        log.debug("等待任务...")
-                        self.is_show_tip = True
-                    continue
+        self._closed_event.clear()
+        try:
+            while not self._thread_stop:
+                try:
+                    request = self._collector.get_request()
+                    if not request:
+                        if not self.is_show_tip:
+                            log.debug("等待任务...")
+                            self.is_show_tip = True
+                        continue
 
-                self.is_show_tip = False
-                self.deal_request(request)
+                    self.is_show_tip = False
+                    self.deal_request(request)
 
-            except Exception as e:
-                log.exception(e)
+                except Exception as e:
+                    log.exception(e)
+        finally:
+            self._close_worker_downloaders()
+            self._closed_event.set()
 
     def is_not_task(self):
         return self.is_show_tip
@@ -146,18 +276,28 @@ class ParserControl(threading.Thread):
                                 )
                             used_download_midware_enable = True
                             if response is None:
+                                active_downloader = self._resolve_worker_downloader(
+                                    request_temp
+                                )
                                 response = (
-                                    request_temp.get_response()
+                                    request_temp.get_response(
+                                        downloader=active_downloader
+                                    )
                                     if not setting.RESPONSE_CACHED_USED
                                     else request_temp.get_response_from_cached(
-                                        save_cached=False
+                                        save_cached=False,
+                                        downloader=active_downloader,
                                     )
                                 )
                         else:
+                            active_downloader = self._resolve_worker_downloader(request)
                             response = (
-                                request.get_response()
+                                request.get_response(downloader=active_downloader)
                                 if not setting.RESPONSE_CACHED_USED
-                                else request.get_response_from_cached(save_cached=False)
+                                else request.get_response_from_cached(
+                                    save_cached=False,
+                                    downloader=active_downloader,
+                                )
                             )
 
                         if response == None:
@@ -243,12 +383,15 @@ class ParserControl(threading.Thread):
                     exception_type = (
                         str(type(e)).replace("<class '", "").replace("'>", "")
                     )
-                    if exception_type.startswith("requests"):
+                    if self._is_download_exception(e, exception_type):
                         # 记录下载失败的文档
                         self.record_download_status(
                             ParserControl.DOWNLOAD_EXCEPTION, parser.name
                         )
-                        if request.retry_times % setting.PROXY_MAX_FAILED_TIMES == 0:
+                        if (
+                            self._should_drop_proxy_on_exception(e)
+                            and request.retry_times % setting.PROXY_MAX_FAILED_TIMES == 0
+                        ):
                             request.del_proxy()
 
                     else:
@@ -278,16 +421,14 @@ class ParserControl(threading.Thread):
                             or "parse",
                             str(e),
                             response,
-                            tools.dumps_json(request.to_dict, indent=28)
-                            if setting.LOG_LEVEL == "DEBUG"
-                            else request,
+                            self._format_request_for_log(request),
                         )
                     )
 
                     request.error_msg = "%s: %s" % (exception_type, e)
                     request.response = str(response)
 
-                    if "Invalid URL" in str(e):
+                    if self._is_abandoned_exception(e):
                         request.is_abandoned = True
 
                     requests = parser.exception_request(request, response, e) or [
@@ -395,16 +536,22 @@ class ParserControl(threading.Thread):
                     self.__class__._success_task_count += 1
 
                     # 缓存下载成功的文档
-                    if setting.RESPONSE_CACHED_ENABLE:
-                        request.save_cached(
-                            response=response,
-                            expire_time=setting.RESPONSE_CACHED_EXPIRE_TIME,
-                        )
+                    if setting.RESPONSE_CACHED_ENABLE and response is not None:
+                        if not (
+                            getattr(response, "_stream_consumed", False)
+                            and not getattr(response, "_content", None)
+                        ):
+                            request.save_cached(
+                                response=response,
+                                expire_time=setting.RESPONSE_CACHED_EXPIRE_TIME,
+                            )
 
                 finally:
-                    # 释放浏览器
+                    # 释放浏览器或关闭流式 HTTP 连接
                     if response and getattr(response, "browser", None):
                         request.render_downloader.put_back(response.browser)
+                    elif response is not None and hasattr(response, "close"):
+                        response.close()
 
                 break
 
@@ -474,6 +621,8 @@ class AirSpiderParserControl(ParserControl):
         memory_db: MemoryDB,
         request_buffer: AirSpiderRequestBuffer,
         item_buffer: ItemBuffer,
+        downloader=None,
+        session_downloader=None,
     ):
         super(ParserControl, self).__init__()
         self._parsers = []
@@ -481,22 +630,30 @@ class AirSpiderParserControl(ParserControl):
         self._stop_event = threading.Event()
         self._request_buffer = request_buffer
         self._item_buffer = item_buffer
+        self._init_worker_downloaders(
+            downloader=downloader, session_downloader=session_downloader
+        )
 
     def run(self):
-        while not self._thread_stop:
-            try:
-                request = self._memory_db.get()
-                if not request:
-                    if not self.is_show_tip:
-                        log.debug("等待任务...")
-                        self.is_show_tip = True
-                    continue
+        self._closed_event.clear()
+        try:
+            while not self._thread_stop:
+                try:
+                    request = self._memory_db.get()
+                    if not request:
+                        if not self.is_show_tip:
+                            log.debug("等待任务...")
+                            self.is_show_tip = True
+                        continue
 
-                self.is_show_tip = False
-                self.deal_request(request)
+                    self.is_show_tip = False
+                    self.deal_request(request)
 
-            except Exception as e:
-                log.exception(e)
+                except Exception as e:
+                    log.exception(e)
+        finally:
+            self._close_worker_downloaders()
+            self._closed_event.set()
 
     def deal_request(self, request):
         response = None
@@ -555,10 +712,14 @@ class AirSpiderParserControl(ParserControl):
                             request = request_temp
 
                         if response is None:
+                            active_downloader = self._resolve_worker_downloader(request)
                             response = (
-                                request.get_response()
+                                request.get_response(downloader=active_downloader)
                                 if not setting.RESPONSE_CACHED_USED
-                                else request.get_response_from_cached(save_cached=False)
+                                else request.get_response_from_cached(
+                                    save_cached=False,
+                                    downloader=active_downloader,
+                                )
                             )
 
                         # 校验
@@ -617,12 +778,15 @@ class AirSpiderParserControl(ParserControl):
                     exception_type = (
                         str(type(e)).replace("<class '", "").replace("'>", "")
                     )
-                    if exception_type.startswith("requests"):
+                    if self._is_download_exception(e, exception_type):
                         # 记录下载失败的文档
                         self.record_download_status(
                             ParserControl.DOWNLOAD_EXCEPTION, parser.name
                         )
-                        if request.retry_times % setting.PROXY_MAX_FAILED_TIMES == 0:
+                        if (
+                            self._should_drop_proxy_on_exception(e)
+                            and request.retry_times % setting.PROXY_MAX_FAILED_TIMES == 0
+                        ):
                             request.del_proxy()
 
                     else:
@@ -652,16 +816,14 @@ class AirSpiderParserControl(ParserControl):
                             or "parse",
                             str(e),
                             response,
-                            tools.dumps_json(request.to_dict, indent=28)
-                            if setting.LOG_LEVEL == "DEBUG"
-                            else request,
+                            self._format_request_for_log(request),
                         )
                     )
 
                     request.error_msg = "%s: %s" % (exception_type, e)
                     request.response = str(response)
 
-                    if "Invalid URL" in str(e):
+                    if self._is_abandoned_exception(e):
                         request.is_abandoned = True
 
                     requests = parser.exception_request(request, response, e) or [
@@ -730,16 +892,22 @@ class AirSpiderParserControl(ParserControl):
                     self.__class__._success_task_count += 1
 
                     # 缓存下载成功的文档
-                    if setting.RESPONSE_CACHED_ENABLE:
-                        request.save_cached(
-                            response=response,
-                            expire_time=setting.RESPONSE_CACHED_EXPIRE_TIME,
-                        )
+                    if setting.RESPONSE_CACHED_ENABLE and response is not None:
+                        if not (
+                            getattr(response, "_stream_consumed", False)
+                            and not getattr(response, "_content", None)
+                        ):
+                            request.save_cached(
+                                response=response,
+                                expire_time=setting.RESPONSE_CACHED_EXPIRE_TIME,
+                            )
 
                 finally:
-                    # 释放浏览器
+                    # 释放浏览器或关闭流式 HTTP 连接
                     if response and getattr(response, "browser", None):
                         request.render_downloader.put_back(response.browser)
+                    elif response is not None and hasattr(response, "close"):
+                        response.close()
 
                 break
 

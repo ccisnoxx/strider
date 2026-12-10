@@ -9,12 +9,10 @@ Created on 2018-07-25 11:49:08
 """
 
 import copy
+import http.cookiejar as cookiejar
 import os
 import re
-
-import requests
-from requests.cookies import RequestsCookieJar
-from requests.packages.urllib3.exceptions import InsecureRequestWarning
+import threading
 
 import feapder.setting as setting
 import feapder.utils.tools as tools
@@ -24,9 +22,6 @@ from feapder.network.downloader.base import Downloader, RenderDownloader
 from feapder.network.proxy_pool import BaseProxyPool
 from feapder.network.response import Response
 from feapder.utils.log import log
-
-# 屏蔽warning信息
-requests.packages.urllib3.disable_warnings(InsecureRequestWarning)
 
 
 class Request:
@@ -41,6 +36,11 @@ class Request:
     downloader: Downloader = None
     session_downloader: Downloader = None
     render_downloader: RenderDownloader = None
+    _auto_downloader: Downloader = None
+    _downloader_path: str = None
+    _auto_session_downloader: Downloader = None
+    _session_downloader_path: str = None
+    _downloader_lock = threading.Lock()
 
     __REQUEST_ATTRS__ = {
         # "method",
@@ -54,11 +54,24 @@ class Request:
         "timeout",
         "allow_redirects",
         "proxies",
+        "proxy",
+        "proxy_auth",
         "hooks",
         "stream",
         "verify",
         "cert",
         "json",
+        "impersonate",
+        "ja3",
+        "akamai",
+        "extra_fp",
+        "http_version",
+        "max_redirects",
+        "default_headers",
+        "referer",
+        "accept_encoding",
+        "multipart",
+        "discard_cookies",
     }
 
     _DEFAULT_KEY_VALUE_ = dict(
@@ -214,33 +227,71 @@ class Request:
 
     @property
     def _downloader(self):
-        if not self.__class__.downloader:
-            self.__class__.downloader = tools.import_cls(setting.DOWNLOADER)()
+        cls = self.__class__
+        with cls._downloader_lock:
+            if cls.downloader is None or (
+                cls.downloader is cls._auto_downloader
+                and cls._downloader_path != setting.DOWNLOADER
+            ):
+                old_auto = None
+                if (
+                    cls._auto_downloader is not None
+                    and cls.downloader is cls._auto_downloader
+                ):
+                    old_auto = cls._auto_downloader
+                instance = tools.import_cls(setting.DOWNLOADER)()
+                cls.downloader = instance
+                cls._auto_downloader = instance
+                cls._downloader_path = setting.DOWNLOADER
+                if old_auto is not None:
+                    try:
+                        old_auto.close()
+                    except Exception:
+                        pass
 
-        return self.__class__.downloader
+            return cls.downloader
 
     @property
     def _session_downloader(self):
-        if not self.__class__.session_downloader:
-            self.__class__.session_downloader = tools.import_cls(
-                setting.SESSION_DOWNLOADER
-            )()
+        cls = self.__class__
+        with cls._downloader_lock:
+            if cls.session_downloader is None or (
+                cls.session_downloader is cls._auto_session_downloader
+                and cls._session_downloader_path != setting.SESSION_DOWNLOADER
+            ):
+                old_auto = None
+                if (
+                    cls._auto_session_downloader is not None
+                    and cls.session_downloader is cls._auto_session_downloader
+                ):
+                    old_auto = cls._auto_session_downloader
+                instance = tools.import_cls(setting.SESSION_DOWNLOADER)()
+                cls.session_downloader = instance
+                cls._auto_session_downloader = instance
+                cls._session_downloader_path = setting.SESSION_DOWNLOADER
+                if old_auto is not None:
+                    try:
+                        old_auto.close()
+                    except Exception:
+                        pass
 
-        return self.__class__.session_downloader
+            return cls.session_downloader
 
     @property
     def _render_downloader(self):
-        if not self.__class__.render_downloader:
-            try:
-                self.__class__.render_downloader = tools.import_cls(
-                    setting.RENDER_DOWNLOADER
-                )()
-            except (AttributeError, ImportError, ModuleNotFoundError) as exc:
-                msg = '当前是渲染模式，请安装 pip install "feapder[render]"'
-                log.error(msg)
-                raise ImportError(msg) from exc
+        cls = self.__class__
+        with cls._downloader_lock:
+            if not cls.render_downloader:
+                try:
+                    cls.render_downloader = tools.import_cls(
+                        setting.RENDER_DOWNLOADER
+                    )()
+                except (AttributeError, ImportError, ModuleNotFoundError) as exc:
+                    msg = '当前是渲染模式，请安装 pip install "feapder[render]"'
+                    log.error(msg)
+                    raise ImportError(msg) from exc
 
-        return self.__class__.render_downloader
+            return cls.render_downloader
 
     @property
     def to_dict(self):
@@ -277,14 +328,14 @@ class Request:
                 continue
 
             if value is not None:
-                if key in self.__class__.__REQUEST_ATTRS__:
-                    if not isinstance(
-                        value, (bool, float, int, str, tuple, list, dict)
-                    ):
-                        value = tools.dumps_obj(value)
-                else:
-                    if not isinstance(value, (bool, float, int, str)):
-                        value = tools.dumps_obj(value)
+                if hasattr(value, "get_dict") and callable(value.get_dict):
+                    value = value.get_dict()
+                elif isinstance(value, cookiejar.CookieJar):
+                    value = {c.name: c.value for c in value}
+                elif not isinstance(
+                    value, (float, int, str, bool, dict, list, tuple)
+                ):
+                    value = tools.dumps_obj(value)
 
             request_dict[key] = value
 
@@ -298,7 +349,7 @@ class Request:
             else self.callback
         )
 
-    def make_requests_kwargs(self):
+    def make_requests_kwargs(self, *, apply_transport_defaults: bool = True):
         """
         处理参数
         """
@@ -307,43 +358,53 @@ class Request:
             "timeout", setting.REQUEST_TIMEOUT
         )  # connect=22 read=22
 
-        # 设置stream
-        # 默认情况下，当你进行网络请求后，响应体会立即被下载。
-        # stream=True是，调用Response.content 才会下载响应体，默认只返回header。
-        # 缺点： stream 设为 True，Requests 无法将连接释放回连接池，除非消耗了所有的数据，或者调用了 Response.close。 这样会带来连接效率低下的问题。
-        self.requests_kwargs.setdefault("stream", True)
+        if apply_transport_defaults:
+            # 设置stream
+            # 默认情况下，当你进行网络请求后，响应体会立即被下载。
+            # stream=True是，调用Response.content 才会下载响应体，默认只返回header。
+            # 缺点： stream 设为 True，Requests 无法将连接释放回连接池，除非消耗了所有的数据，或者调用了 Response.close。 这样会带来连接效率低下的问题。
+            self.requests_kwargs.setdefault("stream", True)
 
-        # 关闭证书验证
-        self.requests_kwargs.setdefault("verify", False)
+            # 默认开启 TLS 证书验证（自签名证书可传 CA bundle 路径或显式 verify=False）
+            self.requests_kwargs.setdefault("verify", True)
 
         # 设置请求方法
         method = self.__dict__.get("method")
         if not method:
-            if "data" in self.requests_kwargs or "json" in self.requests_kwargs:
+            if any(
+                k in self.requests_kwargs for k in ("data", "json", "files", "multipart")
+            ):
                 method = "POST"
             else:
                 method = "GET"
         self.method = method
 
-        # 设置user—agent
-        headers = self.requests_kwargs.get("headers", {})
-        if "user-agent" not in headers and "User-Agent" not in headers:
-            if self.random_user_agent and setting.RANDOM_HEADERS:
-                # 随机user—agent
-                ua = self.__class__.user_agent_pool.get(setting.USER_AGENT_TYPE)
-                headers.update({"User-Agent": ua})
-                self.requests_kwargs.update(headers=headers)
+        if apply_transport_defaults:
+            # 设置user—agent
+            raw_headers = self.requests_kwargs.get("headers")
+            headers = dict(raw_headers) if raw_headers else {}
+            if not any(k.lower() == "user-agent" for k in headers):
+                if self.random_user_agent and setting.RANDOM_HEADERS:
+                    # 随机user—agent
+                    ua = self.__class__.user_agent_pool.get(setting.USER_AGENT_TYPE)
+                    headers["User-Agent"] = ua
+                    self.requests_kwargs["headers"] = headers
+                else:
+                    # 使用默认的user—agent
+                    headers["User-Agent"] = setting.DEFAULT_USERAGENT
+                    self.requests_kwargs["headers"] = headers
             else:
-                # 使用默认的user—agent
-                self.requests_kwargs.setdefault(
-                    "headers", {"User-Agent": setting.DEFAULT_USERAGENT}
-                )
-        else:
-            self.custom_ua = True
+                self.custom_ua = True
 
         # 代理
         proxies = self.requests_kwargs.get("proxies", -1)
-        if proxies == -1 and setting.PROXY_ENABLE and setting.PROXY_EXTRACT_API:
+        has_single_proxy = bool(self.requests_kwargs.get("proxy"))
+        if (
+            proxies == -1
+            and not has_single_proxy
+            and setting.PROXY_ENABLE
+            and setting.PROXY_EXTRACT_API
+        ):
             while True:
                 proxies = self._proxies_pool.get_proxy()
                 if proxies:
@@ -354,13 +415,32 @@ class Request:
         else:
             self.custom_proxies = True
 
-    def get_response(self, save_cached=False):
+    def _resolve_downloader(self, downloader=None):
+        if downloader is not None:
+            return downloader
+
+        # self.use_session 优先级高
+        use_session = (
+            setting.USE_SESSION if self.use_session is None else self.use_session
+        )
+        if self.render:
+            return self._render_downloader
+        if use_session:
+            return self._session_downloader
+        return self._downloader
+
+    def get_response(self, save_cached=False, downloader=None):
         """
         获取带有selector功能的response
         @param save_cached: 保存缓存 方便调试时不用每次都重新下载
+        @param downloader: 可选注入的 Downloader 实例（如 ParserControl 线程独占实例）
         @return:
         """
-        self.make_requests_kwargs()
+        active_downloader = self._resolve_downloader(downloader=downloader)
+        manages_defaults = getattr(
+            active_downloader, "manages_transport_defaults", False
+        )
+        self.make_requests_kwargs(apply_transport_defaults=not manages_defaults)
 
         log.debug(
             """
@@ -394,17 +474,7 @@ class Request:
         #
         # self.requests_kwargs.update(hooks={'response': hooks})
 
-        # self.use_session 优先级高
-        use_session = (
-            setting.USE_SESSION if self.use_session is None else self.use_session
-        )
-
-        if self.render:
-            response = self._render_downloader.download(self)
-        elif use_session:
-            response = self._session_downloader.download(self)
-        else:
-            response = self._downloader.download(self)
+        response = active_downloader.download(self)
 
         response.make_absolute_links = self.make_absolute_links
 
@@ -430,6 +500,9 @@ class Request:
         Returns: ip:port
 
         """
+        single_proxy = self.requests_kwargs.get("proxy")
+        if single_proxy:
+            return re.sub("http.*?//", "", str(single_proxy))
         proxies = self.get_proxies()
         if proxies:
             return re.sub(
@@ -440,7 +513,8 @@ class Request:
         proxy = self.get_proxy()
         if proxy:
             self._proxies_pool.del_proxy(proxy)
-            del self.requests_kwargs["proxies"]
+            self.requests_kwargs.pop("proxies", None)
+            self.requests_kwargs.pop("proxy", None)
 
     def get_headers(self) -> dict:
         return self.requests_kwargs.get("headers", {})
@@ -452,8 +526,11 @@ class Request:
 
     def get_cookies(self) -> dict:
         cookies = self.requests_kwargs.get("cookies")
-        if cookies and isinstance(cookies, RequestsCookieJar):
-            cookies = cookies.get_dict()
+        if cookies:
+            if hasattr(cookies, "get_dict") and callable(cookies.get_dict):
+                cookies = cookies.get_dict()
+            elif isinstance(cookies, cookiejar.CookieJar):
+                cookies = {c.name: c.value for c in cookies}
 
         if not cookies:
             cookie_str = self.get_headers().get("Cookie") or self.get_headers().get(
@@ -503,10 +580,11 @@ class Request:
         @param expire_time: 过期时间
         @return:
         """
+        self._cache_db.strset(
+            self._cached_redis_key, str(response.to_dict), ex=expire_time
+        )
 
-        self._cache_db.strset(self._cached_redis_key, response.to_dict, ex=expire_time)
-
-    def get_response_from_cached(self, save_cached=True):
+    def get_response_from_cached(self, save_cached=True, downloader=None):
         """
         从缓存中获取response
         注意：
@@ -523,7 +601,9 @@ class Request:
         response_dict = self._cache_db.strget(self._cached_redis_key)
         if not response_dict:
             log.info("无response缓存  重新下载")
-            response_obj = self.get_response(save_cached=save_cached)
+            response_obj = self.get_response(
+                save_cached=save_cached, downloader=downloader
+            )
         else:
             response_dict = eval(response_dict)
             response_obj = Response.from_dict(response_dict)
@@ -534,11 +614,14 @@ class Request:
 
     @classmethod
     def from_dict(cls, request_dict):
-        for key, value in request_dict.items():
-            if isinstance(value, bytes):  # 反序列化 如item
-                request_dict[key] = tools.loads_obj(value)
+        data = dict(request_dict)
+        for key, value in data.items():
+            if isinstance(value, bytes):
+                data[key] = tools.loads_obj(value)
 
-        return cls(**request_dict)
+        return cls(**data)
 
     def copy(self):
-        return self.__class__.from_dict(copy.deepcopy(self.to_dict))
+        data = copy.deepcopy(self.to_dict)
+        data.pop("request_id", None)
+        return self.__class__.from_dict(data)
