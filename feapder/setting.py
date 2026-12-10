@@ -20,6 +20,8 @@ MYSQL_PORT = int(os.getenv("MYSQL_PORT", 3306))
 MYSQL_DB = os.getenv("MYSQL_DB")
 MYSQL_USER_NAME = os.getenv("MYSQL_USER_NAME")
 MYSQL_USER_PASS = os.getenv("MYSQL_USER_PASS")
+# 连接 MySQL 时透传的额外参数（如 connect_timeout/read_timeout/write_timeout/ssl/maxconnections 等）
+MYSQL_KWARGS = dict()
 
 # MONGODB
 MONGO_IP = os.getenv("MONGO_IP", "localhost")

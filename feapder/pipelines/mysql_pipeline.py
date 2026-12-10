@@ -7,6 +7,7 @@ Created on 2018-07-29 22:48:30
 @author: Boris
 @email:  boris_liu@foxmail.com
 """
+import threading
 from typing import Dict, List, Tuple
 
 import feapder.utils.tools as tools
@@ -18,11 +19,14 @@ from feapder.utils.log import log
 class MysqlPipeline(BasePipeline):
     def __init__(self):
         self._to_db = None
+        self._db_lock = threading.Lock()
 
     @property
     def to_db(self):
-        if not self._to_db:
-            self._to_db = MysqlDB()
+        if self._to_db is None:
+            with self._db_lock:
+                if self._to_db is None:
+                    self._to_db = MysqlDB()
 
         return self._to_db
 
@@ -37,9 +41,18 @@ class MysqlPipeline(BasePipeline):
                  若False，不会将本批数据入到去重库，以便再次入库
 
         """
-
         sql, datas = tools.make_batch_sql(table, items)
-        add_count = self.to_db.add_batch(sql, datas)
+        try:
+            add_count = self.to_db.add_batch(sql, datas)
+        except Exception as e:
+            log.error(
+                "MysqlPipeline save_items failed: table=%s error_type=%s error=%s",
+                table,
+                type(e).__name__,
+                e,
+            )
+            return False
+
         datas_size = len(datas)
         if add_count:
             log.info(
@@ -48,7 +61,7 @@ class MysqlPipeline(BasePipeline):
         else:
             log.debug("没有插入数据，可能全部重复")
 
-        return add_count != None
+        return add_count is not None
 
     def update_items(self, table, items: List[Dict], update_keys=Tuple) -> bool:
         """
@@ -62,15 +75,31 @@ class MysqlPipeline(BasePipeline):
                  若False，不会将本批数据入到去重库，以便再次入库
 
         """
-
         sql, datas = tools.make_batch_sql(
             table, items, update_columns=update_keys or list(items[0].keys())
         )
-        update_count = self.to_db.add_batch(sql, datas)
+        try:
+            update_count = self.to_db.add_batch(sql, datas)
+        except Exception as e:
+            log.error(
+                "MysqlPipeline update_items failed: table=%s error_type=%s error=%s",
+                table,
+                type(e).__name__,
+                e,
+            )
+            return False
+
         if update_count:
             msg = "共更新 %s 条数据 到 %s" % (update_count // 2, table)
             if update_keys:
                 msg += " 更新字段为 {}".format(update_keys)
             log.info(msg)
 
-        return update_count != None
+        return update_count is not None
+
+    def close(self):
+        with self._db_lock:
+            db = self._to_db
+            self._to_db = None
+        if db is not None:
+            db.close()

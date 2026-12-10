@@ -268,14 +268,36 @@ class ItemBuffer(threading.Thread):
                 ):
                     continue
 
-                if not pipeline.update_items(table, datas, update_keys=update_keys):
+                try:
+                    ok = pipeline.update_items(table, datas, update_keys=update_keys)
+                except Exception as exc:
+                    log.error(
+                        "%s 更新数据异常. table: %s error_type=%s error=%s",
+                        pipeline.__class__.__name__,
+                        table,
+                        type(exc).__name__,
+                        exc,
+                    )
+                    return False
+                if not ok:
                     log.error(
                         f"{pipeline.__class__.__name__} 更新数据失败. table: {table}  items: {datas}"
                     )
                     return False
 
             else:
-                if not pipeline.save_items(table, datas):
+                try:
+                    ok = pipeline.save_items(table, datas)
+                except Exception as exc:
+                    log.error(
+                        "%s 保存数据异常. table: %s error_type=%s error=%s",
+                        pipeline.__class__.__name__,
+                        table,
+                        type(exc).__name__,
+                        exc,
+                    )
+                    return False
+                if not ok:
                     log.error(
                         f"{pipeline.__class__.__name__} 保存数据失败. table: {table}  items: {datas}"
                     )
@@ -283,9 +305,20 @@ class ItemBuffer(threading.Thread):
 
         # 若是任务表, 且上面的pipeline里没mysql，则需调用mysql更新任务
         if not self._have_mysql_pipeline and is_update and table == self._task_table:
-            if not self.mysql_pipeline.update_items(
+            try:
+                ok = self.mysql_pipeline.update_items(
                     table, datas, update_keys=update_keys
-            ):
+                )
+            except Exception as exc:
+                log.error(
+                    "%s 更新数据异常. table: %s error_type=%s error=%s",
+                    self.mysql_pipeline.__class__.__name__,
+                    table,
+                    type(exc).__name__,
+                    exc,
+                )
+                return False
+            if not ok:
                 log.error(
                     f"{self.mysql_pipeline.__class__.__name__} 更新数据失败. table: {table}  items: {datas}"
                 )
