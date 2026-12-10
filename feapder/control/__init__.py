@@ -2,7 +2,24 @@
 """Feapder 2.0 Control Plane (Flask API, RunService, and isolated WorkerSupervisor)."""
 
 from feapder.control.flask_app import create_control_app
-from feapder.control.models import RunCommand, RunHandle, RunRecord, RunStatus
+from feapder.control.models import (
+    CommandQueueStats,
+    CommandStatus,
+    DeadCommandEntry,
+    InternalRunView,
+    PublicRunView,
+    RunCommand,
+    RunHandle,
+    RunRecord,
+    RunStatus,
+)
+from feapder.control.process_identity import (
+    ProcessIdentity,
+    get_process_birth_time,
+    get_process_identity,
+    pid_is_alive,
+    verify_worker_process,
+)
 from feapder.control.service import (
     QuotaExceededError,
     RunService,
@@ -13,17 +30,29 @@ from feapder.control.store import (
     InMemoryRunStore,
     RedisCommandQueue,
     RedisRunStore,
+    RunAlreadyExistsError,
     RunCommandQueue,
     RunStore,
 )
-from feapder.control.supervisor import WorkerSupervisor
+from feapder.control.supervisor import (
+    DEFAULT_WORKER_ENV_ALLOWLIST,
+    WorkerSupervisor,
+)
 
 __all__ = [
+    "CommandQueueStats",
+    "CommandStatus",
+    "DEFAULT_WORKER_ENV_ALLOWLIST",
+    "DeadCommandEntry",
     "InMemoryCommandQueue",
     "InMemoryRunStore",
+    "InternalRunView",
+    "ProcessIdentity",
+    "PublicRunView",
     "QuotaExceededError",
     "RedisCommandQueue",
     "RedisRunStore",
+    "RunAlreadyExistsError",
     "RunCommand",
     "RunCommandQueue",
     "RunHandle",
@@ -34,4 +63,8 @@ __all__ = [
     "UnknownSpiderError",
     "WorkerSupervisor",
     "create_control_app",
+    "get_process_birth_time",
+    "get_process_identity",
+    "pid_is_alive",
+    "verify_worker_process",
 ]

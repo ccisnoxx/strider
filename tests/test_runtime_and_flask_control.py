@@ -28,7 +28,7 @@ from feapder.core.runtime import (
     RuntimeExecutor,
     TransportConfig,
 )
-from feapder.core.serialization import ParserRegistry
+from feapder.core.serialization import ParserRegistry, callback as callback_decorator
 from feapder.pipelines import BasePipeline
 from feapder.queue import InMemoryLeaseQueue
 
@@ -136,10 +136,12 @@ def test_runtime_executor_end_to_end_with_queue_v2_and_curl_cffi(demo_http_serve
         def start_requests(self):
             yield Request(f"{demo_http_server}/list", callback=self.parse_list)
 
+        @callback_decorator
         def parse_list(self, request, response):
             for path in response.json["items"]:
                 yield Request(f"{demo_http_server}{path}", callback=self.parse_detail)
 
+        @callback_decorator
         def parse_detail(self, request, response):
             data = response.json
             yield ProductItem(product_id=data["id"], title=data["title"])
@@ -187,7 +189,7 @@ def test_flask_control_plane_submits_runs_202_and_supervisor_runs_isolated_proce
         "graceful_spider": "tests.fixtures_worker_targets:graceful_sigterm_target",
     }
     run_service = RunService(store, cmd_queue, allowed_spiders=registry.keys())
-    app = create_control_app(run_service)
+    app = create_control_app(run_service, require_auth=False)
     client = app.test_client()
 
     # 1. Unregistered spider rejected cleanly (404), never accepts arbitrary import paths

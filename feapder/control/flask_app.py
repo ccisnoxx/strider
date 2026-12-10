@@ -7,12 +7,14 @@ import threading
 import time
 from typing import Any, Callable, Dict, Optional
 
+from feapder.control.models import PublicRunView, RunStatus
 from feapder.control.service import (
     QuotaExceededError,
     RunService,
     UnknownSpiderError,
 )
 from feapder.utils.log import log
+from feapder.utils.redact import redact_exception, redact_text
 
 
 class _SlidingWindowRateLimiter:
@@ -58,8 +60,22 @@ def create_control_app(
     max_content_length: Optional[int] = 1024 * 1024,
     rate_limit_per_minute: Optional[int] = None,
     require_auth_for_health: bool = False,
+    require_auth: bool = True,
 ):
-    """Create a Flask application exposing Run management endpoints."""
+    """Create a Flask application exposing Run management endpoints (fail-closed auth by default)."""
+    if auth_token is not None:
+        if not isinstance(auth_token, str) or not auth_token.strip():
+            raise ValueError("auth_token must be a non-empty string")
+    if require_auth and auth_token is None and authenticator is None:
+        raise ValueError(
+            "Control-plane API requires authentication by default; configure `auth_token` "
+            "or `authenticator`, or explicitly opt out for local testing with `require_auth=False`."
+        )
+    if auth_token is None and authenticator is None:
+        log.warning(
+            "Control-plane Flask API initialized with require_auth=False (no authentication); "
+            "do not expose unauthenticated control plane outside trusted localhost."
+        )
     try:
         from flask import Flask, jsonify, request
     except ImportError as exc:
@@ -84,11 +100,12 @@ def create_control_app(
     @app.before_request
     def _enforce_security():
         is_health = request.path == "/health"
+        client_addr = request.remote_addr or "unknown"
 
         if not is_health or require_auth_for_health:
+            auth_ok = True
             if authenticator is not None:
-                if not authenticator(request):
-                    return jsonify({"error": "unauthorized"}), 401
+                auth_ok = bool(authenticator(request))
             elif auth_token is not None:
                 supplied = None
                 auth_header = request.headers.get("Authorization", "")
@@ -96,17 +113,31 @@ def create_control_app(
                     supplied = auth_header[7:].strip()
                 elif "X-API-Key" in request.headers:
                     supplied = request.headers.get("X-API-Key", "").strip()
-                if not supplied or not hmac.compare_digest(
-                    supplied.encode("utf-8"), auth_token.encode("utf-8")
-                ):
-                    return jsonify({"error": "unauthorized"}), 401
+                auth_ok = bool(
+                    supplied
+                    and hmac.compare_digest(
+                        supplied.encode("utf-8"), auth_token.encode("utf-8")
+                    )
+                )
+            if not auth_ok:
+                # Rate-limit failed auth attempts in a dedicated per-IP bucket to deter token brute-force
+                # without starving legitimate authenticated traffic behind shared NAT/proxies.
+                if rate_limiter is not None and not is_health:
+                    if not rate_limiter.allow(f"unauth:{client_addr}"):
+                        return jsonify({"error": "rate limit exceeded"}), 429
+                return jsonify({"error": "unauthorized"}), 401
 
         if rate_limiter is not None and not is_health:
-            client_key = request.remote_addr or "unknown"
-            if not rate_limiter.allow(client_key):
+            if not rate_limiter.allow(f"auth:{client_addr}"):
                 return jsonify({"error": "rate limit exceeded"}), 429
 
         return None
+
+    @app.after_request
+    def _security_headers(response):
+        response.headers.setdefault("Cache-Control", "no-store")
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        return response
 
     @app.get("/health")
     def health():
@@ -124,11 +155,14 @@ def create_control_app(
                 parameters=payload.get("parameters"),
             )
         except UnknownSpiderError as exc:
-            return jsonify({"error": str(exc)}), 404
+            return jsonify({"error": redact_text(str(exc))}), 404
         except QuotaExceededError as exc:
-            return jsonify({"error": str(exc)}), 429
+            return jsonify({"error": redact_text(str(exc))}), 429
         except ValueError as exc:
-            return jsonify({"error": str(exc)}), 400
+            return jsonify({"error": redact_text(str(exc))}), 400
+        except Exception as exc:
+            log.error("Control API create_run backend error: %s", redact_exception(exc))
+            return jsonify({"error": "control plane backend unavailable"}), 503
 
         log.info(
             "AUDIT create_run run_id=%s spider=%s remote=%s status=%s",
@@ -137,7 +171,7 @@ def create_control_app(
             request.remote_addr,
             record.status.value,
         )
-        return jsonify(record.to_dict()), 202
+        return jsonify(PublicRunView(record)), 202
 
     @app.get("/runs")
     def list_runs():
@@ -151,19 +185,56 @@ def create_control_app(
                 return jsonify({"error": "limit must be an integer between 1 and 500"}), 400
             if limit < 1 or limit > 500:
                 return jsonify({"error": "limit must be an integer between 1 and 500"}), 400
-        runs = [rec.to_dict() for rec in run_service.list_runs(limit=limit)]
+
+        raw_offset = request.args.get("offset")
+        if raw_offset is None:
+            offset = 0
+        else:
+            try:
+                offset = int(raw_offset)
+            except (TypeError, ValueError):
+                return jsonify({"error": "offset must be a non-negative integer"}), 400
+            if offset < 0:
+                return jsonify({"error": "offset must be a non-negative integer"}), 400
+
+        raw_status = request.args.get("status")
+        status_filter = None
+        if raw_status is not None:
+            try:
+                status_filter = RunStatus(raw_status)
+            except ValueError:
+                return jsonify({"error": f"invalid status: {redact_text(raw_status)}"}), 400
+
+        try:
+            runs = [
+                PublicRunView(rec)
+                for rec in run_service.list_runs(
+                    limit=limit, offset=offset, status=status_filter
+                )
+            ]
+        except Exception as exc:
+            log.error("Control API list_runs backend error: %s", redact_exception(exc))
+            return jsonify({"error": "control plane backend unavailable"}), 503
         return jsonify({"runs": runs}), 200
 
     @app.get("/runs/<run_id>")
     def get_run(run_id: str):
-        record = run_service.get_run(run_id)
+        try:
+            record = run_service.get_run(run_id)
+        except Exception as exc:
+            log.error("Control API get_run backend error: %s", redact_exception(exc))
+            return jsonify({"error": "control plane backend unavailable"}), 503
         if record is None:
             return jsonify({"error": "run not found"}), 404
-        return jsonify(record.to_dict()), 200
+        return jsonify(PublicRunView(record)), 200
 
     @app.post("/runs/<run_id>/stop")
     def stop_run(run_id: str):
-        record = run_service.stop_run(run_id)
+        try:
+            record = run_service.stop_run(run_id)
+        except Exception as exc:
+            log.error("Control API stop_run backend error: %s", redact_exception(exc))
+            return jsonify({"error": "control plane backend unavailable"}), 503
         if record is None:
             return jsonify({"error": "run not found"}), 404
         log.info(
@@ -173,6 +244,6 @@ def create_control_app(
             request.remote_addr,
             record.status.value,
         )
-        return jsonify(record.to_dict()), 202
+        return jsonify(PublicRunView(record)), 202
 
     return app

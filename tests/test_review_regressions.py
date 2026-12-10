@@ -43,6 +43,7 @@ from feapder.core.runtime import (
 from feapder.core.scheduler import Scheduler
 from feapder.core.serialization import (
     DeserializationError,
+    download_midware as midware_decorator,
     ParserRegistry,
     SerializationError,
     deserialize_request_v2,
@@ -739,6 +740,7 @@ def test_p1_p2_p3_queue_v2_and_runtime_resilience(monkeypatch):
                 request_id="req_parent_fixed",
             )
 
+        @midware_decorator
         def inplace_mw(self, req):
             req.headers = {"X-Inplace": "1"}
             return None  # in-place middleware returning None
@@ -872,7 +874,7 @@ def test_p1_p2_p3_control_plane_cas_stdin_signal_and_flask_validation():
     assert "Spawn failed" in (r3.error or "")
 
     # 5. Flask validation: non-dict parameters & invalid limit return 400
-    app = create_control_app(svc)
+    app = create_control_app(svc, require_auth=False)
     client = app.test_client()
     for bad_params in ([], 0, "", False, "str"):
         resp = client.post("/runs", json={"spider_name": "demo", "parameters": bad_params})

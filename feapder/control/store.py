@@ -1,29 +1,109 @@
 # -*- coding: utf-8 -*-
-"""Persistence backends for RunRecord state and reliable (at-least-once) RunCommand queue."""
+"""
+Persistence backends for RunRecord state and reliable RunCommand queue.
+
+Key Phase-2 invariants:
+- RedisRunStore uses per-run keys (`fc:{ns}:run:<run_id>`) + sorted created index
+  (`fc:{ns}:runs:created`) + per-status index sets (`fc:{ns}:runs:status:<status>`),
+  eliminating single-hash HGETALL / global WATCH contention.
+- Owner leases (claim_owner / confirm_worker_activation / renew_owner / release_owner /
+  check_owner_lease_active) execute atomically via Lua using Redis server TIME and
+  monotonic `owner_epoch` fencing (immune to multi-host clock skew).
+- RunCommandQueue implements a formal state machine (PENDING -> CLAIMED -> ACKED |
+  DELAYED | DEAD) with publish idempotency, delivery attempts, visibility heartbeat
+  (`renew_visibility`), delayed retries, and Command DLQ.
+"""
 
 from abc import ABC, abstractmethod
-from collections import deque
+from collections import OrderedDict, deque
+import math
 import threading
 import time
-from typing import Any, Callable, Collection, Dict, List, Optional, Tuple
+from typing import Any, Callable, Collection, Dict, List, Optional, Set, Tuple
 import uuid
 
-from feapder.control.models import RunCommand, RunRecord, RunStatus
-from feapder.core.serialization import safe_dumps, safe_loads
+from feapder.control.models import (
+    CommandQueueStats,
+    CommandStatus,
+    DeadCommandEntry,
+    RunCommand,
+    RunRecord,
+    RunStatus,
+)
+from feapder.core.serialization import DeserializationError, safe_dumps, safe_loads
+from feapder.utils.redact import redact_exception, redact_text
+
+
+class RunAlreadyExistsError(ValueError):
+    """Raised when attempting to create a RunRecord with an already existing run_id."""
+
+
+class QuotaExceededError(RuntimeError):
+    """Raised when creating a run would exceed the configured active-run concurrency quota."""
+
+
+_ALL_STATUSES: Tuple[RunStatus, ...] = (
+    RunStatus.QUEUED,
+    RunStatus.RUNNING,
+    RunStatus.STOPPING,
+    RunStatus.SUCCEEDED,
+    RunStatus.FAILED,
+    RunStatus.STOPPED,
+)
+
+_ACTIVE_STATUSES: Tuple[RunStatus, ...] = (
+    RunStatus.QUEUED,
+    RunStatus.RUNNING,
+    RunStatus.STOPPING,
+)
 
 
 class RunStore(ABC):
+    def server_time(self) -> float:
+        """Return authoritative store clock (Redis server TIME for RedisRunStore)."""
+        return time.time()
+
     @abstractmethod
     def save(self, record: RunRecord) -> None:
         pass
+
+    def create_run_record(
+        self,
+        record: RunRecord,
+        *,
+        max_active_runs: Optional[int] = None,
+    ) -> None:
+        """
+        Atomically create a new RunRecord (fails on duplicate run_id and optionally
+        enforces active-run quota atomically at the store layer).
+        """
+        if self.get(record.run_id) is not None:
+            raise RunAlreadyExistsError(f"Run already exists: {record.run_id!r}")
+        if max_active_runs is not None:
+            active = self.count_active_runs()
+            if active >= max_active_runs:
+                raise QuotaExceededError(
+                    f"Active run quota exceeded ({active}/{max_active_runs})"
+                )
+        self.save(record)
 
     @abstractmethod
     def get(self, run_id: str) -> Optional[RunRecord]:
         pass
 
     @abstractmethod
-    def list_runs(self, limit: int = 50) -> List[RunRecord]:
+    def list_runs(
+        self,
+        limit: int = 50,
+        *,
+        offset: int = 0,
+        status: Optional[RunStatus] = None,
+    ) -> List[RunRecord]:
         pass
+
+    def count_active_runs(self) -> int:
+        runs = self.list_runs(limit=10000)
+        return sum(1 for r in runs if r.status in _ACTIVE_STATUSES)
 
     @abstractmethod
     def transition(
@@ -36,15 +116,332 @@ class RunStore(ABC):
         """Atomically read-modify-write a RunRecord only if its status is allowed."""
         pass
 
+    def claim_owner(
+        self,
+        run_id: str,
+        supervisor_id: str,
+        host_id: str,
+        owner_lease_seconds: float,
+        *,
+        activation_token: Optional[str] = None,
+        expected_statuses: Collection[RunStatus] = (RunStatus.QUEUED,),
+        allow_expired_takeover: bool = False,
+    ) -> Tuple[Optional[RunRecord], bool]:
+        now = self.server_time()
+        ttl = max(0.1, float(owner_lease_seconds))
+        exp_set = set(expected_statuses)
+        all_allowed = set(exp_set)
+        if allow_expired_takeover:
+            all_allowed.add(RunStatus.RUNNING)
+        claimed_flag = [False]
+
+        def _updater(rec: RunRecord):
+            allowed = rec.status in exp_set
+            if (
+                not allowed
+                and allow_expired_takeover
+                and rec.status == RunStatus.RUNNING
+                and rec.pid is None
+                and (
+                    rec.owner_lease_expires_at is None
+                    or float(rec.owner_lease_expires_at) <= now
+                )
+            ):
+                allowed = True
+            if not allowed:
+                return False
+            rec.status = RunStatus.RUNNING
+            rec.owner_epoch = int(rec.owner_epoch or 0) + 1
+            rec.supervisor_id = supervisor_id
+            rec.host_id = host_id
+            rec.activation_token = activation_token
+            rec.pid = None
+            rec.process_birth_time = None
+            rec.process_started_at = None
+            rec.worker_heartbeat_at = None
+            rec.terminal_receipt = None
+            if rec.started_at is None:
+                rec.started_at = now
+            rec.owner_lease_expires_at = now + ttl
+            claimed_flag[0] = True
+
+        rec, changed = self.transition(
+            run_id, expected_statuses=all_allowed, updater=_updater
+        )
+        return rec, bool(changed and claimed_flag[0])
+
+    def confirm_worker_activation(
+        self,
+        run_id: str,
+        supervisor_id: str,
+        owner_epoch: int,
+        *,
+        pid: int,
+        process_birth_time: Optional[float],
+        activation_token: str,
+        owner_lease_seconds: float,
+    ) -> Tuple[Optional[RunRecord], bool]:
+        now = self.server_time()
+        ttl = max(0.1, float(owner_lease_seconds))
+        confirmed = [False]
+
+        def _updater(rec: RunRecord) -> None:
+            if (
+                rec.supervisor_id == supervisor_id
+                and int(rec.owner_epoch or 0) == int(owner_epoch)
+                and rec.activation_token == activation_token
+                and rec.status in (RunStatus.RUNNING, RunStatus.STOPPING)
+            ):
+                rec.pid = int(pid)
+                rec.process_birth_time = process_birth_time
+                rec.process_started_at = now
+                rec.owner_lease_expires_at = now + ttl
+                confirmed[0] = True
+
+        rec, changed = self.transition(
+            run_id,
+            expected_statuses=(RunStatus.RUNNING, RunStatus.STOPPING),
+            updater=_updater,
+        )
+        return rec, bool(changed and confirmed[0])
+
+    def renew_owner(
+        self,
+        run_id: str,
+        supervisor_id: str,
+        owner_epoch: int,
+        owner_lease_seconds: float,
+    ) -> Tuple[Optional[RunRecord], bool]:
+        now = self.server_time()
+        ttl = max(0.1, float(owner_lease_seconds))
+        renewed = [False]
+
+        def _updater(rec: RunRecord) -> None:
+            if (
+                rec.supervisor_id == supervisor_id
+                and int(rec.owner_epoch or 0) == int(owner_epoch)
+                and rec.status in (RunStatus.RUNNING, RunStatus.STOPPING)
+            ):
+                rec.owner_lease_expires_at = now + ttl
+                renewed[0] = True
+
+        rec, changed = self.transition(
+            run_id,
+            expected_statuses=(RunStatus.RUNNING, RunStatus.STOPPING),
+            updater=_updater,
+        )
+        return rec, bool(changed and renewed[0])
+
+    def release_owner(
+        self,
+        run_id: str,
+        supervisor_id: str,
+        owner_epoch: int,
+        *,
+        final_status: RunStatus,
+        exit_code: Optional[int] = None,
+        error: Optional[str] = None,
+    ) -> Tuple[Optional[RunRecord], bool]:
+        now = self.server_time()
+        released = [False]
+
+        def _updater(rec: RunRecord) -> None:
+            if (
+                rec.supervisor_id == supervisor_id
+                and int(rec.owner_epoch or 0) == int(owner_epoch)
+                and not rec.status.is_terminal
+            ):
+                rec.status = final_status
+                rec.finished_at = now
+                rec.owner_lease_expires_at = None
+                if exit_code is not None:
+                    rec.exit_code = int(exit_code)
+                if error is not None:
+                    rec.error = error
+                released[0] = True
+
+        rec, changed = self.transition(
+            run_id,
+            expected_statuses=(RunStatus.QUEUED, RunStatus.RUNNING, RunStatus.STOPPING),
+            updater=_updater,
+        )
+        return rec, bool(changed and released[0])
+
+    def record_worker_heartbeat(
+        self,
+        run_id: str,
+        *,
+        activation_token: str,
+        owner_epoch: int,
+    ) -> bool:
+        now = self.server_time()
+        ok = [False]
+
+        def _updater(rec: RunRecord) -> None:
+            if (
+                rec.activation_token == activation_token
+                and int(rec.owner_epoch or 0) == int(owner_epoch)
+                and not rec.status.is_terminal
+            ):
+                rec.worker_heartbeat_at = now
+                ok[0] = True
+
+        _, changed = self.transition(
+            run_id,
+            expected_statuses=(RunStatus.RUNNING, RunStatus.STOPPING),
+            updater=_updater,
+        )
+        return bool(changed and ok[0])
+
+    def record_worker_terminal(
+        self,
+        run_id: str,
+        *,
+        activation_token: str,
+        owner_epoch: int,
+        status: RunStatus,
+        exit_code: int,
+        error: Optional[str] = None,
+    ) -> Tuple[Optional[RunRecord], bool]:
+        now = self.server_time()
+        ok = [False]
+
+        def _updater(rec: RunRecord) -> None:
+            if (
+                rec.activation_token == activation_token
+                and int(rec.owner_epoch or 0) == int(owner_epoch)
+            ):
+                rec.worker_heartbeat_at = now
+                rec.terminal_receipt = {
+                    "status": status.value if isinstance(status, RunStatus) else str(status),
+                    "exit_code": int(exit_code),
+                    "error": error,
+                    "finished_at": now,
+                    "owner_epoch": int(owner_epoch),
+                }
+                ok[0] = True
+
+        rec, changed = self.transition(run_id, expected_statuses=None, updater=_updater)
+        return rec, bool(changed and ok[0])
+
+    def check_owner_lease_active(self, run_id: str) -> Tuple[Optional[RunRecord], bool]:
+        now = self.server_time()
+        rec = self.get(run_id)
+        if rec is None:
+            return None, False
+        active = (
+            rec.owner_lease_expires_at is not None
+            and float(rec.owner_lease_expires_at) > now
+        )
+        return rec, active
+
+    def reconcile_expired_run(
+        self,
+        run_id: str,
+        *,
+        expected_owner_epoch: int,
+        force_stopped: bool = False,
+        orphan_reason: str = "Orphaned worker process no longer running",
+        require_remote_grace_seconds: Optional[float] = None,
+    ) -> Tuple[Optional[RunRecord], bool]:
+        """
+        Atomically finalize an expired RUNNING/STOPPING run ONLY if:
+        - `owner_epoch` still matches `expected_owner_epoch` (never clobbers a newer takeover!), and
+        - `owner_lease_expires_at` is expired per authoritative server_time() (never clobbers a renewed lease!).
+        - If `require_remote_grace_seconds` is set (and no valid worker terminal_receipt exists),
+          verifies BOTH owner lease and worker heartbeat have been expired past that grace period.
+        """
+        now = self.server_time()
+        reconciled = [False]
+
+        def _updater(rec: RunRecord) -> None:
+            if int(rec.owner_epoch or 0) != int(expected_owner_epoch):
+                return
+            if (
+                rec.owner_lease_expires_at is not None
+                and float(rec.owner_lease_expires_at) > now
+            ):
+                return
+            receipt = rec.terminal_receipt if isinstance(rec.terminal_receipt, dict) else None
+            valid_receipt = (
+                receipt is not None
+                and (
+                    receipt.get("owner_epoch") is None
+                    or int(receipt.get("owner_epoch", 0)) == int(rec.owner_epoch or 0)
+                )
+            )
+            if require_remote_grace_seconds is not None and not valid_receipt:
+                grace = max(0.0, float(require_remote_grace_seconds))
+                if (
+                    rec.owner_lease_expires_at is not None
+                    and (float(rec.owner_lease_expires_at) + grace) > now
+                ):
+                    return
+                if (
+                    rec.worker_heartbeat_at is not None
+                    and (float(rec.worker_heartbeat_at) + grace) > now
+                ):
+                    return
+
+            rec.owner_lease_expires_at = None
+            if force_stopped or rec.status == RunStatus.STOPPING:
+                rec.status = RunStatus.STOPPED
+                rec.finished_at = (
+                    float(receipt["finished_at"])
+                    if valid_receipt and receipt.get("finished_at") is not None
+                    else now
+                )
+                if valid_receipt and receipt.get("exit_code") is not None:
+                    rec.exit_code = int(receipt["exit_code"])
+            elif valid_receipt:
+                try:
+                    term_st = RunStatus(receipt["status"])
+                    if not term_st.is_terminal:
+                        term_st = RunStatus.FAILED
+                except Exception:
+                    term_st = (
+                        RunStatus.SUCCEEDED
+                        if int(receipt.get("exit_code", 1)) == 0
+                        else RunStatus.FAILED
+                    )
+                rec.status = term_st
+                if receipt.get("exit_code") is not None:
+                    rec.exit_code = int(receipt["exit_code"])
+                rec.error = receipt.get("error")
+                rec.finished_at = (
+                    float(receipt["finished_at"])
+                    if receipt.get("finished_at") is not None
+                    else now
+                )
+            else:
+                rec.status = RunStatus.FAILED
+                rec.error = orphan_reason
+                rec.finished_at = now
+            reconciled[0] = True
+
+        rec, changed = self.transition(
+            run_id,
+            expected_statuses=(RunStatus.RUNNING, RunStatus.STOPPING),
+            updater=_updater,
+        )
+        return rec, bool(changed and reconciled[0])
+
 
 class RunCommandQueue(ABC):
     @abstractmethod
-    def publish(self, command: RunCommand) -> None:
+    def publish(self, command: RunCommand) -> bool:
+        """Idempotently publish a command. Returns True if newly enqueued, False if duplicate."""
         pass
 
     @abstractmethod
     def consume(self, timeout: float = 0.5) -> Optional[RunCommand]:
         pass
+
+    def renew_visibility(
+        self, command_id: str, *, receipt_token: str
+    ) -> bool:
+        """Refresh visibility heartbeat for an in-flight command owned by `receipt_token`."""
+        return True
 
     def ack(self, command_id: str, *, receipt_token: Optional[str] = None) -> bool:
         """Confirm that a consumed command was handled and remove it from in-flight tracking."""
@@ -56,35 +453,129 @@ class RunCommandQueue(ABC):
         *,
         requeue: bool = True,
         receipt_token: Optional[str] = None,
+        delay_seconds: float = 0.0,
+        error: str = "",
+        consume_attempt: bool = True,
     ) -> bool:
-        """Release an un-handled command back to the ready queue (or discard if requeue=False)."""
+        """Release an un-handled command to ready/delayed or dead-letter if exhausted/requeue=False."""
         return True
 
-    def reclaim_stale(self, visibility_timeout: float = 30.0) -> int:
-        """Reclaim commands whose consumer crashed before acking past visibility_timeout."""
+    def reclaim_stale(
+        self,
+        visibility_timeout: float = 30.0,
+        limit: int = 100,
+        *,
+        retry_delay_seconds: float = 0.0,
+    ) -> int:
+        """Promote due delayed commands and reclaim expired in-flight commands (or move to DLQ)."""
         return 0
+
+    def get_dead_commands(self, limit: int = 100) -> List[DeadCommandEntry]:
+        """Inspect commands that exhausted max_attempts or were explicitly dead-lettered."""
+        return []
+
+    def replay_dead_command(
+        self, command_id: str, *, reset_attempts: bool = True
+    ) -> bool:
+        """Move a dead-lettered command back into PENDING."""
+        return False
+
+    def delete_dead_command(self, command_id: str) -> bool:
+        """Permanently purge a dead-lettered command and free its payload/meta."""
+        return False
+
+    def purge_expired_dead_commands(
+        self,
+        max_age_seconds: Optional[float] = None,
+        *,
+        limit: int = 500,
+    ) -> int:
+        """Purge dead-lettered commands older than `max_age_seconds` (or configured TTL)."""
+        return 0
+
+    def stats(self) -> CommandQueueStats:
+        """Return pending, delayed, inflight, and dead command counts."""
+        return CommandQueueStats()
 
 
 class InMemoryRunStore(RunStore):
-    def __init__(self):
+    def __init__(self, *, clock: Callable[[], float] = time.time):
+        self._clock = clock
         self._lock = threading.Lock()
         self._runs: Dict[str, RunRecord] = {}
+        self._status_index: Dict[RunStatus, Set[str]] = {
+            st: set() for st in _ALL_STATUSES
+        }
+
+    def server_time(self) -> float:
+        return float(self._clock())
+
+    def _index_locked(self, run_id: str, new_status: RunStatus) -> None:
+        for st, bucket in self._status_index.items():
+            if st == new_status:
+                bucket.add(run_id)
+            else:
+                bucket.discard(run_id)
+
+    def _clone(self, rec: RunRecord) -> RunRecord:
+        return RunRecord.from_dict(rec.to_internal_dict())
 
     def save(self, record: RunRecord) -> None:
         with self._lock:
-            self._runs[record.run_id] = RunRecord.from_dict(record.to_dict())
+            cloned = self._clone(record)
+            self._runs[cloned.run_id] = cloned
+            self._index_locked(cloned.run_id, cloned.status)
+
+    def create_run_record(
+        self,
+        record: RunRecord,
+        *,
+        max_active_runs: Optional[int] = None,
+    ) -> None:
+        with self._lock:
+            if record.run_id in self._runs:
+                raise RunAlreadyExistsError(f"Run already exists: {record.run_id!r}")
+            if max_active_runs is not None:
+                active = sum(len(self._status_index[st]) for st in _ACTIVE_STATUSES)
+                if active >= max_active_runs:
+                    raise QuotaExceededError(
+                        f"Active run quota exceeded ({active}/{max_active_runs})"
+                    )
+            cloned = self._clone(record)
+            self._runs[cloned.run_id] = cloned
+            self._index_locked(cloned.run_id, cloned.status)
 
     def get(self, run_id: str) -> Optional[RunRecord]:
         with self._lock:
             rec = self._runs.get(run_id)
-            return RunRecord.from_dict(rec.to_dict()) if rec is not None else None
+            return self._clone(rec) if rec is not None else None
 
-    def list_runs(self, limit: int = 50) -> List[RunRecord]:
+    def count_active_runs(self) -> int:
         with self._lock:
-            ordered = sorted(
-                self._runs.values(), key=lambda r: r.created_at, reverse=True
-            )
-            return [RunRecord.from_dict(r.to_dict()) for r in ordered[:limit]]
+            return sum(len(self._status_index[st]) for st in _ACTIVE_STATUSES)
+
+    def list_runs(
+        self,
+        limit: int = 50,
+        *,
+        offset: int = 0,
+        status: Optional[RunStatus] = None,
+    ) -> List[RunRecord]:
+        eff_offset = max(0, int(offset))
+        eff_limit = max(0, int(limit))
+        if eff_limit == 0:
+            return []
+        with self._lock:
+            if status is not None:
+                ids = self._status_index.get(status, set())
+                candidates = [self._runs[rid] for rid in ids if rid in self._runs]
+            else:
+                candidates = list(self._runs.values())
+            ordered = sorted(candidates, key=lambda r: r.created_at, reverse=True)
+            return [
+                self._clone(r)
+                for r in ordered[eff_offset : eff_offset + eff_limit]
+            ]
 
     def transition(
         self,
@@ -97,48 +588,197 @@ class InMemoryRunStore(RunStore):
             existing = self._runs.get(run_id)
             if existing is None:
                 return None, False
-            current = RunRecord.from_dict(existing.to_dict())
+            current = self._clone(existing)
             if expected_statuses is not None and current.status not in expected_statuses:
                 return current, False
-            updater(current)
-            self._runs[run_id] = RunRecord.from_dict(current.to_dict())
-            return RunRecord.from_dict(current.to_dict()), True
+            if updater(current) is False:
+                return current, False
+            stored = self._clone(current)
+            self._runs[run_id] = stored
+            self._index_locked(run_id, stored.status)
+            return self._clone(stored), True
+
+    def claim_owner(
+        self,
+        run_id: str,
+        supervisor_id: str,
+        host_id: str,
+        owner_lease_seconds: float,
+        *,
+        activation_token: Optional[str] = None,
+        expected_statuses: Collection[RunStatus] = (RunStatus.QUEUED,),
+        allow_expired_takeover: bool = False,
+    ) -> Tuple[Optional[RunRecord], bool]:
+        now = self.server_time()
+        ttl = max(0.1, float(owner_lease_seconds))
+        with self._lock:
+            existing = self._runs.get(run_id)
+            if existing is None:
+                return None, False
+            current = self._clone(existing)
+            allowed = current.status in expected_statuses
+            if (
+                not allowed
+                and allow_expired_takeover
+                and current.status == RunStatus.RUNNING
+                and current.pid is None
+                and (
+                    current.owner_lease_expires_at is None
+                    or float(current.owner_lease_expires_at) <= now
+                )
+            ):
+                allowed = True
+            if not allowed:
+                return current, False
+            current.status = RunStatus.RUNNING
+            current.owner_epoch = int(current.owner_epoch or 0) + 1
+            current.supervisor_id = supervisor_id
+            current.host_id = host_id
+            current.activation_token = activation_token
+            current.pid = None
+            current.process_birth_time = None
+            current.process_started_at = None
+            current.worker_heartbeat_at = None
+            current.terminal_receipt = None
+            if current.started_at is None:
+                current.started_at = now
+            current.owner_lease_expires_at = now + ttl
+            stored = self._clone(current)
+            self._runs[run_id] = stored
+            self._index_locked(run_id, stored.status)
+            return self._clone(stored), True
 
 
 class InMemoryCommandQueue(RunCommandQueue):
-    """Thread-safe reliable in-memory command queue with in-flight tracking, ack/nack, and reclaim."""
+    """
+    Thread-safe reliable in-memory command queue implementing the formal state machine:
+    PENDING -> CLAIMED -> ACKED | DELAYED | DEAD
+    with publish idempotency, delivery attempts, visibility heartbeat, delayed retry, and DLQ.
+    """
 
-    def __init__(self):
+    def __init__(
+        self,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        acked_tombstone_ttl_seconds: float = 3600.0,
+        max_acked_tombstones: int = 50_000,
+        dead_command_ttl_seconds: Optional[float] = None,
+    ):
+        self._clock = clock
+        self._acked_ttl = max(0.0, float(acked_tombstone_ttl_seconds))
+        self._max_acked = max(100, int(max_acked_tombstones))
+        self.dead_command_ttl_seconds = (
+            float(dead_command_ttl_seconds)
+            if dead_command_ttl_seconds is not None and float(dead_command_ttl_seconds) >= 0
+            else None
+        )
         self._cond = threading.Condition()
-        self._items: deque = deque()
-        self._inflight: Dict[str, Tuple[RunCommand, float, str]] = {}
+        self._ready: deque = deque()
+        self._delayed: Dict[str, float] = {}
+        self._inflight: Dict[str, Tuple[float, str]] = {}  # cmd_id -> (last_hb, token)
+        self._dead: Dict[str, float] = {}  # cmd_id -> failed_at
+        self._payloads: Dict[str, RunCommand] = {}
+        self._acked: OrderedDict[str, float] = OrderedDict()
 
-    def publish(self, command: RunCommand) -> None:
+    def _is_acked_locked(self, command_id: str, now: float) -> bool:
+        ts = self._acked.get(command_id)
+        if ts is None:
+            return False
+        if self._acked_ttl > 0 and (now - ts) >= self._acked_ttl:
+            self._acked.pop(command_id, None)
+            return False
+        return True
+
+    def _record_acked_locked(self, command_id: str, now: float) -> None:
+        if self._acked_ttl <= 0:
+            return
+        self._acked[command_id] = now
+        self._acked.move_to_end(command_id)
+        cutoff = now - self._acked_ttl
+        while self._acked:
+            _, oldest_ts = next(iter(self._acked.items()))
+            if oldest_ts <= cutoff:
+                self._acked.popitem(last=False)
+            else:
+                break
+        while len(self._acked) > self._max_acked:
+            self._acked.popitem(last=False)
+
+    def _promote_due_delayed_locked(self, now: float, limit: int = 64) -> int:
+        due = [
+            cid
+            for cid, avail in sorted(self._delayed.items(), key=lambda kv: kv[1])
+            if avail <= now
+        ][:limit]
+        for cid in due:
+            self._delayed.pop(cid, None)
+            cmd = self._payloads.get(cid)
+            if cmd is not None:
+                cmd.status = CommandStatus.PENDING
+                self._ready.append(cid)
+        return len(due)
+
+    def publish(self, command: RunCommand) -> bool:
+        cid = command.command_id
+        if not isinstance(cid, str) or not cid or len(cid) > 256:
+            raise ValueError(f"Invalid command_id: {cid!r}")
+        now = float(self._clock())
         with self._cond:
-            self._items.append(RunCommand.from_dict(command.to_dict()))
+            if cid in self._payloads or self._is_acked_locked(cid, now):
+                return False
+            cloned = RunCommand.from_dict(command.to_dict())
+            cloned.status = CommandStatus.PENDING
+            cloned.attempts = 0
+            cloned.max_attempts = max(1, int(cloned.max_attempts or 5))
+            self._payloads[cid] = cloned
+            self._ready.append(cid)
             self._cond.notify()
+            return True
 
     def consume(self, timeout: float = 0.5) -> Optional[RunCommand]:
+        deadline = float(self._clock()) + max(0.0, float(timeout))
         with self._cond:
-            if not self._items:
-                self._cond.wait(timeout=max(0.0, timeout))
-            if not self._items:
-                return None
-            cmd = self._items.popleft()
-            token = uuid.uuid4().hex
-            cmd.receipt_token = token
-            stored = RunCommand.from_dict(cmd.to_dict())
-            self._inflight[cmd.command_id] = (stored, time.monotonic(), token)
-            return cmd
+            while True:
+                now = float(self._clock())
+                self._promote_due_delayed_locked(now)
+                if self._ready:
+                    cid = self._ready.popleft()
+                    stored = self._payloads.get(cid)
+                    if stored is None:
+                        continue
+                    stored.attempts += 1
+                    stored.status = CommandStatus.CLAIMED
+                    token = uuid.uuid4().hex
+                    self._inflight[cid] = (now, token)
+                    out = RunCommand.from_dict(stored.to_dict())
+                    out.receipt_token = token
+                    return out
+                remaining = deadline - now
+                if remaining <= 0:
+                    return None
+                wait_for = min(remaining, 0.05) if self._delayed else remaining
+                self._cond.wait(timeout=wait_for)
+
+    def renew_visibility(self, command_id: str, *, receipt_token: str) -> bool:
+        now = float(self._clock())
+        with self._cond:
+            entry = self._inflight.get(command_id)
+            if entry is None or entry[1] != receipt_token:
+                return False
+            self._inflight[command_id] = (now, receipt_token)
+            return True
 
     def ack(self, command_id: str, *, receipt_token: Optional[str] = None) -> bool:
+        now = float(self._clock())
         with self._cond:
             entry = self._inflight.get(command_id)
             if entry is None:
                 return False
-            if receipt_token is not None and entry[2] != receipt_token:
+            if receipt_token is not None and entry[1] != receipt_token:
                 return False
             self._inflight.pop(command_id, None)
+            self._payloads.pop(command_id, None)
+            self._record_acked_locked(command_id, now)
             return True
 
     def nack(
@@ -147,101 +787,1250 @@ class InMemoryCommandQueue(RunCommandQueue):
         *,
         requeue: bool = True,
         receipt_token: Optional[str] = None,
+        delay_seconds: float = 0.0,
+        error: str = "",
+        consume_attempt: bool = True,
     ) -> bool:
+        if isinstance(delay_seconds, bool):
+            raise ValueError(f"Boolean delay_seconds is not allowed: {delay_seconds!r}")
+        delay = float(delay_seconds or 0.0)
+        if not math.isfinite(delay) or delay < 0:
+            raise ValueError(
+                f"delay_seconds must be a non-negative finite number, got {delay_seconds!r}"
+            )
+        now = float(self._clock())
         with self._cond:
             entry = self._inflight.get(command_id)
             if entry is None:
                 return False
-            if receipt_token is not None and entry[2] != receipt_token:
+            if receipt_token is not None and entry[1] != receipt_token:
                 return False
             self._inflight.pop(command_id, None)
-            if requeue:
-                self._items.append(entry[0])
+            stored = self._payloads.get(command_id)
+            if stored is None:
+                return True
+            if not consume_attempt:
+                stored.attempts = max(0, stored.attempts - 1)
+            if error:
+                stored.last_error = redact_text(str(error), max_len=1024)
+            if (not requeue) or (
+                consume_attempt and stored.attempts >= max(1, stored.max_attempts)
+            ):
+                stored.status = CommandStatus.DEAD
+                self._dead[command_id] = now
+            elif delay > 0:
+                stored.status = CommandStatus.DELAYED
+                self._delayed[command_id] = now + delay
+            else:
+                stored.status = CommandStatus.PENDING
+                self._ready.append(command_id)
                 self._cond.notify()
             return True
 
-    def reclaim_stale(self, visibility_timeout: float = 30.0) -> int:
-        cutoff = time.monotonic() - max(0.0, float(visibility_timeout))
+    def reclaim_stale(
+        self,
+        visibility_timeout: float = 30.0,
+        limit: int = 100,
+        *,
+        retry_delay_seconds: float = 0.0,
+    ) -> int:
+        if isinstance(visibility_timeout, bool):
+            raise ValueError(
+                f"Boolean visibility_timeout is not allowed: {visibility_timeout!r}"
+            )
+        vis = float(visibility_timeout)
+        if not math.isfinite(vis) or vis < 0:
+            raise ValueError(
+                f"visibility_timeout must be a non-negative finite number, got {visibility_timeout!r}"
+            )
+        if isinstance(retry_delay_seconds, bool):
+            raise ValueError(
+                f"Boolean retry_delay_seconds is not allowed: {retry_delay_seconds!r}"
+            )
+        delay = float(retry_delay_seconds or 0.0)
+        if not math.isfinite(delay) or delay < 0:
+            raise ValueError(
+                f"retry_delay_seconds must be a non-negative finite number, got {retry_delay_seconds!r}"
+            )
+        if isinstance(limit, bool) or not isinstance(limit, int):
+            raise ValueError(f"limit must be an integer, got {limit!r}")
+        if limit <= 0:
+            return 0
+        now = float(self._clock())
+        cutoff = now - vis
         reclaimed = 0
         with self._cond:
+            promoted = self._promote_due_delayed_locked(now, limit=max(1, int(limit)))
             stale_ids = [
-                cid for cid, (_, ts, _) in self._inflight.items() if ts <= cutoff
-            ]
+                cid for cid, (ts, _) in self._inflight.items() if ts <= cutoff
+            ][: max(0, int(limit))]
             for cid in stale_ids:
-                cmd, _, _ = self._inflight.pop(cid)
-                self._items.append(cmd)
+                self._inflight.pop(cid, None)
+                stored = self._payloads.get(cid)
+                if stored is None:
+                    continue
+                if stored.attempts >= max(1, stored.max_attempts):
+                    stored.status = CommandStatus.DEAD
+                    stored.last_error = "visibility_timeout_exhausted"
+                    self._dead[cid] = now
+                elif delay > 0:
+                    stored.status = CommandStatus.DELAYED
+                    self._delayed[cid] = now + delay
+                else:
+                    stored.status = CommandStatus.PENDING
+                    self._ready.append(cid)
                 reclaimed += 1
-            if reclaimed:
+            if reclaimed or promoted:
                 self._cond.notify_all()
         return reclaimed
 
+    def get_dead_commands(self, limit: int = 100) -> List[DeadCommandEntry]:
+        if int(limit) <= 0:
+            return []
+        with self._cond:
+            entries: List[DeadCommandEntry] = []
+            for cid, failed_at in sorted(self._dead.items(), key=lambda kv: kv[1])[
+                : int(limit)
+            ]:
+                cmd = self._payloads.get(cid)
+                if cmd is None:
+                    continue
+                entries.append(
+                    DeadCommandEntry(
+                        command_id=cmd.command_id,
+                        run_id=cmd.run_id,
+                        action=cmd.action,
+                        attempts=cmd.attempts,
+                        max_attempts=cmd.max_attempts,
+                        failed_at=failed_at,
+                        last_error=cmd.last_error,
+                        payload=safe_dumps(cmd.to_dict()),
+                    )
+                )
+            return entries
+
+    def replay_dead_command(
+        self, command_id: str, *, reset_attempts: bool = True
+    ) -> bool:
+        with self._cond:
+            if command_id not in self._dead:
+                return False
+            cmd = self._payloads.get(command_id)
+            if cmd is None:
+                self._dead.pop(command_id, None)
+                return False
+            self._dead.pop(command_id, None)
+            if reset_attempts:
+                cmd.attempts = 0
+                cmd.last_error = None
+            cmd.status = CommandStatus.PENDING
+            self._ready.append(command_id)
+            self._cond.notify()
+            return True
+
+    def delete_dead_command(self, command_id: str) -> bool:
+        with self._cond:
+            if command_id not in self._dead:
+                return False
+            self._dead.pop(command_id, None)
+            self._payloads.pop(command_id, None)
+            return True
+
+    def purge_expired_dead_commands(
+        self,
+        max_age_seconds: Optional[float] = None,
+        *,
+        limit: int = 500,
+    ) -> int:
+        if isinstance(limit, bool) or not isinstance(limit, int):
+            raise ValueError(f"limit must be an integer, got {limit!r}")
+        if limit <= 0:
+            return 0
+        raw_ttl = (
+            max_age_seconds
+            if max_age_seconds is not None
+            else self.dead_command_ttl_seconds
+        )
+        if raw_ttl is None:
+            return 0
+        if isinstance(raw_ttl, bool):
+            raise ValueError(f"Boolean max_age_seconds is not allowed: {raw_ttl!r}")
+        ttl = float(raw_ttl)
+        if not math.isfinite(ttl) or ttl < 0:
+            raise ValueError(f"Invalid max_age_seconds: {raw_ttl!r}")
+        cutoff = float(self._clock()) - ttl
+        purged = 0
+        with self._cond:
+            expired = [
+                cid
+                for cid, failed_at in sorted(self._dead.items(), key=lambda kv: kv[1])
+                if failed_at <= cutoff
+            ][:limit]
+            for cid in expired:
+                self._dead.pop(cid, None)
+                self._payloads.pop(cid, None)
+                purged += 1
+        return purged
+
+    def stats(self) -> CommandQueueStats:
+        with self._cond:
+            return CommandQueueStats(
+                pending=len(self._ready),
+                delayed=len(self._delayed),
+                inflight=len(self._inflight),
+                dead=len(self._dead),
+            )
+
+
+# ---------------------------------------------------------------------------
+# RedisRunStore Lua scripts (all keys share {namespace} hash tag)
+# ---------------------------------------------------------------------------
+
+_RUN_CREATE_LUA = """
+if redis.replicate_commands then
+    pcall(redis.replicate_commands)
+end
+local run_key = KEYS[1]
+local created_key = KEYS[2]
+local s_queued = KEYS[3]
+local s_running = KEYS[4]
+local s_stopping = KEYS[5]
+local target_status_key = KEYS[6]
+
+local run_id = ARGV[1]
+local record_json = ARGV[2]
+local max_active = tonumber(ARGV[3]) or -1
+local terminal_ttl = tonumber(ARGV[4]) or 0
+
+if redis.call("EXISTS", run_key) == 1 then
+    return -2
+end
+
+if max_active >= 0 then
+    local active = tonumber(redis.call("SCARD", s_queued))
+        + tonumber(redis.call("SCARD", s_running))
+        + tonumber(redis.call("SCARD", s_stopping))
+    if active >= max_active then
+        return -1
+    end
+end
+
+local t = redis.call("TIME")
+local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
+local rec = cjson.decode(record_json)
+local created_at = tonumber(rec.created_at) or now
+if created_at <= 0 then
+    created_at = now
+    rec.created_at = now
+end
+
+redis.call("SET", run_key, cjson.encode(rec))
+redis.call("ZADD", created_key, created_at, run_id)
+redis.call("SADD", target_status_key, run_id)
+if terminal_ttl > 0 and (rec.status == "succeeded" or rec.status == "failed" or rec.status == "stopped") then
+    redis.call("PEXPIRE", run_key, math.max(1, math.ceil(terminal_ttl * 1000)))
+end
+return 1
+"""
+
+_RUN_SAVE_LUA = """
+local run_key = KEYS[1]
+local created_key = KEYS[2]
+local s_queued = KEYS[3]
+local s_running = KEYS[4]
+local s_stopping = KEYS[5]
+local s_succeeded = KEYS[6]
+local s_failed = KEYS[7]
+local s_stopped = KEYS[8]
+
+local run_id = ARGV[1]
+local record_json = ARGV[2]
+local created_at = tonumber(ARGV[3]) or 0
+local status_str = ARGV[4]
+local terminal_ttl = tonumber(ARGV[5]) or 0
+
+local status_map = {
+    queued = s_queued,
+    running = s_running,
+    stopping = s_stopping,
+    succeeded = s_succeeded,
+    failed = s_failed,
+    stopped = s_stopped
+}
+
+for _, skey in pairs(status_map) do
+    redis.call("SREM", skey, run_id)
+end
+
+redis.call("SET", run_key, record_json)
+redis.call("ZADD", created_key, created_at, run_id)
+local target = status_map[status_str]
+if target then
+    redis.call("SADD", target, run_id)
+end
+if terminal_ttl > 0 and (status_str == "succeeded" or status_str == "failed" or status_str == "stopped") then
+    redis.call("PEXPIRE", run_key, math.max(1, math.ceil(terminal_ttl * 1000)))
+end
+return 1
+"""
+
+_RUN_CLAIM_OWNER_LUA = """
+if redis.replicate_commands then
+    pcall(redis.replicate_commands)
+end
+local run_key = KEYS[1]
+local s_queued = KEYS[2]
+local s_running = KEYS[3]
+local s_stopping = KEYS[4]
+
+local run_id = ARGV[1]
+local supervisor_id = ARGV[2]
+local host_id = ARGV[3]
+local lease_seconds = tonumber(ARGV[4]) or 30
+local activation_token = ARGV[5]
+local allowed_csv = ARGV[6] or "queued"
+local allow_expired_takeover = ARGV[7] == "1"
+
+local raw = redis.call("GET", run_key)
+if not raw then
+    return { "missing", "" }
+end
+
+local t = redis.call("TIME")
+local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
+local rec = cjson.decode(raw)
+
+local allowed = false
+for st in string.gmatch(allowed_csv, "[^,]+") do
+    if rec.status == st then
+        allowed = true
+        break
+    end
+end
+
+if (not allowed) and allow_expired_takeover and rec.status == "running" then
+    local has_pid = rec.pid ~= nil and rec.pid ~= cjson.null
+    local exp = tonumber(rec.owner_lease_expires_at)
+    if (not has_pid) and ((not exp) or exp <= now) then
+        allowed = true
+    end
+end
+
+if not allowed then
+    return { "rejected", raw }
+end
+
+rec.status = "running"
+rec.owner_epoch = (tonumber(rec.owner_epoch) or 0) + 1
+rec.supervisor_id = supervisor_id
+rec.host_id = host_id
+if activation_token ~= "" then
+    rec.activation_token = activation_token
+else
+    rec.activation_token = cjson.null
+end
+rec.pid = cjson.null
+rec.process_birth_time = cjson.null
+rec.process_started_at = cjson.null
+rec.worker_heartbeat_at = cjson.null
+rec.terminal_receipt = cjson.null
+if rec.started_at == nil or rec.started_at == cjson.null then
+    rec.started_at = now
+end
+rec.owner_lease_expires_at = now + lease_seconds
+
+local encoded = cjson.encode(rec)
+redis.call("SET", run_key, encoded)
+redis.call("SREM", s_queued, run_id)
+redis.call("SREM", s_stopping, run_id)
+redis.call("SADD", s_running, run_id)
+return { "claimed", encoded }
+"""
+
+_RUN_CONFIRM_ACTIVATION_LUA = """
+if redis.replicate_commands then
+    pcall(redis.replicate_commands)
+end
+local run_key = KEYS[1]
+local supervisor_id = ARGV[1]
+local owner_epoch = tonumber(ARGV[2]) or 0
+local pid = tonumber(ARGV[3]) or 0
+local birth_time_str = ARGV[4] or ""
+local activation_token = ARGV[5] or ""
+local lease_seconds = tonumber(ARGV[6]) or 30
+
+local raw = redis.call("GET", run_key)
+if not raw then
+    return { "missing", "" }
+end
+local rec = cjson.decode(raw)
+if rec.supervisor_id ~= supervisor_id
+    or tonumber(rec.owner_epoch or 0) ~= owner_epoch
+    or rec.activation_token ~= activation_token
+    or (rec.status ~= "running" and rec.status ~= "stopping") then
+    return { "rejected", raw }
+end
+
+local t = redis.call("TIME")
+local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
+
+rec.pid = pid
+rec.process_started_at = now
+if birth_time_str ~= "" then
+    rec.process_birth_time = tonumber(birth_time_str)
+end
+rec.owner_lease_expires_at = now + lease_seconds
+
+local encoded = cjson.encode(rec)
+redis.call("SET", run_key, encoded)
+return { "confirmed", encoded }
+"""
+
+_RUN_RENEW_OWNER_LUA = """
+if redis.replicate_commands then
+    pcall(redis.replicate_commands)
+end
+local run_key = KEYS[1]
+local supervisor_id = ARGV[1]
+local owner_epoch = tonumber(ARGV[2]) or 0
+local lease_seconds = tonumber(ARGV[3]) or 30
+
+local raw = redis.call("GET", run_key)
+if not raw then
+    return { "missing", "" }
+end
+local rec = cjson.decode(raw)
+if rec.supervisor_id ~= supervisor_id
+    or tonumber(rec.owner_epoch or 0) ~= owner_epoch
+    or (rec.status ~= "running" and rec.status ~= "stopping") then
+    return { "rejected", raw }
+end
+
+local t = redis.call("TIME")
+local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
+rec.owner_lease_expires_at = now + lease_seconds
+
+local encoded = cjson.encode(rec)
+redis.call("SET", run_key, encoded)
+return { "renewed", encoded }
+"""
+
+_RUN_RELEASE_OWNER_LUA = """
+if redis.replicate_commands then
+    pcall(redis.replicate_commands)
+end
+local run_key = KEYS[1]
+local s_queued = KEYS[2]
+local s_running = KEYS[3]
+local s_stopping = KEYS[4]
+local s_succeeded = KEYS[5]
+local s_failed = KEYS[6]
+local s_stopped = KEYS[7]
+
+local run_id = ARGV[1]
+local supervisor_id = ARGV[2]
+local owner_epoch = tonumber(ARGV[3]) or 0
+local final_status = ARGV[4]
+local exit_code_str = ARGV[5] or ""
+local error_str = ARGV[6] or ""
+local terminal_ttl = tonumber(ARGV[7]) or 0
+
+local raw = redis.call("GET", run_key)
+if not raw then
+    return { "missing", "" }
+end
+local rec = cjson.decode(raw)
+if rec.supervisor_id ~= supervisor_id
+    or tonumber(rec.owner_epoch or 0) ~= owner_epoch
+    or rec.status == "succeeded" or rec.status == "failed" or rec.status == "stopped" then
+    return { "rejected", raw }
+end
+
+local t = redis.call("TIME")
+local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
+
+rec.status = final_status
+rec.finished_at = now
+rec.owner_lease_expires_at = cjson.null
+if exit_code_str ~= "" then
+    rec.exit_code = tonumber(exit_code_str)
+end
+if error_str ~= "" then
+    rec.error = error_str
+end
+
+local encoded = cjson.encode(rec)
+redis.call("SET", run_key, encoded)
+redis.call("SREM", s_queued, run_id)
+redis.call("SREM", s_running, run_id)
+redis.call("SREM", s_stopping, run_id)
+
+if final_status == "succeeded" then
+    redis.call("SADD", s_succeeded, run_id)
+elseif final_status == "failed" then
+    redis.call("SADD", s_failed, run_id)
+elseif final_status == "stopped" then
+    redis.call("SADD", s_stopped, run_id)
+end
+
+if terminal_ttl > 0 then
+    redis.call("PEXPIRE", run_key, math.max(1, math.ceil(terminal_ttl * 1000)))
+end
+return { "released", encoded }
+"""
+
+_RUN_WORKER_EVENT_LUA = """
+if redis.replicate_commands then
+    pcall(redis.replicate_commands)
+end
+local run_key = KEYS[1]
+local mode = ARGV[1]
+local activation_token = ARGV[2] or ""
+local owner_epoch = tonumber(ARGV[3]) or 0
+
+local raw = redis.call("GET", run_key)
+if not raw then
+    return { "missing", "" }
+end
+local rec = cjson.decode(raw)
+if rec.activation_token ~= activation_token or tonumber(rec.owner_epoch or 0) ~= owner_epoch then
+    return { "rejected", raw }
+end
+
+local t = redis.call("TIME")
+local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
+
+if mode == "heartbeat" then
+    if rec.status == "succeeded" or rec.status == "failed" or rec.status == "stopped" then
+        return { "terminal", raw }
+    end
+    rec.worker_heartbeat_at = now
+    local encoded = cjson.encode(rec)
+    redis.call("SET", run_key, encoded)
+    return { "ok", encoded }
+end
+
+if mode == "terminal" then
+    local term_status = ARGV[4]
+    local exit_code = tonumber(ARGV[5]) or 0
+    local error_str = ARGV[6] or ""
+    rec.worker_heartbeat_at = now
+    rec.terminal_receipt = {
+        status = term_status,
+        exit_code = exit_code,
+        error = (error_str ~= "" and error_str or cjson.null),
+        finished_at = now,
+        owner_epoch = owner_epoch
+    }
+    local encoded = cjson.encode(rec)
+    local pttl = tonumber(redis.call("PTTL", run_key)) or -1
+    redis.call("SET", run_key, encoded)
+    if pttl > 0 then
+        redis.call("PEXPIRE", run_key, pttl)
+    end
+    return { "ok", encoded }
+end
+
+return { "error", raw }
+"""
+
+_RUN_CHECK_LEASE_LUA = """
+local run_key = KEYS[1]
+local raw = redis.call("GET", run_key)
+local t = redis.call("TIME")
+local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
+if not raw then
+    return { "", 0, tostring(now) }
+end
+local rec = cjson.decode(raw)
+local exp = tonumber(rec.owner_lease_expires_at)
+local active = 0
+if exp and exp > now then
+    active = 1
+end
+return { raw, active, tostring(now) }
+"""
+
+_RUN_RECONCILE_EXPIRED_LUA = """
+if redis.replicate_commands then
+    pcall(redis.replicate_commands)
+end
+local run_key = KEYS[1]
+local s_queued = KEYS[2]
+local s_running = KEYS[3]
+local s_stopping = KEYS[4]
+local s_succeeded = KEYS[5]
+local s_failed = KEYS[6]
+local s_stopped = KEYS[7]
+
+local run_id = ARGV[1]
+local expected_epoch = tonumber(ARGV[2]) or 0
+local force_stopped = ARGV[3] == "1"
+local orphan_reason = ARGV[4] or "Orphaned worker process no longer running"
+local remote_grace_str = ARGV[5] or ""
+local terminal_ttl = tonumber(ARGV[6]) or 0
+
+local raw = redis.call("GET", run_key)
+if not raw then
+    return { "missing", "" }
+end
+
+local rec = cjson.decode(raw)
+if rec.status ~= "running" and rec.status ~= "stopping" then
+    return { "rejected", raw }
+end
+if tonumber(rec.owner_epoch or 0) ~= expected_epoch then
+    return { "rejected", raw }
+end
+
+local t = redis.call("TIME")
+local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
+
+local exp = tonumber(rec.owner_lease_expires_at)
+if exp and exp > now then
+    return { "rejected", raw }
+end
+
+local receipt = rec.terminal_receipt
+local valid_receipt = false
+if type(receipt) == "table" then
+    local r_epoch = receipt.owner_epoch
+    if r_epoch == nil or r_epoch == cjson.null or tonumber(r_epoch) == expected_epoch then
+        valid_receipt = true
+    end
+end
+
+if remote_grace_str ~= "" and not valid_receipt then
+    local grace = math.max(0, tonumber(remote_grace_str) or 0)
+    if exp and (exp + grace) > now then
+        return { "rejected", raw }
+    end
+    local hb = tonumber(rec.worker_heartbeat_at)
+    if hb and (hb + grace) > now then
+        return { "rejected", raw }
+    end
+end
+
+rec.owner_lease_expires_at = cjson.null
+local final_status = "failed"
+
+if force_stopped or rec.status == "stopping" then
+    final_status = "stopped"
+    rec.status = "stopped"
+    if valid_receipt and receipt.finished_at ~= nil and receipt.finished_at ~= cjson.null then
+        rec.finished_at = tonumber(receipt.finished_at)
+    else
+        rec.finished_at = now
+    end
+    if valid_receipt and receipt.exit_code ~= nil and receipt.exit_code ~= cjson.null then
+        rec.exit_code = tonumber(receipt.exit_code)
+    end
+elseif valid_receipt then
+    local st = tostring(receipt.status or "")
+    if st == "succeeded" or st == "failed" or st == "stopped" then
+        final_status = st
+    else
+        if tonumber(receipt.exit_code or 1) == 0 then
+            final_status = "succeeded"
+        else
+            final_status = "failed"
+        end
+    end
+    rec.status = final_status
+    if receipt.exit_code ~= nil and receipt.exit_code ~= cjson.null then
+        rec.exit_code = tonumber(receipt.exit_code)
+    end
+    if receipt.error ~= nil and receipt.error ~= cjson.null then
+        rec.error = receipt.error
+    else
+        rec.error = cjson.null
+    end
+    if receipt.finished_at ~= nil and receipt.finished_at ~= cjson.null then
+        rec.finished_at = tonumber(receipt.finished_at)
+    else
+        rec.finished_at = now
+    end
+else
+    final_status = "failed"
+    rec.status = "failed"
+    rec.error = orphan_reason
+    rec.finished_at = now
+end
+
+local encoded = cjson.encode(rec)
+redis.call("SET", run_key, encoded)
+redis.call("SREM", s_queued, run_id)
+redis.call("SREM", s_running, run_id)
+redis.call("SREM", s_stopping, run_id)
+
+if final_status == "succeeded" then
+    redis.call("SADD", s_succeeded, run_id)
+elseif final_status == "failed" then
+    redis.call("SADD", s_failed, run_id)
+elseif final_status == "stopped" then
+    redis.call("SADD", s_stopped, run_id)
+end
+
+if terminal_ttl > 0 then
+    redis.call("PEXPIRE", run_key, math.max(1, math.ceil(terminal_ttl * 1000)))
+end
+return { "reconciled", encoded }
+"""
+
+_RUN_SERVER_TIME_LUA = """
+return redis.call("TIME")
+"""
+
+_RUN_TRANSITION_LUA = """
+local run_key = KEYS[1]
+local old_status_key = KEYS[2]
+local new_status_key = KEYS[3]
+
+local run_id = ARGV[1]
+local expected_raw = ARGV[2]
+local new_raw = ARGV[3]
+local status_changed = ARGV[4] == "1"
+local is_terminal = ARGV[5] == "1"
+local terminal_ttl = tonumber(ARGV[6]) or 0
+
+local current = redis.call("GET", run_key)
+if not current then
+    return -1
+end
+if current ~= expected_raw then
+    return 0
+end
+
+local pttl = tonumber(redis.call("PTTL", run_key)) or -1
+redis.call("SET", run_key, new_raw)
+if status_changed then
+    redis.call("SREM", old_status_key, run_id)
+    redis.call("SADD", new_status_key, run_id)
+end
+if is_terminal and terminal_ttl > 0 then
+    redis.call("PEXPIRE", run_key, math.max(1, math.ceil(terminal_ttl * 1000)))
+elseif pttl > 0 then
+    redis.call("PEXPIRE", run_key, pttl)
+end
+return 1
+"""
+
+
+def _decode_str(val: Any) -> str:
+    if isinstance(val, (bytes, bytearray)):
+        return val.decode("utf-8")
+    return str(val)
+
 
 class RedisRunStore(RunStore):
-    def __init__(self, redis_client: Any, namespace: str = "fc"):
+    """
+    Per-run key RedisRunStore with ZSET created index, per-status SET indexes,
+    optional terminal Run TTL, distributed atomic quota enforcement, and Redis-TIME
+    Lua owner lease & epoch fencing.
+    """
+
+    def __init__(
+        self,
+        redis_client: Any,
+        namespace: str = "fc",
+        *,
+        terminal_run_ttl_seconds: Optional[float] = None,
+    ):
+        if not namespace or "{" in namespace or "}" in namespace:
+            raise ValueError(f"Invalid namespace: {namespace!r}")
         self._redis = redis_client
-        self._key = f"{namespace}:runs"
+        self.namespace = namespace
+        self.terminal_run_ttl_seconds = (
+            float(terminal_run_ttl_seconds)
+            if terminal_run_ttl_seconds is not None and float(terminal_run_ttl_seconds) > 0
+            else None
+        )
+        self._prefix = f"fc:{{{namespace}}}"
+        self._created_key = f"{self._prefix}:runs:created"
+        self._status_keys: Dict[RunStatus, str] = {
+            st: f"{self._prefix}:runs:status:{st.value}" for st in _ALL_STATUSES
+        }
+
+        self._script_create = self._redis.register_script(_RUN_CREATE_LUA)
+        self._script_save = self._redis.register_script(_RUN_SAVE_LUA)
+        self._script_claim_owner = self._redis.register_script(_RUN_CLAIM_OWNER_LUA)
+        self._script_confirm_activation = self._redis.register_script(
+            _RUN_CONFIRM_ACTIVATION_LUA
+        )
+        self._script_renew_owner = self._redis.register_script(_RUN_RENEW_OWNER_LUA)
+        self._script_release_owner = self._redis.register_script(_RUN_RELEASE_OWNER_LUA)
+        self._script_worker_event = self._redis.register_script(_RUN_WORKER_EVENT_LUA)
+        self._script_check_lease = self._redis.register_script(_RUN_CHECK_LEASE_LUA)
+        self._script_reconcile_expired = self._redis.register_script(
+            _RUN_RECONCILE_EXPIRED_LUA
+        )
+        self._script_server_time = self._redis.register_script(_RUN_SERVER_TIME_LUA)
+        self._script_transition = self._redis.register_script(_RUN_TRANSITION_LUA)
+
+    @staticmethod
+    def _encode_record(record: RunRecord) -> str:
+        """
+        Store `parameters` as an opaque JSON string (`parameters_json`) so Lua `cjson`
+        decode/encode round-trips NEVER coerce empty arrays `[]` to `{}` or truncate
+        large >53-bit / >14-digit integers to scientific-notation floats.
+        """
+        data = record.to_internal_dict()
+        params = data.pop("parameters", {})
+        data["parameters_json"] = safe_dumps(params if isinstance(params, dict) else {})
+        return safe_dumps(data)
+
+    @staticmethod
+    def _decode_record(raw: Any) -> RunRecord:
+        data = safe_loads(raw, allow_legacy_literal=False)
+        if not isinstance(data, dict):
+            raise DeserializationError("RunRecord payload must be a JSON object")
+        if "parameters_json" in data:
+            raw_params = data.pop("parameters_json")
+            if isinstance(raw_params, str) and raw_params:
+                parsed = safe_loads(raw_params, allow_legacy_literal=False)
+                data["parameters"] = parsed if isinstance(parsed, dict) else {}
+            else:
+                data["parameters"] = {}
+        return RunRecord.from_dict(data)
+
+    def _run_key(self, run_id: str) -> str:
+        return f"{self._prefix}:run:{run_id}"
+
+    def _ttl_arg(self) -> float:
+        return float(self.terminal_run_ttl_seconds or 0.0)
+
+    def _all_status_key_list(self) -> List[str]:
+        return [self._status_keys[st] for st in _ALL_STATUSES]
+
+    def server_time(self) -> float:
+        # Single-slot Lua TIME works identically on standalone Redis and Redis Cluster
+        sec, usec = self._script_server_time(keys=[self._created_key], args=[])
+        return float(sec) + float(usec) / 1_000_000.0
 
     def save(self, record: RunRecord) -> None:
-        self._redis.hset(self._key, record.run_id, safe_dumps(record.to_dict()))
+        self._script_save(
+            keys=[self._run_key(record.run_id), self._created_key]
+            + self._all_status_key_list(),
+            args=[
+                record.run_id,
+                self._encode_record(record),
+                float(record.created_at or 0.0),
+                record.status.value,
+                self._ttl_arg(),
+            ],
+        )
+
+    def create_run_record(
+        self,
+        record: RunRecord,
+        *,
+        max_active_runs: Optional[int] = None,
+    ) -> None:
+        quota_arg = -1 if max_active_runs is None else int(max_active_runs)
+        res = int(
+            self._script_create(
+                keys=[
+                    self._run_key(record.run_id),
+                    self._created_key,
+                    self._status_keys[RunStatus.QUEUED],
+                    self._status_keys[RunStatus.RUNNING],
+                    self._status_keys[RunStatus.STOPPING],
+                    self._status_keys[record.status],
+                ],
+                args=[
+                    record.run_id,
+                    self._encode_record(record),
+                    quota_arg,
+                    self._ttl_arg(),
+                ],
+            )
+        )
+        if res == -2:
+            raise RunAlreadyExistsError(f"Run already exists: {record.run_id!r}")
+        if res == -1:
+            raise QuotaExceededError(
+                f"Active run quota exceeded (limit={max_active_runs})"
+            )
 
     def get(self, run_id: str) -> Optional[RunRecord]:
-        raw = self._redis.hget(self._key, run_id)
+        raw = self._redis.get(self._run_key(run_id))
         if not raw:
             return None
-        return RunRecord.from_dict(safe_loads(raw, allow_legacy_literal=False))
+        return self._decode_record(raw)
 
-    def list_runs(self, limit: int = 50) -> List[RunRecord]:
-        raw_map = self._redis.hgetall(self._key) or {}
-        records = [
-            RunRecord.from_dict(safe_loads(v, allow_legacy_literal=False))
-            for v in raw_map.values()
-        ]
-        records.sort(key=lambda r: r.created_at, reverse=True)
-        return records[:limit]
+    def count_active_runs(self) -> int:
+        pipe = self._redis.pipeline(transaction=False)
+        for st in _ACTIVE_STATUSES:
+            pipe.scard(self._status_keys[st])
+        counts = pipe.execute()
+        return sum(int(c or 0) for c in counts)
+
+    def list_runs(
+        self,
+        limit: int = 50,
+        *,
+        offset: int = 0,
+        status: Optional[RunStatus] = None,
+    ) -> List[RunRecord]:
+        eff_offset = max(0, int(offset))
+        eff_limit = max(0, int(limit))
+        if eff_limit == 0:
+            return []
+
+        if status is not None:
+            raw_ids = self._redis.smembers(self._status_keys[status]) or ()
+            if not raw_ids:
+                return []
+            id_list = [_decode_str(rid) for rid in raw_ids]
+            raw_vals = self._redis.mget([self._run_key(rid) for rid in id_list]) or []
+            records: List[RunRecord] = []
+            expired_ids: List[str] = []
+            for rid, raw in zip(id_list, raw_vals):
+                if not raw:
+                    expired_ids.append(rid)
+                    continue
+                records.append(self._decode_record(raw))
+            if expired_ids:
+                pipe = self._redis.pipeline(transaction=False)
+                pipe.srem(self._status_keys[status], *expired_ids)
+                pipe.zrem(self._created_key, *expired_ids)
+                pipe.execute()
+            records.sort(key=lambda r: r.created_at, reverse=True)
+            return records[eff_offset : eff_offset + eff_limit]
+
+        records: List[RunRecord] = []
+        expired_ids: List[str] = []
+        cursor = 0
+        skipped_live = 0
+        batch_size = max(eff_limit + eff_offset, 32)
+        batch_size = min(batch_size, 512)
+        while len(records) < eff_limit:
+            raw_ids = (
+                self._redis.zrevrange(
+                    self._created_key, cursor, cursor + batch_size - 1
+                )
+                or ()
+            )
+            if not raw_ids:
+                break
+            id_list = [_decode_str(rid) for rid in raw_ids]
+            raw_vals = self._redis.mget([self._run_key(rid) for rid in id_list]) or []
+            for rid, raw in zip(id_list, raw_vals):
+                if not raw:
+                    expired_ids.append(rid)
+                    continue
+                if skipped_live < eff_offset:
+                    skipped_live += 1
+                    continue
+                records.append(self._decode_record(raw))
+                if len(records) >= eff_limit:
+                    break
+            cursor += len(id_list)
+            if len(id_list) < batch_size:
+                break
+
+        # Incrementally prune oldest expired tail members when terminal TTL is active
+        if self.terminal_run_ttl_seconds and self.terminal_run_ttl_seconds > 0:
+            tail_raw = self._redis.zrange(self._created_key, 0, 63) or ()
+            if tail_raw:
+                tail_ids = [_decode_str(rid) for rid in tail_raw]
+                tail_vals = self._redis.mget([self._run_key(rid) for rid in tail_ids]) or []
+                for rid, raw in zip(tail_ids, tail_vals):
+                    if not raw:
+                        expired_ids.append(rid)
+
+        if expired_ids:
+            unique_expired = list(dict.fromkeys(expired_ids))
+            pipe = self._redis.pipeline(transaction=False)
+            pipe.zrem(self._created_key, *unique_expired)
+            for skey in self._status_keys.values():
+                pipe.srem(skey, *unique_expired)
+            pipe.execute()
+        return records[:eff_limit]
 
     def transition(
         self,
         run_id: str,
         *,
         expected_statuses: Optional[Collection[RunStatus]],
-        updater: Callable[[RunRecord], None],
+        updater: Callable[[RunRecord], Any],
     ) -> Tuple[Optional[RunRecord], bool]:
-        import redis
+        """Single-slot Lua CAS transition (works identically on standalone Redis & Redis Cluster)."""
+        run_key = self._run_key(run_id)
+        for _ in range(32):
+            raw = self._redis.get(run_key)
+            if not raw:
+                return None, False
+            raw_str = _decode_str(raw)
+            current = self._decode_record(raw_str)
+            old_status = current.status
+            if expected_statuses is not None and old_status not in expected_statuses:
+                return current, False
+            if updater(current) is False:
+                return current, False
+            new_status = current.status
+            serialized = self._encode_record(current)
+            res = int(
+                self._script_transition(
+                    keys=[
+                        run_key,
+                        self._status_keys[old_status],
+                        self._status_keys[new_status],
+                    ],
+                    args=[
+                        run_id,
+                        raw_str,
+                        serialized,
+                        "1" if new_status != old_status else "0",
+                        "1" if new_status.is_terminal else "0",
+                        self._ttl_arg(),
+                    ],
+                )
+            )
+            if res == 1:
+                return current, True
+            if res == -1:
+                return None, False
+        raise RuntimeError(
+            f"Redis CAS transition failed after retries for run_id={run_id!r}"
+        )
 
-        with self._redis.pipeline() as pipe:
-            for _ in range(32):
-                try:
-                    pipe.watch(self._key)
-                    raw = pipe.hget(self._key, run_id)
-                    if not raw:
-                        pipe.unwatch()
-                        return None, False
-                    current = RunRecord.from_dict(
-                        safe_loads(raw, allow_legacy_literal=False)
-                    )
-                    if (
-                        expected_statuses is not None
-                        and current.status not in expected_statuses
-                    ):
-                        pipe.unwatch()
-                        return current, False
-                    updater(current)
-                    serialized = safe_dumps(current.to_dict())
-                    pipe.multi()
-                    pipe.hset(self._key, run_id, serialized)
-                    pipe.execute()
-                    return current, True
-                except redis.exceptions.WatchError:
-                    continue
-        raise RuntimeError(f"Redis CAS transition failed after retries for run_id={run_id!r}")
+    def claim_owner(
+        self,
+        run_id: str,
+        supervisor_id: str,
+        host_id: str,
+        owner_lease_seconds: float,
+        *,
+        activation_token: Optional[str] = None,
+        expected_statuses: Collection[RunStatus] = (RunStatus.QUEUED,),
+        allow_expired_takeover: bool = False,
+    ) -> Tuple[Optional[RunRecord], bool]:
+        allowed_csv = ",".join(
+            st.value if isinstance(st, RunStatus) else str(st)
+            for st in expected_statuses
+        )
+        res = self._script_claim_owner(
+            keys=[
+                self._run_key(run_id),
+                self._status_keys[RunStatus.QUEUED],
+                self._status_keys[RunStatus.RUNNING],
+                self._status_keys[RunStatus.STOPPING],
+            ],
+            args=[
+                run_id,
+                supervisor_id,
+                host_id,
+                max(0.1, float(owner_lease_seconds)),
+                activation_token or "",
+                allowed_csv,
+                "1" if allow_expired_takeover else "0",
+            ],
+        )
+        status = _decode_str(res[0])
+        raw = _decode_str(res[1]) if res[1] else ""
+        if status == "missing" or not raw:
+            return None, False
+        rec = self._decode_record(raw)
+        return rec, status == "claimed"
 
+    def confirm_worker_activation(
+        self,
+        run_id: str,
+        supervisor_id: str,
+        owner_epoch: int,
+        *,
+        pid: int,
+        process_birth_time: Optional[float],
+        activation_token: str,
+        owner_lease_seconds: float,
+    ) -> Tuple[Optional[RunRecord], bool]:
+        res = self._script_confirm_activation(
+            keys=[self._run_key(run_id)],
+            args=[
+                supervisor_id,
+                int(owner_epoch),
+                int(pid),
+                "" if process_birth_time is None else repr(float(process_birth_time)),
+                activation_token,
+                max(0.1, float(owner_lease_seconds)),
+            ],
+        )
+        status = _decode_str(res[0])
+        raw = _decode_str(res[1]) if res[1] else ""
+        if status == "missing" or not raw:
+            return None, False
+        rec = self._decode_record(raw)
+        return rec, status == "confirmed"
+
+    def renew_owner(
+        self,
+        run_id: str,
+        supervisor_id: str,
+        owner_epoch: int,
+        owner_lease_seconds: float,
+    ) -> Tuple[Optional[RunRecord], bool]:
+        res = self._script_renew_owner(
+            keys=[self._run_key(run_id)],
+            args=[supervisor_id, int(owner_epoch), max(0.1, float(owner_lease_seconds))],
+        )
+        status = _decode_str(res[0])
+        raw = _decode_str(res[1]) if res[1] else ""
+        if status == "missing" or not raw:
+            return None, False
+        rec = self._decode_record(raw)
+        return rec, status == "renewed"
+
+    def release_owner(
+        self,
+        run_id: str,
+        supervisor_id: str,
+        owner_epoch: int,
+        *,
+        final_status: RunStatus,
+        exit_code: Optional[int] = None,
+        error: Optional[str] = None,
+    ) -> Tuple[Optional[RunRecord], bool]:
+        res = self._script_release_owner(
+            keys=[self._run_key(run_id)] + self._all_status_key_list(),
+            args=[
+                run_id,
+                supervisor_id,
+                int(owner_epoch),
+                final_status.value,
+                "" if exit_code is None else str(int(exit_code)),
+                "" if error is None else str(error),
+                self._ttl_arg(),
+            ],
+        )
+        status = _decode_str(res[0])
+        raw = _decode_str(res[1]) if res[1] else ""
+        if status == "missing" or not raw:
+            return None, False
+        rec = self._decode_record(raw)
+        return rec, status == "released"
+
+    def record_worker_heartbeat(
+        self,
+        run_id: str,
+        *,
+        activation_token: str,
+        owner_epoch: int,
+    ) -> bool:
+        res = self._script_worker_event(
+            keys=[self._run_key(run_id)],
+            args=["heartbeat", activation_token, int(owner_epoch)],
+        )
+        return _decode_str(res[0]) == "ok"
+
+    def record_worker_terminal(
+        self,
+        run_id: str,
+        *,
+        activation_token: str,
+        owner_epoch: int,
+        status: RunStatus,
+        exit_code: int,
+        error: Optional[str] = None,
+    ) -> Tuple[Optional[RunRecord], bool]:
+        res = self._script_worker_event(
+            keys=[self._run_key(run_id)],
+            args=[
+                "terminal",
+                activation_token,
+                int(owner_epoch),
+                status.value if isinstance(status, RunStatus) else str(status),
+                int(exit_code),
+                "" if error is None else str(error),
+            ],
+        )
+        st = _decode_str(res[0])
+        raw = _decode_str(res[1]) if res[1] else ""
+        if not raw:
+            return None, False
+        rec = self._decode_record(raw)
+        return rec, st == "ok"
+
+    def check_owner_lease_active(self, run_id: str) -> Tuple[Optional[RunRecord], bool]:
+        res = self._script_check_lease(keys=[self._run_key(run_id)], args=[])
+        raw = _decode_str(res[0]) if res[0] else ""
+        if not raw:
+            return None, False
+        rec = self._decode_record(raw)
+        return rec, int(res[1]) == 1
+
+    def reconcile_expired_run(
+        self,
+        run_id: str,
+        *,
+        expected_owner_epoch: int,
+        force_stopped: bool = False,
+        orphan_reason: str = "Orphaned worker process no longer running",
+        require_remote_grace_seconds: Optional[float] = None,
+    ) -> Tuple[Optional[RunRecord], bool]:
+        res = self._script_reconcile_expired(
+            keys=[self._run_key(run_id)] + self._all_status_key_list(),
+            args=[
+                run_id,
+                int(expected_owner_epoch),
+                "1" if force_stopped else "0",
+                str(orphan_reason),
+                ""
+                if require_remote_grace_seconds is None
+                else repr(max(0.0, float(require_remote_grace_seconds))),
+                self._ttl_arg(),
+            ],
+        )
+        status = _decode_str(res[0])
+        raw = _decode_str(res[1]) if res[1] else ""
+        if status == "missing" or not raw:
+            return None, False
+        rec = self._decode_record(raw)
+        return rec, status == "reconciled"
+
+
+# ---------------------------------------------------------------------------
+# RedisCommandQueue Lua scripts (PENDING -> CLAIMED -> ACKED | DELAYED | DEAD)
+# ---------------------------------------------------------------------------
 
 _CMD_PUBLISH_LUA = """
+if redis.replicate_commands then
+    pcall(redis.replicate_commands)
+end
 local ready_key = KEYS[1]
 local payload_key = KEYS[2]
+local meta_key = KEYS[3]
+local acked_key = KEYS[4]
+
 local command_id = ARGV[1]
 local payload_json = ARGV[2]
+local max_attempts = tonumber(ARGV[3]) or 5
+local acked_ttl = tonumber(ARGV[4]) or 3600
+
+local t = redis.call("TIME")
+local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
+
+-- Publish idempotency: never duplicate active/dead commands or overwrite in-flight tokens
+if redis.call("HEXISTS", meta_key, command_id) == 1 then
+    return 0
+end
+local acked_at = redis.call("ZSCORE", acked_key, command_id)
+if acked_at then
+    if acked_ttl <= 0 or (now - tonumber(acked_at)) < acked_ttl then
+        return 0
+    else
+        redis.call("ZREM", acked_key, command_id)
+    end
+end
+
+local meta_obj = {
+    status = "pending",
+    attempts = 0,
+    max_attempts = max_attempts,
+    last_error = cjson.null
+}
 redis.call("HSET", payload_key, command_id, payload_json)
+redis.call("HSET", meta_key, command_id, cjson.encode(meta_obj))
 redis.call("RPUSH", ready_key, command_id)
 return 1
 """
@@ -251,61 +2040,87 @@ if redis.replicate_commands then
     pcall(redis.replicate_commands)
 end
 local ready_key = KEYS[1]
-local processing_key = KEYS[2]
+local delayed_key = KEYS[2]
 local inflight_key = KEYS[3]
 local payload_key = KEYS[4]
 local token_key = KEYS[5]
+local meta_key = KEYS[6]
 local receipt_token = ARGV[1]
+
+local t = redis.call("TIME")
+local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
+
+-- Promote due delayed commands into ready first
+local due_ids = redis.call("ZRANGEBYSCORE", delayed_key, "-inf", now, "LIMIT", 0, 32)
+for _, cid in ipairs(due_ids) do
+    redis.call("ZREM", delayed_key, cid)
+    local mraw = redis.call("HGET", meta_key, cid)
+    if mraw then
+        local mobj = cjson.decode(mraw)
+        mobj.status = "pending"
+        redis.call("HSET", meta_key, cid, cjson.encode(mobj))
+    end
+    redis.call("RPUSH", ready_key, cid)
+end
 
 local cmd_id = redis.call("LPOP", ready_key)
 if not cmd_id then
     return nil
 end
-local t = redis.call("TIME")
-local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
-redis.call("RPUSH", processing_key, cmd_id)
+
+local meta_obj = { status = "claimed", attempts = 0, max_attempts = 5, last_error = cjson.null }
+local meta_raw = redis.call("HGET", meta_key, cmd_id)
+if meta_raw then
+    meta_obj = cjson.decode(meta_raw)
+end
+local attempts = (tonumber(meta_obj.attempts) or 0) + 1
+meta_obj.attempts = attempts
+meta_obj.status = "claimed"
+
+redis.call("HSET", meta_key, cmd_id, cjson.encode(meta_obj))
 redis.call("ZADD", inflight_key, now, cmd_id)
 redis.call("HSET", token_key, cmd_id, receipt_token)
 local payload = redis.call("HGET", payload_key, cmd_id)
-return { cmd_id, payload, receipt_token }
+return { cmd_id, payload, receipt_token, tostring(attempts), tostring(tonumber(meta_obj.max_attempts) or 5) }
 """
 
-_CMD_ACK_LUA = """
-local processing_key = KEYS[1]
-local inflight_key = KEYS[2]
-local payload_key = KEYS[3]
-local token_key = KEYS[4]
+_CMD_RENEW_LUA = """
+if redis.replicate_commands then
+    pcall(redis.replicate_commands)
+end
+local inflight_key = KEYS[1]
+local token_key = KEYS[2]
 local cmd_id = ARGV[1]
 local supplied_token = ARGV[2] or ""
 
 if not redis.call("ZSCORE", inflight_key, cmd_id) then
     return 0
 end
-if supplied_token ~= "" then
-    local active_token = redis.call("HGET", token_key, cmd_id)
-    if not active_token or active_token ~= supplied_token then
-        return 0
-    end
-end
-local removed = redis.call("ZREM", inflight_key, cmd_id)
-if removed == 0 then
+local active_token = redis.call("HGET", token_key, cmd_id)
+if not active_token or active_token ~= supplied_token then
     return 0
 end
-redis.call("LREM", processing_key, 0, cmd_id)
-redis.call("HDEL", token_key, cmd_id)
-redis.call("HDEL", payload_key, cmd_id)
+
+local t = redis.call("TIME")
+local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
+redis.call("ZADD", inflight_key, now, cmd_id)
 return 1
 """
 
-_CMD_NACK_LUA = """
-local ready_key = KEYS[1]
-local processing_key = KEYS[2]
-local inflight_key = KEYS[3]
-local payload_key = KEYS[4]
-local token_key = KEYS[5]
+_CMD_ACK_LUA = """
+if redis.replicate_commands then
+    pcall(redis.replicate_commands)
+end
+local inflight_key = KEYS[1]
+local payload_key = KEYS[2]
+local token_key = KEYS[3]
+local meta_key = KEYS[4]
+local acked_key = KEYS[5]
+
 local cmd_id = ARGV[1]
-local requeue = ARGV[2] == "1"
-local supplied_token = ARGV[3] or ""
+local supplied_token = ARGV[2] or ""
+local acked_ttl = tonumber(ARGV[3]) or 3600
+local max_acked = tonumber(ARGV[4]) or 50000
 
 if not redis.call("ZSCORE", inflight_key, cmd_id) then
     return 0
@@ -320,12 +2135,99 @@ local removed = redis.call("ZREM", inflight_key, cmd_id)
 if removed == 0 then
     return 0
 end
-redis.call("LREM", processing_key, 0, cmd_id)
+
 redis.call("HDEL", token_key, cmd_id)
-if requeue and redis.call("HEXISTS", payload_key, cmd_id) == 1 then
-    redis.call("RPUSH", ready_key, cmd_id)
+redis.call("HDEL", payload_key, cmd_id)
+redis.call("HDEL", meta_key, cmd_id)
+
+if acked_ttl > 0 then
+    local t = redis.call("TIME")
+    local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
+    redis.call("ZADD", acked_key, now, cmd_id)
+    redis.call("ZREMRANGEBYSCORE", acked_key, "-inf", now - acked_ttl)
+    if max_acked > 0 then
+        local total = tonumber(redis.call("ZCARD", acked_key))
+        if total > max_acked then
+            redis.call("ZREMRANGEBYRANK", acked_key, 0, total - max_acked - 1)
+        end
+    end
+    redis.call("PEXPIRE", acked_key, math.max(1, math.ceil(acked_ttl * 1000)))
+end
+return 1
+"""
+
+_CMD_NACK_LUA = """
+if redis.replicate_commands then
+    pcall(redis.replicate_commands)
+end
+local ready_key = KEYS[1]
+local delayed_key = KEYS[2]
+local inflight_key = KEYS[3]
+local payload_key = KEYS[4]
+local token_key = KEYS[5]
+local meta_key = KEYS[6]
+local dead_key = KEYS[7]
+
+local cmd_id = ARGV[1]
+local requeue = ARGV[2] == "1"
+local supplied_token = ARGV[3] or ""
+local delay_seconds = tonumber(ARGV[4]) or 0
+local error_msg = ARGV[5] or ""
+local consume_attempt = ARGV[6] ~= "0"
+
+if not redis.call("ZSCORE", inflight_key, cmd_id) then
+    return 0
+end
+if supplied_token ~= "" then
+    local active_token = redis.call("HGET", token_key, cmd_id)
+    if not active_token or active_token ~= supplied_token then
+        return 0
+    end
+end
+local removed = redis.call("ZREM", inflight_key, cmd_id)
+if removed == 0 then
+    return 0
+end
+redis.call("HDEL", token_key, cmd_id)
+
+if redis.call("HEXISTS", payload_key, cmd_id) == 0 then
+    redis.call("HDEL", meta_key, cmd_id)
+    return 1
+end
+
+local t = redis.call("TIME")
+local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
+
+local meta_obj = { status = "pending", attempts = 1, max_attempts = 5, last_error = cjson.null }
+local meta_raw = redis.call("HGET", meta_key, cmd_id)
+if meta_raw then
+    meta_obj = cjson.decode(meta_raw)
+end
+if error_msg ~= "" then
+    meta_obj.last_error = error_msg
+end
+local attempts = tonumber(meta_obj.attempts) or 1
+if not consume_attempt then
+    attempts = math.max(0, attempts - 1)
+    meta_obj.attempts = attempts
+end
+local max_attempts = tonumber(meta_obj.max_attempts) or 5
+
+if (not requeue) or (consume_attempt and attempts >= max_attempts) then
+    meta_obj.status = "dead"
+    redis.call("HSET", meta_key, cmd_id, cjson.encode(meta_obj))
+    redis.call("ZADD", dead_key, now, cmd_id)
+    return 2
+end
+
+if delay_seconds > 0 then
+    meta_obj.status = "delayed"
+    redis.call("HSET", meta_key, cmd_id, cjson.encode(meta_obj))
+    redis.call("ZADD", delayed_key, now + delay_seconds, cmd_id)
 else
-    redis.call("HDEL", payload_key, cmd_id)
+    meta_obj.status = "pending"
+    redis.call("HSET", meta_key, cmd_id, cjson.encode(meta_obj))
+    redis.call("RPUSH", ready_key, cmd_id)
 end
 return 1
 """
@@ -335,60 +2237,222 @@ if redis.replicate_commands then
     pcall(redis.replicate_commands)
 end
 local ready_key = KEYS[1]
-local processing_key = KEYS[2]
+local delayed_key = KEYS[2]
 local inflight_key = KEYS[3]
 local payload_key = KEYS[4]
 local token_key = KEYS[5]
+local meta_key = KEYS[6]
+local dead_key = KEYS[7]
+
 local visibility_timeout = tonumber(ARGV[1]) or 30
 local limit = tonumber(ARGV[2]) or 100
+local retry_delay = tonumber(ARGV[3]) or 0
 
 local t = redis.call("TIME")
 local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
-local cutoff = now - visibility_timeout
 
+-- Promote due delayed commands
+local due_ids = redis.call("ZRANGEBYSCORE", delayed_key, "-inf", now, "LIMIT", 0, limit)
+for _, cid in ipairs(due_ids) do
+    redis.call("ZREM", delayed_key, cid)
+    local mraw = redis.call("HGET", meta_key, cid)
+    if mraw then
+        local mobj = cjson.decode(mraw)
+        mobj.status = "pending"
+        redis.call("HSET", meta_key, cid, cjson.encode(mobj))
+    end
+    redis.call("RPUSH", ready_key, cid)
+end
+
+local cutoff = now - visibility_timeout
 local stale_ids = redis.call("ZRANGEBYSCORE", inflight_key, "-inf", cutoff, "LIMIT", 0, limit)
 local count = 0
 for _, cmd_id in ipairs(stale_ids) do
     redis.call("ZREM", inflight_key, cmd_id)
-    redis.call("LREM", processing_key, 0, cmd_id)
     redis.call("HDEL", token_key, cmd_id)
     if redis.call("HEXISTS", payload_key, cmd_id) == 1 then
-        redis.call("RPUSH", ready_key, cmd_id)
+        local meta_obj = { status = "pending", attempts = 1, max_attempts = 5, last_error = cjson.null }
+        local meta_raw = redis.call("HGET", meta_key, cmd_id)
+        if meta_raw then
+            meta_obj = cjson.decode(meta_raw)
+        end
+        local attempts = tonumber(meta_obj.attempts) or 1
+        local max_attempts = tonumber(meta_obj.max_attempts) or 5
+        if attempts >= max_attempts then
+            meta_obj.status = "dead"
+            meta_obj.last_error = "visibility_timeout_exhausted"
+            redis.call("HSET", meta_key, cmd_id, cjson.encode(meta_obj))
+            redis.call("ZADD", dead_key, now, cmd_id)
+        elseif retry_delay > 0 then
+            meta_obj.status = "delayed"
+            redis.call("HSET", meta_key, cmd_id, cjson.encode(meta_obj))
+            redis.call("ZADD", delayed_key, now + retry_delay, cmd_id)
+        else
+            meta_obj.status = "pending"
+            redis.call("HSET", meta_key, cmd_id, cjson.encode(meta_obj))
+            redis.call("RPUSH", ready_key, cmd_id)
+        end
         count = count + 1
+    else
+        redis.call("HDEL", meta_key, cmd_id)
     end
 end
 return count
 """
 
+_CMD_REPLAY_DEAD_LUA = """
+local ready_key = KEYS[1]
+local dead_key = KEYS[2]
+local payload_key = KEYS[3]
+local meta_key = KEYS[4]
+
+local cmd_id = ARGV[1]
+local reset_attempts = ARGV[2] == "1"
+
+if not redis.call("ZSCORE", dead_key, cmd_id) then
+    return 0
+end
+if redis.call("HEXISTS", payload_key, cmd_id) == 0 then
+    redis.call("ZREM", dead_key, cmd_id)
+    redis.call("HDEL", meta_key, cmd_id)
+    return 0
+end
+
+redis.call("ZREM", dead_key, cmd_id)
+local meta_obj = { status = "pending", attempts = 0, max_attempts = 5, last_error = cjson.null }
+local meta_raw = redis.call("HGET", meta_key, cmd_id)
+if meta_raw then
+    meta_obj = cjson.decode(meta_raw)
+end
+if reset_attempts then
+    meta_obj.attempts = 0
+    meta_obj.last_error = cjson.null
+end
+meta_obj.status = "pending"
+redis.call("HSET", meta_key, cmd_id, cjson.encode(meta_obj))
+redis.call("RPUSH", ready_key, cmd_id)
+return 1
+"""
+
+
+_CMD_DELETE_DEAD_LUA = """
+local dead_key = KEYS[1]
+local payload_key = KEYS[2]
+local meta_key = KEYS[3]
+local cmd_id = ARGV[1]
+
+if not redis.call("ZSCORE", dead_key, cmd_id) then
+    return 0
+end
+redis.call("ZREM", dead_key, cmd_id)
+redis.call("HDEL", payload_key, cmd_id)
+redis.call("HDEL", meta_key, cmd_id)
+return 1
+"""
+
+_CMD_PURGE_DEAD_LUA = """
+if redis.replicate_commands then
+    pcall(redis.replicate_commands)
+end
+local dead_key = KEYS[1]
+local payload_key = KEYS[2]
+local meta_key = KEYS[3]
+
+local max_age = tonumber(ARGV[1]) or 0
+local limit = tonumber(ARGV[2]) or 500
+if limit <= 0 then
+    return 0
+end
+
+local t = redis.call("TIME")
+local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
+local cutoff = now - max_age
+
+local expired = redis.call("ZRANGEBYSCORE", dead_key, "-inf", cutoff, "LIMIT", 0, limit)
+local purged = 0
+for _, cid in ipairs(expired) do
+    redis.call("ZREM", dead_key, cid)
+    redis.call("HDEL", payload_key, cid)
+    redis.call("HDEL", meta_key, cid)
+    purged = purged + 1
+end
+return purged
+"""
+
+_CMD_STATS_LUA = """
+return {
+    redis.call("LLEN", KEYS[1]),
+    redis.call("ZCARD", KEYS[2]),
+    redis.call("ZCARD", KEYS[3]),
+    redis.call("ZCARD", KEYS[4])
+}
+"""
+
 
 class RedisCommandQueue(RunCommandQueue):
     """
-    Reliable Redis command queue using atomic Lua ready -> processing transitions,
-    per-delivery receipt tokens, Redis server TIME visibility timeouts, and ack/nack/reclaim.
+    Reliable Redis command queue implementing PENDING -> CLAIMED -> ACKED | DELAYED | DEAD:
+    - Idempotent publish (rejects duplicate active/acked command_id)
+    - Delivery attempt counter & max_attempts -> Command DLQ
+    - Processing visibility heartbeat (`renew_visibility`) using Redis server TIME
+    - Delayed retry queue & dead-letter inspection/replay
     """
 
-    def __init__(self, redis_client: Any, namespace: str = "fc"):
+    def __init__(
+        self,
+        redis_client: Any,
+        namespace: str = "fc",
+        *,
+        acked_tombstone_ttl_seconds: float = 3600.0,
+        max_acked_tombstones: int = 50_000,
+        dead_command_ttl_seconds: Optional[float] = None,
+    ):
         if not namespace or "{" in namespace or "}" in namespace:
             raise ValueError(f"Invalid namespace: {namespace!r}")
         self._redis = redis_client
+        self._acked_ttl = max(0.0, float(acked_tombstone_ttl_seconds))
+        self._max_acked = max(100, int(max_acked_tombstones))
+        self.dead_command_ttl_seconds = (
+            float(dead_command_ttl_seconds)
+            if dead_command_ttl_seconds is not None and float(dead_command_ttl_seconds) >= 0
+            else None
+        )
+
         prefix = f"fc:{{{namespace}}}:commands"
         self._key = f"{prefix}:ready"
-        self._processing_key = f"{prefix}:processing"
+        self._delayed_key = f"{prefix}:delayed"
         self._inflight_key = f"{prefix}:inflight"
+        self._dead_key = f"{prefix}:dead"
         self._payload_key = f"{prefix}:payload"
         self._token_key = f"{prefix}:token"
+        self._meta_key = f"{prefix}:meta"
+        self._acked_key = f"{prefix}:acked"
 
         self._script_publish = self._redis.register_script(_CMD_PUBLISH_LUA)
         self._script_claim = self._redis.register_script(_CMD_CLAIM_LUA)
+        self._script_renew = self._redis.register_script(_CMD_RENEW_LUA)
         self._script_ack = self._redis.register_script(_CMD_ACK_LUA)
         self._script_nack = self._redis.register_script(_CMD_NACK_LUA)
         self._script_reclaim = self._redis.register_script(_CMD_RECLAIM_LUA)
+        self._script_replay_dead = self._redis.register_script(_CMD_REPLAY_DEAD_LUA)
+        self._script_delete_dead = self._redis.register_script(_CMD_DELETE_DEAD_LUA)
+        self._script_purge_dead = self._redis.register_script(_CMD_PURGE_DEAD_LUA)
+        self._script_stats = self._redis.register_script(_CMD_STATS_LUA)
 
-    def publish(self, command: RunCommand) -> None:
-        self._script_publish(
-            keys=[self._key, self._payload_key],
-            args=[command.command_id, safe_dumps(command.to_dict())],
+    def publish(self, command: RunCommand) -> bool:
+        cid = command.command_id
+        if not isinstance(cid, str) or not cid or len(cid) > 256:
+            raise ValueError(f"Invalid command_id: {cid!r}")
+        res = self._script_publish(
+            keys=[self._key, self._payload_key, self._meta_key, self._acked_key],
+            args=[
+                command.command_id,
+                safe_dumps(command.to_dict()),
+                max(1, int(command.max_attempts or 5)),
+                self._acked_ttl,
+            ],
         )
+        return int(res) == 1
 
     def consume(self, timeout: float = 0.5) -> Optional[RunCommand]:
         deadline = time.monotonic() + max(0.0, float(timeout))
@@ -397,39 +2461,74 @@ class RedisCommandQueue(RunCommandQueue):
             res = self._script_claim(
                 keys=[
                     self._key,
-                    self._processing_key,
+                    self._delayed_key,
                     self._inflight_key,
                     self._payload_key,
                     self._token_key,
+                    self._meta_key,
                 ],
                 args=[token],
             )
             if res:
+                cmd_id = _decode_str(res[0])
                 raw = res[1]
-                tok = res[2].decode("utf-8") if isinstance(res[2], bytes) else str(res[2])
+                tok = _decode_str(res[2])
                 if raw:
-                    cmd = RunCommand.from_dict(
-                        safe_loads(raw, allow_legacy_literal=False)
-                    )
+                    try:
+                        parsed = safe_loads(raw, allow_legacy_literal=False)
+                        if not isinstance(parsed, dict):
+                            raise DeserializationError(
+                                f"Command payload must be a JSON object, got {type(parsed).__name__}"
+                            )
+                        cmd = RunCommand.from_dict(parsed)
+                    except (
+                        DeserializationError,
+                        ValueError,
+                        KeyError,
+                        TypeError,
+                        AttributeError,
+                    ) as exc:
+                        # Isolate poison payload directly into Command DLQ (no infinite crash loop)
+                        self.nack(
+                            cmd_id,
+                            requeue=False,
+                            receipt_token=tok,
+                            error=f"Poison command payload: {redact_exception(exc)}",
+                        )
+                        continue
                     cmd.receipt_token = tok
+                    cmd.attempts = int(_decode_str(res[3]))
+                    cmd.max_attempts = int(_decode_str(res[4]))
+                    cmd.status = CommandStatus.CLAIMED
                     return cmd
-                # Orphan id without payload; clean it safely using its receipt_token
-                cmd_id = res[0].decode("utf-8") if isinstance(res[0], bytes) else str(res[0])
                 self.ack(cmd_id, receipt_token=tok)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return None
             time.sleep(min(0.02, remaining))
 
+    def renew_visibility(self, command_id: str, *, receipt_token: str) -> bool:
+        res = self._script_renew(
+            keys=[self._inflight_key, self._token_key],
+            args=[command_id, receipt_token],
+        )
+        return int(res) == 1
+
     def ack(self, command_id: str, *, receipt_token: Optional[str] = None) -> bool:
         res = self._script_ack(
             keys=[
-                self._processing_key,
                 self._inflight_key,
                 self._payload_key,
                 self._token_key,
+                self._meta_key,
+                self._acked_key,
             ],
-            args=[command_id, receipt_token or ""],
+            args=[
+                command_id,
+                receipt_token or "",
+                self._acked_ttl,
+                self._max_acked,
+            ],
         )
         return int(res) > 0
 
@@ -439,28 +2538,170 @@ class RedisCommandQueue(RunCommandQueue):
         *,
         requeue: bool = True,
         receipt_token: Optional[str] = None,
+        delay_seconds: float = 0.0,
+        error: str = "",
+        consume_attempt: bool = True,
     ) -> bool:
+        if isinstance(delay_seconds, bool):
+            raise ValueError(f"Boolean delay_seconds is not allowed: {delay_seconds!r}")
+        delay = float(delay_seconds or 0.0)
+        if not math.isfinite(delay) or delay < 0:
+            raise ValueError(f"delay_seconds must be a non-negative finite number, got {delay_seconds!r}")
+        safe_err = redact_text(str(error), max_len=1024) if error else ""
         res = self._script_nack(
             keys=[
                 self._key,
-                self._processing_key,
+                self._delayed_key,
                 self._inflight_key,
                 self._payload_key,
                 self._token_key,
+                self._meta_key,
+                self._dead_key,
             ],
-            args=[command_id, "1" if requeue else "0", receipt_token or ""],
+            args=[
+                command_id,
+                "1" if requeue else "0",
+                receipt_token or "",
+                delay,
+                safe_err,
+                "1" if consume_attempt else "0",
+            ],
         )
         return int(res) > 0
 
-    def reclaim_stale(self, visibility_timeout: float = 30.0, limit: int = 100) -> int:
+    def reclaim_stale(
+        self,
+        visibility_timeout: float = 30.0,
+        limit: int = 100,
+        *,
+        retry_delay_seconds: float = 0.0,
+    ) -> int:
+        if isinstance(visibility_timeout, bool):
+            raise ValueError(f"Boolean visibility_timeout is not allowed: {visibility_timeout!r}")
+        vis = float(visibility_timeout)
+        if not math.isfinite(vis) or vis < 0:
+            raise ValueError(
+                f"visibility_timeout must be a non-negative finite number, got {visibility_timeout!r}"
+            )
+        if isinstance(retry_delay_seconds, bool):
+            raise ValueError(f"Boolean retry_delay_seconds is not allowed: {retry_delay_seconds!r}")
+        delay = float(retry_delay_seconds or 0.0)
+        if not math.isfinite(delay) or delay < 0:
+            raise ValueError(
+                f"retry_delay_seconds must be a non-negative finite number, got {retry_delay_seconds!r}"
+            )
+        if isinstance(limit, bool) or not isinstance(limit, int):
+            raise ValueError(f"limit must be an integer, got {limit!r}")
+        if limit <= 0:
+            return 0
         res = self._script_reclaim(
             keys=[
                 self._key,
-                self._processing_key,
+                self._delayed_key,
                 self._inflight_key,
                 self._payload_key,
                 self._token_key,
+                self._meta_key,
+                self._dead_key,
             ],
-            args=[max(0.0, float(visibility_timeout)), int(limit)],
+            args=[vis, limit, delay],
         )
         return int(res)
+
+    def get_dead_commands(self, limit: int = 100) -> List[DeadCommandEntry]:
+        if int(limit) <= 0:
+            return []
+        raw_items = self._redis.zrange(
+            self._dead_key, 0, int(limit) - 1, withscores=True
+        )
+        entries: List[DeadCommandEntry] = []
+        for raw_cid, failed_at in raw_items or []:
+            cid = _decode_str(raw_cid)
+            payload_raw = self._redis.hget(self._payload_key, cid)
+            meta_raw = self._redis.hget(self._meta_key, cid)
+            payload_str = _decode_str(payload_raw) if payload_raw else None
+            cmd_data: Dict[str, Any] = {}
+            if payload_str:
+                try:
+                    parsed_cmd = safe_loads(payload_str, allow_legacy_literal=False)
+                    if isinstance(parsed_cmd, dict):
+                        cmd_data = parsed_cmd
+                except (DeserializationError, ValueError, TypeError):
+                    cmd_data = {}
+            meta: Dict[str, Any] = {}
+            if meta_raw:
+                try:
+                    parsed_meta = safe_loads(meta_raw, allow_legacy_literal=False)
+                    if isinstance(parsed_meta, dict):
+                        meta = parsed_meta
+                except (DeserializationError, ValueError, TypeError):
+                    meta = {}
+            entries.append(
+                DeadCommandEntry(
+                    command_id=cid,
+                    run_id=str(cmd_data.get("run_id", "")),
+                    action=str(cmd_data.get("action", "")),
+                    attempts=int(meta.get("attempts", 0) or 0),
+                    max_attempts=int(meta.get("max_attempts", 5) or 5),
+                    failed_at=float(failed_at),
+                    last_error=meta.get("last_error"),
+                    payload=payload_str,
+                )
+            )
+        return entries
+
+    def replay_dead_command(
+        self, command_id: str, *, reset_attempts: bool = True
+    ) -> bool:
+        res = self._script_replay_dead(
+            keys=[self._key, self._dead_key, self._payload_key, self._meta_key],
+            args=[command_id, "1" if reset_attempts else "0"],
+        )
+        return int(res) == 1
+
+    def delete_dead_command(self, command_id: str) -> bool:
+        res = self._script_delete_dead(
+            keys=[self._dead_key, self._payload_key, self._meta_key],
+            args=[command_id],
+        )
+        return int(res) == 1
+
+    def purge_expired_dead_commands(
+        self,
+        max_age_seconds: Optional[float] = None,
+        *,
+        limit: int = 500,
+    ) -> int:
+        if isinstance(limit, bool) or not isinstance(limit, int):
+            raise ValueError(f"limit must be an integer, got {limit!r}")
+        if limit <= 0:
+            return 0
+        raw_ttl = (
+            max_age_seconds
+            if max_age_seconds is not None
+            else self.dead_command_ttl_seconds
+        )
+        if raw_ttl is None:
+            return 0
+        if isinstance(raw_ttl, bool):
+            raise ValueError(f"Boolean max_age_seconds is not allowed: {raw_ttl!r}")
+        ttl = float(raw_ttl)
+        if not math.isfinite(ttl) or ttl < 0:
+            raise ValueError(f"Invalid max_age_seconds: {raw_ttl!r}")
+        res = self._script_purge_dead(
+            keys=[self._dead_key, self._payload_key, self._meta_key],
+            args=[ttl, limit],
+        )
+        return int(res)
+
+    def stats(self) -> CommandQueueStats:
+        pending, delayed, inflight, dead = self._script_stats(
+            keys=[self._key, self._delayed_key, self._inflight_key, self._dead_key],
+            args=[],
+        )
+        return CommandQueueStats(
+            pending=int(pending),
+            delayed=int(delayed),
+            inflight=int(inflight),
+            dead=int(dead),
+        )
