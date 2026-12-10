@@ -1,0 +1,50 @@
+-- Atomically reap expired leases (processing score <= now) to delayed/ready or dead letter.
+-- Clears lease metadata so stale workers' ack/renew/nack calls are guaranteed to fail.
+-- KEYS: [1] ready, [2] delayed, [3] processing, [4] lease, [5] meta, [6] dead
+-- ARGV: [1] now, [2] retry_delay_seconds, [3] limit
+
+local ready_key = KEYS[1]
+local delayed_key = KEYS[2]
+local processing_key = KEYS[3]
+local lease_key = KEYS[4]
+local meta_key = KEYS[5]
+local dead_key = KEYS[6]
+
+local now = tonumber(ARGV[1])
+local retry_delay = tonumber(ARGV[2]) or 0
+local limit = tonumber(ARGV[3]) or 100
+
+local expired_ids = redis.call("ZRANGEBYSCORE", processing_key, "-inf", now, "LIMIT", 0, limit)
+local requeued = 0
+local dead = 0
+
+for _, req_id in ipairs(expired_ids) do
+    redis.call("ZREM", processing_key, req_id)
+    redis.call("HDEL", lease_key, req_id)
+
+    local meta_obj = { priority = 300, attempts = 1, max_retries = 3, last_error = "lease_expired" }
+    local meta_raw = redis.call("HGET", meta_key, req_id)
+    if meta_raw then
+        meta_obj = cjson.decode(meta_raw)
+    end
+    meta_obj.last_error = "lease_expired"
+
+    local attempts = tonumber(meta_obj.attempts) or 1
+    local max_retries = tonumber(meta_obj.max_retries) or 3
+    local priority = tonumber(meta_obj.priority) or 300
+
+    redis.call("HSET", meta_key, req_id, cjson.encode(meta_obj))
+
+    if attempts > max_retries then
+        redis.call("ZADD", dead_key, now, req_id)
+        dead = dead + 1
+    elseif retry_delay > 0 then
+        redis.call("ZADD", delayed_key, now + retry_delay, req_id)
+        requeued = requeued + 1
+    else
+        redis.call("ZADD", ready_key, priority, req_id)
+        requeued = requeued + 1
+    end
+end
+
+return { requeued, dead }

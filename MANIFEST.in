@@ -6,6 +6,7 @@ include feapder/VERSION
 
 recursive-include feapder/utils/js *
 recursive-include feapder/templates *
+recursive-include feapder/queue/lua *.lua
 recursive-include tests *
 
 global-exclude __pycache__ *.py[cod]

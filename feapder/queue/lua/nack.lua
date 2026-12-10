@@ -1,0 +1,57 @@
+-- Atomically negative-acknowledge a task only if lease_token matches.
+-- Transitions LEASED -> DELAYED/READY (returns 1) or DEAD if retries exhausted / force_dead (returns 2).
+-- Returns 0 if lease_token is missing or stale.
+-- KEYS: [1] ready, [2] delayed, [3] processing, [4] lease, [5] meta, [6] dead
+-- ARGV: [1] request_id, [2] lease_token, [3] now, [4] delay_seconds, [5] error_msg, [6] force_dead
+
+local ready_key = KEYS[1]
+local delayed_key = KEYS[2]
+local processing_key = KEYS[3]
+local lease_key = KEYS[4]
+local meta_key = KEYS[5]
+local dead_key = KEYS[6]
+
+local request_id = ARGV[1]
+local supplied_token = ARGV[2]
+local now = tonumber(ARGV[3])
+local delay_seconds = tonumber(ARGV[4]) or 0
+local error_msg = ARGV[5] or ""
+local force_dead = ARGV[6] == "1"
+
+local lease_raw = redis.call("HGET", lease_key, request_id)
+if not lease_raw then
+    return 0
+end
+
+local lease_obj = cjson.decode(lease_raw)
+if lease_obj.lease_token ~= supplied_token then
+    return 0
+end
+
+redis.call("ZREM", processing_key, request_id)
+redis.call("HDEL", lease_key, request_id)
+
+local meta_obj = { priority = 300, attempts = 1, max_retries = 3, last_error = error_msg }
+local meta_raw = redis.call("HGET", meta_key, request_id)
+if meta_raw then
+    meta_obj = cjson.decode(meta_raw)
+end
+meta_obj.last_error = error_msg
+local attempts = tonumber(meta_obj.attempts) or 1
+local max_retries = tonumber(meta_obj.max_retries) or 3
+local priority = tonumber(meta_obj.priority) or 300
+
+redis.call("HSET", meta_key, request_id, cjson.encode(meta_obj))
+
+if force_dead or attempts > max_retries then
+    redis.call("ZADD", dead_key, now, request_id)
+    return 2
+end
+
+if delay_seconds > 0 then
+    redis.call("ZADD", delayed_key, now + delay_seconds, request_id)
+else
+    redis.call("ZADD", ready_key, priority, request_id)
+end
+
+return 1
