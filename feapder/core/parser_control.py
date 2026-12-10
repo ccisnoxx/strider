@@ -48,10 +48,20 @@ class ParserControl(threading.Thread):
         self._request_buffer = request_buffer
         self._item_buffer = item_buffer
 
-        self._thread_stop = False
+        self._stop_event = threading.Event()
+
+    @property
+    def _thread_stop(self):
+        return self._stop_event.is_set()
+
+    @_thread_stop.setter
+    def _thread_stop(self, value):
+        if value:
+            self._stop_event.set()
+        else:
+            self._stop_event.clear()
 
     def run(self):
-        self._thread_stop = False
         while not self._thread_stop:
             try:
                 request = self._collector.get_request()
@@ -430,8 +440,7 @@ class ParserControl(threading.Thread):
         metrics.emit_counter(f"{spider}:{status}", 1, classify="document")
 
     def stop(self):
-        self._thread_stop = True
-        self._started.clear()
+        self._stop_event.set()
 
     def add_parser(self, parser: BaseParser):
         # 动态增加parser.exception_request和parser.failed_request的参数, 兼容旧版本
@@ -469,7 +478,7 @@ class AirSpiderParserControl(ParserControl):
         super(ParserControl, self).__init__()
         self._parsers = []
         self._memory_db = memory_db
-        self._thread_stop = False
+        self._stop_event = threading.Event()
         self._request_buffer = request_buffer
         self._item_buffer = item_buffer
 

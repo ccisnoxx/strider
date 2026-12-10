@@ -17,7 +17,9 @@ from typing import List, Tuple, Dict, Union
 import feapder.setting as setting
 import feapder.utils.tools as tools
 from feapder.core.base_parser import TaskParser
+from feapder.core.exceptions import SpiderRuntimeError
 from feapder.core.scheduler import Scheduler
+from feapder.utils import metrics
 from feapder.db.mysqldb import MysqlDB
 from feapder.db.redisdb import RedisDB
 from feapder.network.item import Item
@@ -527,7 +529,7 @@ class TaskSpider(TaskParser, Scheduler):
                             self.spider_end()
                             self._is_notify_end = True
 
-                        if not self._keep_alive:
+                        if self._stop_spider or not self._keep_alive:
                             self._stop_all_thread()
                             break
                         else:
@@ -540,16 +542,20 @@ class TaskSpider(TaskParser, Scheduler):
                 except Exception as e:
                     log.exception(e)
 
-                tools.delay_time(10)  # 10秒钟检查一次爬虫状态
+                self._stop_event.wait(10)  # 10秒钟检查一次爬虫状态
 
         except Exception as e:
             msg = "《%s》主线程异常 爬虫结束 exception: %s" % (self.name, e)
             log.error(msg)
             self.send_msg(
-                msg, level="error", message_prefix="《%s》爬虫异常结束".format(self.name)
+                msg, level="error", message_prefix="《%s》爬虫异常结束" % (self.name)
             )
 
-            os._exit(137)  # 使退出码为35072 方便爬虫管理器重启
+            raise SpiderRuntimeError(msg, exit_code=137) from e
+        finally:
+            self._stop_all_thread()
+            Request.render_downloader and Request.render_downloader.close_all()
+            metrics.close()
 
     @classmethod
     def to_DebugTaskSpider(cls, *args, **kwargs):

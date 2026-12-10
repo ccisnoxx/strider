@@ -10,6 +10,7 @@ Created on 2018-07-25 11:41:57
 import os
 
 import feapder.utils.tools as tools
+from feapder.core.exceptions import SpiderRuntimeError
 from feapder.db.mysqldb import MysqlDB
 from feapder.network.item import UpdateItem
 from feapder.utils.log import log
@@ -225,7 +226,8 @@ class BatchParser(TaskParser):
             if batch_info:
                 os.environ["batch_date"] = batch_date = batch_info[0][0]
             else:
-                log.error("需先运行 start_monitor_task()")
-                os._exit(137)  # 使退出码为35072 方便爬虫管理器重启
+                msg = "需先运行 start_monitor_task()"
+                log.error(msg)
+                raise SpiderRuntimeError(msg, exit_code=137)
 
         return batch_date

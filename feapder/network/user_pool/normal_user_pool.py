@@ -163,6 +163,8 @@ class NormalUserPool(UserPoolInterface):
                     continue
 
                 return user_str and NormalUser(**eval(user_str))
+            except NotImplementedError:
+                raise
             except Exception as e:
                 log.exception(e)
                 tools.delay_time(1)
@@ -219,7 +221,7 @@ class NormalUserPool(UserPoolInterface):
                                         log.error(
                                             f"{self.__class__.__name__} must be implementation login method！"
                                         )
-                                        os._exit(0)
+                                        raise
                                     except Exception as e:
                                         self.handel_exception(e)
                                     log.debug(
@@ -234,6 +236,8 @@ class NormalUserPool(UserPoolInterface):
                             )
                             log.info("当前在线user数为 {}".format(now_user_count))
 
+                except NotImplementedError:
+                    raise
                 except Exception as e:
                     log.exception(e)
 
@@ -242,6 +246,8 @@ class NormalUserPool(UserPoolInterface):
                 else:
                     break
 
+            except NotImplementedError:
+                raise
             except Exception as e:
                 log.exception(e)
                 tools.delay_time(1)

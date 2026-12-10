@@ -134,7 +134,9 @@ class Scheduler(TailThread):
         self._is_notify_end = False  # 是否已经通知结束
         self._last_task_count = 0  # 最近一次任务数量
         self._last_check_task_count_time = 0
-        self._stop_heartbeat = False  # 是否停止心跳
+        self._heartbeat_stop_event = threading.Event()  # 是否停止心跳
+        self._heartbeat_thread = None
+        self._owned_threads = []
         self._redisdb = RedisDB()
 
         # Request 缓存设置
@@ -152,7 +154,29 @@ class Scheduler(TailThread):
         # 重置丢失的任务
         self.reset_task()
 
-        self._stop_spider = False
+        self._stop_event = threading.Event()
+
+    @property
+    def _stop_spider(self):
+        return self._stop_event.is_set()
+
+    @_stop_spider.setter
+    def _stop_spider(self, value):
+        if value:
+            self._stop_event.set()
+        else:
+            self._stop_event.clear()
+
+    @property
+    def _stop_heartbeat(self):
+        return self._heartbeat_stop_event.is_set()
+
+    @_stop_heartbeat.setter
+    def _stop_heartbeat(self, value):
+        if value:
+            self._heartbeat_stop_event.set()
+        else:
+            self._heartbeat_stop_event.clear()
 
     def init_metrics(self):
         """
@@ -171,28 +195,34 @@ class Scheduler(TailThread):
         if not self.is_reach_next_spider_time():
             return
 
-        self._start()
+        try:
+            self._start()
 
-        while True:
-            try:
-                if self._stop_spider or self.all_thread_is_done():
-                    if not self._is_notify_end:
-                        self.spider_end()  # 跑完一轮
-                        self._is_notify_end = True
+            while True:
+                try:
+                    if self._stop_spider or self.all_thread_is_done():
+                        if not self._is_notify_end:
+                            self.spider_end()  # 跑完一轮
+                            self._is_notify_end = True
 
-                    if not self._keep_alive:
-                        self._stop_all_thread()
-                        break
+                        if self._stop_spider or not self._keep_alive:
+                            self._stop_all_thread()
+                            break
 
-                else:
-                    self._is_notify_end = False
+                    else:
+                        self._is_notify_end = False
 
-                self.check_task_status()
+                    self.check_task_status()
 
-            except Exception as e:
-                log.exception(e)
+                except Exception as e:
+                    log.exception(e)
 
-            tools.delay_time(1)  # 1秒钟检查一次爬虫状态
+                self._stop_event.wait(1)  # 1秒钟检查一次爬虫状态
+        except BaseException:
+            self._stop_all_thread()
+            Request.render_downloader and Request.render_downloader.close_all()
+            metrics.close()
+            raise
 
     def __add_task(self):
         # 判断任务池中属否还有任务，若有接着抓取
@@ -268,6 +298,16 @@ class Scheduler(TailThread):
 
             parser_control.start()
             self._parser_controls.append(parser_control)
+
+        # 显式记录受控线程，绝不遍历全局 threading.enumerate()
+        self._owned_threads = [
+            self._request_buffer,
+            self._item_buffer,
+            self._collector,
+            *self._parser_controls,
+        ]
+        if self._heartbeat_thread is not None:
+            self._owned_threads.append(self._heartbeat_thread)
 
         # 下发任务 因为时间可能比较长，放到最后面
         if setting.RETRY_FAILED_REQUESTS:
@@ -418,16 +458,57 @@ class Scheduler(TailThread):
                 log.debug("正在删除key %s" % key)
                 self._redisdb.clear(key)
 
-    def _stop_all_thread(self):
-        self._request_buffer.stop()
-        self._item_buffer.stop()
-        # 停止 collector
-        self._collector.stop()
-        # 停止 parser_controls
-        for parser_control in self._parser_controls:
+    def _stop_all_thread(self, join_timeout: float = 5.0):
+        current = threading.current_thread()
+
+        def _join_threads(threads):
+            for thread in threads:
+                if (
+                    thread is not None
+                    and thread is not current
+                    and getattr(thread, "_started", None) is not None
+                    and thread._started.is_set()
+                ):
+                    thread.join(timeout=join_timeout)
+
+        # 第一阶段：先停抓取与解析线程并等待退出，防止停完 buffer 后仍有在途写入
+        stage1 = []
+        collector = getattr(self, "_collector", None)
+        if collector is not None:
+            collector.stop()
+            stage1.append(collector)
+        for parser_control in list(getattr(self, "_parser_controls", [])):
             parser_control.stop()
+            stage1.append(parser_control)
+        _join_threads(stage1)
+
+        # 第二阶段：再停缓冲区与心跳，确保在途数据完整刷出
+        stage2 = []
+        request_buffer = getattr(self, "_request_buffer", None)
+        if request_buffer is not None:
+            request_buffer.stop()
+            stage2.append(request_buffer)
+        item_buffer = getattr(self, "_item_buffer", None)
+        if item_buffer is not None:
+            item_buffer.stop()
+            stage2.append(item_buffer)
         self.heartbeat_stop()
-        self._started.clear()
+        heartbeat_thread = getattr(self, "_heartbeat_thread", None)
+        if heartbeat_thread is not None:
+            stage2.append(heartbeat_thread)
+
+        joined_ids = {id(t) for t in stage1} | {id(t) for t in stage2}
+        for extra in list(getattr(self, "_owned_threads", [])):
+            if extra is not None and id(extra) not in joined_ids:
+                if hasattr(extra, "stop"):
+                    try:
+                        extra.stop()
+                    except Exception:
+                        pass
+                stage2.append(extra)
+                joined_ids.add(id(extra))
+
+        _join_threads(stage2)
 
     def send_msg(self, msg, level="debug", message_prefix=""):
         # log.debug("发送报警 level:{} msg{}".format(level, msg))
@@ -463,12 +544,14 @@ class Scheduler(TailThread):
         if self._end_callback:
             self._end_callback()
 
+        is_final = self._stop_spider or not self._keep_alive
+
         for parser in self._parsers:
-            if not self._keep_alive:
+            if is_final:
                 parser.close()
             parser.end_callback()
 
-        if not self._keep_alive:
+        if is_final:
             # 关闭webdirver
             Request.render_downloader and Request.render_downloader.close_all()
 
@@ -495,7 +578,7 @@ class Scheduler(TailThread):
 
             self.send_msg(msg)
 
-        if self._keep_alive:
+        if not is_final:
             log.info("爬虫不自动结束， 等待下一轮任务...")
         else:
             self.delete_tables(self._tab_spider_status)
@@ -539,10 +622,10 @@ class Scheduler(TailThread):
         if not self._started.is_set():
             return
 
-        super().join()
+        super().join(timeout=timeout)
 
     def heartbeat(self):
-        while not self._stop_heartbeat:
+        while not self._heartbeat_stop_event.is_set():
             try:
                 self._redisdb.hset(
                     self._tab_spider_status,
@@ -551,13 +634,19 @@ class Scheduler(TailThread):
                 )
             except Exception as e:
                 log.error("心跳异常: {}".format(e))
-            time.sleep(5)
+            self._heartbeat_stop_event.wait(5)
 
     def heartbeat_start(self):
-        threading.Thread(target=self.heartbeat).start()
+        self._heartbeat_stop_event.clear()
+        self._heartbeat_thread = threading.Thread(
+            target=self.heartbeat,
+            name=f"{self._spider_name}-heartbeat",
+            daemon=True,
+        )
+        self._heartbeat_thread.start()
 
     def heartbeat_stop(self):
-        self._stop_heartbeat = True
+        self._heartbeat_stop_event.set()
 
     def have_alive_spider(self, heartbeat_interval=10):
         heartbeat_time = self._redisdb.hget(self._tab_spider_status, HEARTBEAT_TIME_KEY)
@@ -588,4 +677,7 @@ class Scheduler(TailThread):
                 log.info("重置丢失任务完毕，共{}条".format(len(datas)))
 
     def stop_spider(self):
-        self._stop_spider = True
+        self._stop_event.set()
+
+    def stop(self):
+        self.stop_spider()

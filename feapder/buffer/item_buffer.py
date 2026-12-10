@@ -32,7 +32,7 @@ class ItemBuffer(threading.Thread):
         if not hasattr(self, "_table_item"):
             super(ItemBuffer, self).__init__()
 
-            self._thread_stop = False
+            self._stop_event = threading.Event()
             self._is_adding_to_db = False
             self._redis_key = redis_key
             self._task_table = task_table
@@ -104,17 +104,28 @@ class ItemBuffer(threading.Thread):
 
         return self._mysql_pipeline
 
-    def run(self):
-        self._thread_stop = False
-        while not self._thread_stop:
-            self.flush()
-            tools.delay_time(setting.ITEM_UPLOAD_INTERVAL)
+    @property
+    def _thread_stop(self):
+        return self._stop_event.is_set()
 
-        self.close()
+    @_thread_stop.setter
+    def _thread_stop(self, value):
+        if value:
+            self._stop_event.set()
+        else:
+            self._stop_event.clear()
+
+    def run(self):
+        try:
+            while not self._stop_event.is_set():
+                self.flush()
+                self._stop_event.wait(setting.ITEM_UPLOAD_INTERVAL)
+            self.flush()
+        finally:
+            self.close()
 
     def stop(self):
-        self._thread_stop = True
-        self._started.clear()
+        self._stop_event.set()
 
     def put_item(self, item):
         if isinstance(item, Item):

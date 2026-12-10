@@ -32,33 +32,42 @@ class Collector(threading.Thread):
         super(Collector, self).__init__()
         self._db = RedisDB()
 
-        self._thread_stop = False
+        self._stop_event = threading.Event()
 
         self._todo_requests = Queue(maxsize=setting.COLLECTOR_TASK_COUNT)
         self._tab_requests = setting.TAB_REQUESTS.format(redis_key=redis_key)
         self._is_collector_task = False
 
+    @property
+    def _thread_stop(self):
+        return self._stop_event.is_set()
+
+    @_thread_stop.setter
+    def _thread_stop(self, value):
+        if value:
+            self._stop_event.set()
+        else:
+            self._stop_event.clear()
+
     def run(self):
-        self._thread_stop = False
-        while not self._thread_stop:
+        while not self._stop_event.is_set():
             try:
                 self.__input_data()
             except Exception as e:
                 log.exception(e)
-                time.sleep(0.1)
+                self._stop_event.wait(0.1)
 
             self._is_collector_task = False
 
     def stop(self):
-        self._thread_stop = True
-        self._started.clear()
+        self._stop_event.set()
 
     def __input_data(self):
         if setting.COLLECTOR_TASK_COUNT / setting.SPIDER_THREAD_COUNT > 1 and (
             self._todo_requests.qsize() > setting.SPIDER_THREAD_COUNT
             or self._todo_requests.qsize() >= self._todo_requests.maxsize
         ):
-            time.sleep(0.1)
+            self._stop_event.wait(0.1)
             return
 
         current_timestamp = tools.get_current_timestamp()
@@ -77,7 +86,7 @@ class Collector(threading.Thread):
             # 存request
             self.__put_requests(requests_list)
         else:
-            time.sleep(0.1)
+            self._stop_event.wait(0.1)
 
     def __put_requests(self, requests_list):
         for request in requests_list:

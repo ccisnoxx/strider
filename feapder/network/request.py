@@ -235,9 +235,10 @@ class Request:
                 self.__class__.render_downloader = tools.import_cls(
                     setting.RENDER_DOWNLOADER
                 )()
-            except AttributeError:
-                log.error('当前是渲染模式，请安装 pip install "feapder[render]"')
-                os._exit(0)
+            except (AttributeError, ImportError, ModuleNotFoundError) as exc:
+                msg = '当前是渲染模式，请安装 pip install "feapder[render]"'
+                log.error(msg)
+                raise ImportError(msg) from exc
 
         return self.__class__.render_downloader
 

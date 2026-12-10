@@ -180,27 +180,33 @@ class Spider(
         if not self._parsers:  # 不是add_parser 模式
             self._parsers.append(self)
 
-        self._start()
+        try:
+            self._start()
 
-        while True:
-            try:
-                if self._stop_spider or self.all_thread_is_done():
-                    if not self._is_notify_end:
-                        self.spider_end()  # 跑完一轮
-                        self._is_notify_end = True
+            while True:
+                try:
+                    if self._stop_spider or self.all_thread_is_done():
+                        if not self._is_notify_end:
+                            self.spider_end()  # 跑完一轮
+                            self._is_notify_end = True
 
-                    if not self._keep_alive:
-                        self._stop_all_thread()
-                        break
+                        if self._stop_spider or not self._keep_alive:
+                            self._stop_all_thread()
+                            break
 
-                else:
-                    self._is_notify_end = False
+                    else:
+                        self._is_notify_end = False
 
-                self.check_task_status()
-            except Exception as e:
-                log.exception(e)
+                    self.check_task_status()
+                except Exception as e:
+                    log.exception(e)
 
-            tools.delay_time(1)  # 1秒钟检查一次爬虫状态
+                self._stop_event.wait(1)  # 1秒钟检查一次爬虫状态
+        except BaseException:
+            self._stop_all_thread()
+            Request.render_downloader and Request.render_downloader.close_all()
+            metrics.close()
+            raise
 
     @classmethod
     def to_DebugSpider(cls, *args, **kwargs):

@@ -8,6 +8,8 @@ Created on 2020/4/22 12:05 AM
 @email: boris_liu@foxmail.com
 """
 
+import threading
+
 import feapder.setting as setting
 import feapder.utils.tools as tools
 from feapder.buffer.item_buffer import ItemBuffer
@@ -40,13 +42,25 @@ class AirSpider(BaseParser, TailThread):
 
         self._memory_db = MemoryDB()
         self._parser_controls = []
+        self._owned_threads = []
         self._item_buffer = ItemBuffer(redis_key=self.name)
         self._request_buffer = AirSpiderRequestBuffer(
             db=self._memory_db, dedup_name=self.name
         )
 
-        self._stop_spider = False
+        self._stop_event = threading.Event()
         metrics.init(**setting.METRICS_OTHER_ARGS)
+
+    @property
+    def _stop_spider(self):
+        return self._stop_event.is_set()
+
+    @_stop_spider.setter
+    def _stop_spider(self, value):
+        if value:
+            self._stop_event.set()
+        else:
+            self._stop_event.clear()
 
     def distribute_task(self):
         for request in self.start_requests():
@@ -92,38 +106,50 @@ class AirSpider(BaseParser, TailThread):
             self._parser_controls.append(parser_control)
 
         self._item_buffer.start()
+        self._owned_threads = [*self._parser_controls, self._item_buffer]
 
-        self.distribute_task()
+        try:
+            self.distribute_task()
 
-        while True:
-            try:
-                if self._stop_spider or self.all_thread_is_done():
-                    # 停止 parser_controls
-                    for parser_control in self._parser_controls:
-                        parser_control.stop()
+            while True:
+                try:
+                    if self._stop_spider or self.all_thread_is_done():
+                        if self._stop_spider:
+                            log.info("爬虫被终止")
+                        else:
+                            log.info("无任务，爬虫结束")
+                        break
 
-                    # 关闭item_buffer
-                    self._item_buffer.stop()
+                except Exception as e:
+                    log.exception(e)
 
-                    # 关闭webdirver
-                    Request.render_downloader and Request.render_downloader.close_all()
+                self._stop_event.wait(1)  # 1秒钟检查一次爬虫状态
+        finally:
+            self._stop_owned_threads()
+            # 关闭webdirver
+            Request.render_downloader and Request.render_downloader.close_all()
+            self.end_callback()
+            # 关闭打点
+            metrics.close()
 
-                    if self._stop_spider:
-                        log.info("爬虫被终止")
-                    else:
-                        log.info("无任务，爬虫结束")
-                    break
+    def _stop_owned_threads(self, join_timeout: float = 5.0):
+        current = threading.current_thread()
+        # 先停止 parser_controls 并等待退出，再停止 item_buffer 刷出剩余 item
+        for parser_control in self._parser_controls:
+            parser_control.stop()
+        for parser_control in self._parser_controls:
+            if (
+                parser_control is not current
+                and parser_control._started.is_set()
+            ):
+                parser_control.join(timeout=join_timeout)
 
-            except Exception as e:
-                log.exception(e)
-
-            tools.delay_time(1)  # 1秒钟检查一次爬虫状态
-
-        self.end_callback()
-        # 为了线程可重复start
-        self._started.clear()
-        # 关闭打点
-        metrics.close()
+        self._item_buffer.stop()
+        if (
+            self._item_buffer is not current
+            and self._item_buffer._started.is_set()
+        ):
+            self._item_buffer.join(timeout=join_timeout)
 
     def join(self, timeout=None):
         """
@@ -132,7 +158,10 @@ class AirSpider(BaseParser, TailThread):
         if not self._started.is_set():
             return
 
-        super().join()
+        super().join(timeout=timeout)
 
     def stop_spider(self):
-        self._stop_spider = True
+        self._stop_event.set()
+
+    def stop(self):
+        self.stop_spider()

@@ -61,7 +61,7 @@ class RequestBuffer(AirSpiderRequestBuffer, threading.Thread):
         AirSpiderRequestBuffer.__init__(self, db=RedisDB(), dedup_name=redis_key)
         threading.Thread.__init__(self)
 
-        self._thread_stop = False
+        self._stop_event = threading.Event()
         self._is_adding_to_db = False
 
         self._requests_deque = collections.deque()
@@ -72,19 +72,29 @@ class RequestBuffer(AirSpiderRequestBuffer, threading.Thread):
             redis_key=redis_key
         )
 
+    @property
+    def _thread_stop(self):
+        return self._stop_event.is_set()
+
+    @_thread_stop.setter
+    def _thread_stop(self, value):
+        if value:
+            self._stop_event.set()
+        else:
+            self._stop_event.clear()
+
     def run(self):
-        self._thread_stop = False
-        while not self._thread_stop:
+        while not self._stop_event.is_set():
             try:
                 self.__add_request_to_db()
             except Exception as e:
                 log.exception(e)
 
-            tools.delay_time(1)
+            self._stop_event.wait(1)
+        self.flush()
 
     def stop(self):
-        self._thread_stop = True
-        self._started.clear()
+        self._stop_event.set()
 
     def put_request(self, request):
         self._requests_deque.append(request)

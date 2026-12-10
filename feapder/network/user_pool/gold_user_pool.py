@@ -189,6 +189,8 @@ class GoldUserPool(UserPoolInterface):
                         else:
                             return None
 
+            except NotImplementedError:
+                raise
             except Exception as e:
                 log.exception(e)
                 time.sleep(1)
@@ -261,7 +263,7 @@ class GoldUserPool(UserPoolInterface):
                                 log.error(
                                     f"{self.__class__.__name__} must be implementation login method！"
                                 )
-                                os._exit(0)
+                                raise
                             except Exception as e:
                                 log.exception(e)
                                 msg = f"{user.username} 账号登陆失败 exception: {str(e)}"
@@ -283,6 +285,8 @@ class GoldUserPool(UserPoolInterface):
                 else:
                     break
 
+            except NotImplementedError:
+                raise
             except Exception as e:
                 log.exception(e)
                 time.sleep(1)
