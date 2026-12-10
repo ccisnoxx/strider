@@ -426,9 +426,13 @@ class ItemBuffer(threading.Thread):
                 if requests:
                     tip.append("不删除任务")
                     exists = self.redis_db.zexists(self._table_request, requests)
-                    for exist, request in zip(exists, requests):
-                        if exist:
-                            self.redis_db.zadd(self._table_request, requests, 300)
+                    if not isinstance(exists, (list, tuple)):
+                        exists = [exists]
+                    existing_requests = [
+                        req for exist, req in zip(exists, requests) if exist
+                    ]
+                    if existing_requests:
+                        self.redis_db.zadd(self._table_request, existing_requests, 300)
 
                 if setting.ITEM_FILTER_ENABLE:
                     tip.append("数据不入去重库")

@@ -151,8 +151,6 @@ class Scheduler(TailThread):
         self.wait_lock = wait_lock
 
         self.init_metrics()
-        # 重置丢失的任务
-        self.reset_task()
 
         self._stop_event = threading.Event()
 
@@ -659,22 +657,22 @@ class Scheduler(TailThread):
 
     def reset_task(self, heartbeat_interval=10):
         """
-        重置丢失的任务
+        仅回收已过期（lease_expires_at <= now）的租约任务，绝不重置仍在执行中的未过期任务。
         Returns:
-
+            int: 回收的任务数
         """
-        if self.have_alive_spider(heartbeat_interval=heartbeat_interval):
-            current_timestamp = tools.get_current_timestamp()
-            datas = self._redisdb.zrangebyscore_set_score(
-                self._tab_requests,
-                priority_min=current_timestamp,
-                priority_max=current_timestamp + setting.REQUEST_LOST_TIMEOUT,
-                score=300,
-                count=None,
-            )
-            lose_count = len(datas)
-            if lose_count:
-                log.info("重置丢失任务完毕，共{}条".format(len(datas)))
+        current_timestamp = tools.get_current_timestamp()
+        datas = self._redisdb.zrangebyscore_set_score(
+            self._tab_requests,
+            priority_min=1_000_000_000,
+            priority_max=current_timestamp,
+            score=300,
+            count=None,
+        )
+        lose_count = len(datas)
+        if lose_count:
+            log.info("重置已过期任务完毕，共{}条".format(lose_count))
+        return lose_count
 
     def stop_spider(self):
         self._stop_event.set()

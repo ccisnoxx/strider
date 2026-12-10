@@ -162,9 +162,6 @@ class BatchSpider(BatchParser, Scheduler):
         self._spider_deal_speed_cached = None
         self._batch_timeout = False  # 批次是否超时或将要超时
 
-        # 重置任务
-        self.reset_task()
-
     def init_batch_property(self):
         """
         每个批次开始时需要重置的属性

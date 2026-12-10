@@ -145,7 +145,6 @@ class TaskSpider(TaskParser, Scheduler):
         self._task_order_by = task_order_by and " order by {}".format(task_order_by)
 
         self._is_more_parsers = True  # 多模版类爬虫
-        self.reset_task()
 
     def add_parser(self, parser, **kwargs):
         parser = parser(
