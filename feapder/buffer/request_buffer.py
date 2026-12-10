@@ -23,30 +23,33 @@ MAX_URL_COUNT = 1000  # 缓存中最大request数
 
 
 class AirSpiderRequestBuffer:
+    # Kept as None on the class solely for test monkeypatch compatibility;
+    # runtime instances always store their own Dedup on `self.dedup`.
     dedup = None
 
     def __init__(self, db=None, dedup_name: str = None):
         self._db = db or MemoryDB()
 
-        if not self.__class__.dedup and setting.REQUEST_FILTER_ENABLE:
+        if self.__class__.dedup is None and setting.REQUEST_FILTER_ENABLE:
             if setting.REQUEST_FILTER_SETTING.get(
                 "filter_type"
             ) == Dedup.BloomFilter or setting.REQUEST_FILTER_SETTING.get("name"):
-                self.__class__.dedup = Dedup(
+                self.dedup = Dedup(
                     to_md5=False, **setting.REQUEST_FILTER_SETTING
                 )
             else:
-                self.__class__.dedup = Dedup(
+                self.dedup = Dedup(
                     to_md5=False, name=dedup_name, **setting.REQUEST_FILTER_SETTING
                 )
 
     def check_exist_request(self, request) -> bool:
         """Read-only dedup check without mutating the dedup store."""
+        dedup = self.dedup
         if (
             request.filter_repeat
             and setting.REQUEST_FILTER_ENABLE
-            and self.__class__.dedup is not None
-            and self.__class__.dedup.get(request.fingerprint)
+            and dedup is not None
+            and dedup.get(request.fingerprint)
         ):
             log.debug("request已存在  url = %s" % request.url)
             return True
@@ -54,18 +57,21 @@ class AirSpiderRequestBuffer:
 
     def commit_requests_dedup(self, fingerprints) -> None:
         """Commit deduplication fingerprints ONLY after queue persistence succeeds."""
+        dedup = self.dedup
         if (
             fingerprints
             and setting.REQUEST_FILTER_ENABLE
-            and self.__class__.dedup is not None
+            and dedup is not None
         ):
-            self.__class__.dedup.add(list(fingerprints), skip_check=True)
+            dedup.add(list(fingerprints), skip_check=True)
 
     def is_exist_request(self, request):
+        dedup = self.dedup
         if (
             request.filter_repeat
             and setting.REQUEST_FILTER_ENABLE
-            and not self.__class__.dedup.add(request.fingerprint)
+            and dedup is not None
+            and not dedup.add(request.fingerprint)
         ):
             log.debug("request已存在  url = %s" % request.url)
             return True
@@ -161,30 +167,44 @@ class RequestBuffer(AirSpiderRequestBuffer, threading.Thread):
         with self._get_flush_lock():
             request_list = []
             prioritys = []
-            pending_requests = []
+            pending_raw_batch = []
             pending_fingerprints = []
             seen_fingerprints = set()
             persisted_serialized = set()
-            callbacks = []
+            batch_callbacks = []
 
             use_legacy_exist_check = (
                 "is_exist_request" in self.__dict__
                 or type(self).is_exist_request is not AirSpiderRequestBuffer.is_exist_request
             )
 
+            def _run_callbacks(cbs):
+                for callback in cbs:
+                    try:
+                        callback()
+                    except Exception as e:
+                        log.exception(e)
+
             def _persist_batch():
                 if not request_list:
+                    if batch_callbacks:
+                        cbs_to_run = list(batch_callbacks)
+                        batch_callbacks.clear()
+                        pending_raw_batch.clear()
+                        _run_callbacks(cbs_to_run)
                     return
                 try:
                     self._db.zadd(self._table_request, request_list, prioritys)
                 except Exception:
-                    # Rollback unpersisted requests & callbacks back to the front of the deque
-                    # in original order without polluting dedup.
-                    for cb in reversed(callbacks):
-                        self._requests_deque.appendleft(cb)
-                    callbacks.clear()
-                    for req in reversed(pending_requests):
-                        self._requests_deque.appendleft(req)
+                    # Rollback ONLY this unpersisted batch back to the deque head
+                    # preserving exact original Request/callback relative order.
+                    for obj in reversed(pending_raw_batch):
+                        self._requests_deque.appendleft(obj)
+                    request_list.clear()
+                    prioritys.clear()
+                    pending_raw_batch.clear()
+                    pending_fingerprints.clear()
+                    batch_callbacks.clear()
                     raise
                 else:
                     persisted_serialized.update(request_list)
@@ -196,10 +216,16 @@ class RequestBuffer(AirSpiderRequestBuffer, threading.Thread):
                                 "RequestBuffer persisted batch to Redis but dedup commit failed: %s",
                                 dedup_exc,
                             )
+                    cbs_to_run = list(batch_callbacks)
                     request_list.clear()
                     prioritys.clear()
-                    pending_requests.clear()
+                    pending_raw_batch.clear()
                     pending_fingerprints.clear()
+                    batch_callbacks.clear()
+                    # Execute callbacks scoped to this committed batch immediately so a
+                    # later batch failure never duplicates or reorders earlier barriers.
+                    if cbs_to_run:
+                        _run_callbacks(cbs_to_run)
 
             try:
                 while self._requests_deque:
@@ -212,7 +238,13 @@ class RequestBuffer(AirSpiderRequestBuffer, threading.Thread):
                         # def test(xxx = xxx):
                         #     # TODO 业务逻辑 使用 xxx
                         # 这么写不会导致xxx为循环结束后的最后一个值
-                        callbacks.append(request)
+                        if not request_list:
+                            # All preceding requests are already committed to Redis;
+                            # run this barrier immediately instead of coupling it to a future batch.
+                            _run_callbacks([request])
+                        else:
+                            batch_callbacks.append(request)
+                            pending_raw_batch.append(request)
                         continue
 
                     priority = request.priority
@@ -242,20 +274,13 @@ class RequestBuffer(AirSpiderRequestBuffer, threading.Thread):
 
                     request_list.append(serialized)
                     prioritys.append(priority)
-                    pending_requests.append(request)
+                    pending_raw_batch.append(request)
 
                     if len(request_list) > MAX_URL_COUNT:
                         _persist_batch()
 
-                # 入库
+                # 入库（同时执行末尾批次关联的回调）
                 _persist_batch()
-
-                # 执行回调
-                for callback in callbacks:
-                    try:
-                        callback()
-                    except Exception as e:
-                        log.exception(e)
 
                 # 删除已做任务
                 if self._del_requests_deque:
@@ -269,6 +294,11 @@ class RequestBuffer(AirSpiderRequestBuffer, threading.Thread):
                     )
 
                     if request_done_list:
-                        self._db.zrem(self._table_request, request_done_list)
+                        try:
+                            self._db.zrem(self._table_request, request_done_list)
+                        except Exception:
+                            for item in reversed(request_done_list):
+                                self._del_requests_deque.appendleft(item)
+                            raise
             finally:
                 self._is_adding_to_db = False

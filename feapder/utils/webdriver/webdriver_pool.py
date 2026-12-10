@@ -16,8 +16,9 @@ from feapder.utils.tools import Singleton
 from feapder.utils.webdriver.selenium_driver import SeleniumDriver
 
 
-@Singleton
-class WebDriverPool:
+class IsolatedWebDriverPool:
+    """Per-context non-singleton WebDriverPool for Runtime V2 isolation."""
+
     def __init__(
         self, pool_size=5, driver_cls=SeleniumDriver, thread_safe=False, **kwargs
     ):
@@ -113,3 +114,9 @@ class WebDriverPool:
             driver = self.queue.get()
             driver.quit()
             self.driver_count -= 1
+
+
+@Singleton
+class WebDriverPool(IsolatedWebDriverPool):
+    """Legacy process-wide singleton WebDriverPool."""
+    pass

@@ -42,7 +42,7 @@ from feapder.core.runtime import (
     RuntimeContext,
     RuntimeExecutor,
 )
-from feapder.core.serialization import ParserRegistry
+from feapder.core.serialization import ParserRegistry, callback as callback_decorator
 from feapder.db.mysqldb import MysqlDB
 from feapder.db.redisdb import RedisDB
 from feapder.pipelines import BasePipeline
@@ -467,7 +467,7 @@ def test_b3_sink_receipt_fencing_guard_and_child_outbox():
     )
     assert status == "recorded"
     assert business_ran == [True]
-    assert sql_events[:3] == ["INSERT", "SELECT", "INSERT"]
+    assert sql_events[:2] == ["SELECT", "INSERT"]
     assert fake_conn.commit.call_count == 1
 
     # Stale fence (token=2 < stored 3) rolls back and skips business_fn
@@ -586,6 +586,7 @@ def test_b3_runtime_executor_full_legacy_contracts():
             yield Request("https://example.com/render", callback="parse_render", render=True)
             yield Request("https://example.com/boom", callback="parse_boom")
 
+        @callback_decorator
         def parse_root(self, request, response):
             # Sync child executes inline before parent commits
             yield Request(
@@ -598,14 +599,17 @@ def test_b3_runtime_executor_full_legacy_contracts():
             yield _PreItem("dup_val")
             yield _RoutedItem("custom_sink_tag")
 
+        @callback_decorator
         def parse_sync(self, request, response):
             events.append("sync_executed")
             yield _PreItem("from_sync")
 
+        @callback_decorator
         def parse_render(self, request, response):
             events.append(f"rendered:{response.text}")
             return []
 
+        @callback_decorator
         def parse_boom(self, request, response):
             raise ValueError("intentional parse failure")
 
@@ -1176,6 +1180,7 @@ def test_b3_review_spider_v2_contracts_redisdb_close_kwargs_and_cli_sys_path(loc
         use_runtime_v2=True,
         queue_backend="memory",
         queue=q_mem,
+        run_id="pre",
         auto_start_requests=False,
         auto_stop_when_spider_done=True,
         begin_callback=lambda: cb_events.append("begin"),

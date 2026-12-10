@@ -7,7 +7,7 @@ Created on 2020/4/21 11:42 PM
 @author: Boris
 @email: boris_liu@foxmail.com
 """
-from queue import PriorityQueue
+from queue import Empty, PriorityQueue
 
 from feapder import setting
 
@@ -24,8 +24,10 @@ class MemoryDB:
         :return:
         """
         if ignore_max_size:
-            self.priority_queue._put(item)
-            self.priority_queue.unfinished_tasks += 1
+            with self.priority_queue.not_empty:
+                self.priority_queue._put(item)
+                self.priority_queue.unfinished_tasks += 1
+                self.priority_queue.not_empty.notify()
         else:
             self.priority_queue.put(item)
 
@@ -37,8 +39,8 @@ class MemoryDB:
         try:
             item = self.priority_queue.get(timeout=1)
             return item
-        except:
-            return
+        except Empty:
+            return None
 
     def empty(self):
         return self.priority_queue.empty()

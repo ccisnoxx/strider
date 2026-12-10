@@ -67,7 +67,7 @@ class ItemBuffer(threading.Thread):
     dedup = None
     __redis_db = None
 
-    def __init__(self, redis_key, task_table=None):
+    def __init__(self, redis_key, task_table=None, is_air_spider=None):
         if not hasattr(self, "_table_item"):
             super(ItemBuffer, self).__init__()
 
@@ -76,6 +76,11 @@ class ItemBuffer(threading.Thread):
             self._is_adding_to_db = False
             self._redis_key = redis_key
             self._task_table = task_table
+            self._is_air_spider = (
+                bool(is_air_spider)
+                if is_air_spider is not None
+                else (redis_key == "air_spider")
+            )
 
             self._items_queue = Queue(maxsize=setting.ITEM_MAX_CACHED_COUNT)
 
@@ -101,15 +106,17 @@ class ItemBuffer(threading.Thread):
             self._have_mysql_pipeline = MYSQL_PIPELINE_PATH in setting.ITEM_PIPELINES
             self._mysql_pipeline = None
 
-            if setting.ITEM_FILTER_ENABLE and not self.__class__.dedup:
+            self._redis_db = None
+
+            if setting.ITEM_FILTER_ENABLE and self.__class__.dedup is None:
                 if setting.ITEM_FILTER_SETTING.get(
                         "filter_type"
                 ) == Dedup.BloomFilter or setting.ITEM_FILTER_SETTING.get("name"):
-                    self.__class__.dedup = Dedup(
+                    self.dedup = Dedup(
                         to_md5=False, **setting.ITEM_FILTER_SETTING
                     )
                 else:
-                    self.__class__.dedup = Dedup(
+                    self.dedup = Dedup(
                         to_md5=False,
                         name=self._redis_key,
                         **setting.ITEM_FILTER_SETTING,
@@ -154,6 +161,15 @@ class ItemBuffer(threading.Thread):
         while len(mapping) > maxsize:
             mapping.popitem(last=False)
 
+    def _is_air_mode(self) -> bool:
+        return bool(
+            getattr(
+                self,
+                "_is_air_spider",
+                getattr(self, "_redis_key", None) == "air_spider",
+            )
+        )
+
     def _get_air_retry_batches(self):
         return self.__dict__.setdefault("_air_retry_batches", collections.deque())
 
@@ -162,10 +178,16 @@ class ItemBuffer(threading.Thread):
 
     @property
     def redis_db(self):
-        if self.__class__.__redis_db is None:
-            self.__class__.__redis_db = RedisDB()
-
-        return self.__class__.__redis_db
+        inst_db = self.__dict__.get("_redis_db")
+        if inst_db is not None:
+            return inst_db
+        # Honor explicit class-level test monkeypatches without mutating class state.
+        cls_override = self.__class__.__dict__.get("_ItemBuffer__redis_db")
+        if cls_override is not None:
+            return cls_override
+        inst_db = RedisDB()
+        self._redis_db = inst_db
+        return inst_db
 
     def load_pipelines(self):
         pipelines = []
@@ -218,19 +240,21 @@ class ItemBuffer(threading.Thread):
     def flush(self):
         with self._get_flush_lock():
             popped_raw = []
+            air_retries = self._get_air_retry_batches()
+            current_retry_batch = None
             try:
                 # 先处理 AirSpider 上一轮失败待重试批次
-                air_retries = self._get_air_retry_batches()
                 pending_air_count = len(air_retries)
                 for _ in range(pending_air_count):
-                    retry_batch = air_retries.popleft()
+                    current_retry_batch = air_retries.popleft()
                     self.__add_item_to_db(
-                        retry_batch["items"],
-                        retry_batch["update_items"],
-                        retry_batch["requests"],
-                        retry_batch["callbacks"],
-                        retry_batch["items_fingerprints"],
+                        list(current_retry_batch["items"]),
+                        list(current_retry_batch["update_items"]),
+                        list(current_retry_batch["requests"]),
+                        list(current_retry_batch["callbacks"]),
+                        list(current_retry_batch["items_fingerprints"]),
                     )
+                    current_retry_batch = None
 
                 items = []
                 update_items = []
@@ -283,6 +307,8 @@ class ItemBuffer(threading.Thread):
 
             except Exception as e:
                 log.exception(e)
+                if current_retry_batch is not None:
+                    air_retries.appendleft(current_retry_batch)
                 # 意外异常时尽量将尚未派发的数据回退队列，避免静默丢失
                 for raw_item in popped_raw:
                     try:
@@ -304,10 +330,10 @@ class ItemBuffer(threading.Thread):
         @param items_fingerprints:
         @return: 返回去重后的items, items_fingerprints
         """
-        if not items:
+        if not items or self.dedup is None:
             return items, items_fingerprints
 
-        is_exists = self.__class__.dedup.get(items_fingerprints)
+        is_exists = self.dedup.get(items_fingerprints)
         is_exists = is_exists if isinstance(is_exists, list) else [is_exists]
 
         dedup_items = []
@@ -567,9 +593,9 @@ class ItemBuffer(threading.Thread):
                     self.redis_db.zrem(self._table_request, requests)
 
                 # 去重入库
-                if setting.ITEM_FILTER_ENABLE:
+                if setting.ITEM_FILTER_ENABLE and self.dedup is not None:
                     if items_fingerprints:
-                        self.__class__.dedup.add(items_fingerprints, skip_check=True)
+                        self.dedup.add(items_fingerprints, skip_check=True)
 
                 # 成功后同步/复位兼容计数
                 self.export_retry_times = max(retry_counts.values(), default=0)
@@ -585,7 +611,7 @@ class ItemBuffer(threading.Thread):
                 effective_retries = max(current_batch_retries, legacy_forced_retry)
 
                 if effective_retries > setting.EXPORT_DATA_MAX_RETRY_TIMES:
-                    if self._redis_key != "air_spider":
+                    if not self._is_air_mode():
                         # 失败的item记录到redis（严格使用 JSON 序列化，自动兼容 datetime/Decimal/bytes）
                         self.redis_db.sadd(
                             self._table_failed_items,
@@ -635,7 +661,7 @@ class ItemBuffer(threading.Thread):
                     if setting.ITEM_FILTER_ENABLE:
                         tip.append("数据不入去重库")
 
-                    if self._redis_key != "air_spider":
+                    if not self._is_air_mode():
                         tip.append("将自动重试")
                     else:
                         tip.append("AirSpider 将在内存中自动重试")
@@ -674,16 +700,19 @@ class ItemBuffer(threading.Thread):
                     self.export_retry_times = max(retry_counts.values(), default=0)
 
                 if self.export_falied_times > setting.EXPORT_DATA_MAX_FAILED_TIMES:
-                    # 报警
+                    # 报警（不让告警异常触发上层 flush 将已入队重试批次重复回滚）
                     msg = "《{}》爬虫导出数据失败，失败次数：{}，请检查爬虫是否正常".format(
                         self._redis_key, self.export_falied_times
                     )
                     log.error(msg)
-                    tools.send_msg(
-                        msg=msg,
-                        level="error",
-                        message_prefix="《%s》爬虫导出数据失败" % (self._redis_key),
-                    )
+                    try:
+                        tools.send_msg(
+                            msg=msg,
+                            level="error",
+                            message_prefix="《%s》爬虫导出数据失败" % (self._redis_key),
+                        )
+                    except Exception as alert_exc:
+                        log.warning("ItemBuffer alert dispatch failed: %s", alert_exc)
         finally:
             self._is_adding_to_db = False
 

@@ -13,40 +13,60 @@ import feapder.utils.tools as tools
 from feapder.network.downloader.base import RenderDownloader
 from feapder.network.response import Response
 from feapder.utils.webdriver import WebDriverPool, SeleniumDriver
+from feapder.utils.webdriver.webdriver_pool import IsolatedWebDriverPool
 
 
 class SeleniumDownloader(RenderDownloader):
     webdriver_pool: WebDriverPool = None
 
+    def __init__(self, config: dict = None, *, use_global_setting: bool = True):
+        self._use_global_setting = bool(use_global_setting)
+        self._config = dict(config or {})
+        self._inst_pool = None
+
+    def _effective_config(self) -> dict:
+        if self._use_global_setting:
+            merged = dict(getattr(setting, "WEBDRIVER", {}) or {})
+            merged.update(self._config)
+            return merged
+        return self._config
+
     @property
     def _webdriver_pool(self):
+        if not self._use_global_setting:
+            if self._inst_pool is None:
+                self._inst_pool = IsolatedWebDriverPool(
+                    **self._effective_config(), driver_cls=SeleniumDriver
+                )
+            return self._inst_pool
         if not self.__class__.webdriver_pool:
             self.__class__.webdriver_pool = WebDriverPool(
-                **setting.WEBDRIVER, driver=SeleniumDriver
+                **self._effective_config(), driver_cls=SeleniumDriver
             )
 
         return self.__class__.webdriver_pool
 
     def download(self, request) -> Response:
+        cfg = self._effective_config()
         # 代理优先级 自定义 > 配置文件 > 随机
         if request.custom_proxies:
             proxy = request.get_proxy()
-        elif setting.WEBDRIVER.get("proxy"):
-            proxy = setting.WEBDRIVER.get("proxy")
+        elif cfg.get("proxy"):
+            proxy = cfg.get("proxy")
         else:
             proxy = request.get_proxy()
 
         # user_agent优先级 自定义 > 配置文件 > 随机
         if request.custom_ua:
             user_agent = request.get_user_agent()
-        elif setting.WEBDRIVER.get("user_agent"):
-            user_agent = setting.WEBDRIVER.get("user_agent")
+        elif cfg.get("user_agent"):
+            user_agent = cfg.get("user_agent")
         else:
             user_agent = request.get_user_agent()
 
         cookies = request.get_cookies()
         url = request.url
-        render_time = request.render_time or setting.WEBDRIVER.get("render_time")
+        render_time = request.render_time or cfg.get("render_time")
         if request.get_params():
             url = tools.joint_url(url, request.get_params())
 
@@ -99,4 +119,10 @@ class SeleniumDownloader(RenderDownloader):
         """
         关闭所有浏览器
         """
-        self._webdriver_pool.close()
+        pool = (
+            self._inst_pool
+            if not self._use_global_setting
+            else self.__class__.webdriver_pool
+        )
+        if pool is not None:
+            pool.close()
