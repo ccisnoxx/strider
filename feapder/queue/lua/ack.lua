@@ -1,11 +1,13 @@
 -- Atomically acknowledge a completed task only if lease_token matches.
--- KEYS: [1] processing, [2] lease, [3] payload, [4] meta
+-- Cleans processing, lease, payload, meta, and per-task commit progress.
+-- KEYS: [1] processing, [2] lease, [3] payload, [4] meta, [5] progress
 -- ARGV: [1] request_id, [2] lease_token
 
 local processing_key = KEYS[1]
 local lease_key = KEYS[2]
 local payload_key = KEYS[3]
 local meta_key = KEYS[4]
+local progress_key = KEYS[5]
 
 local request_id = ARGV[1]
 local supplied_token = ARGV[2]
@@ -24,5 +26,8 @@ redis.call("ZREM", processing_key, request_id)
 redis.call("HDEL", lease_key, request_id)
 redis.call("HDEL", payload_key, request_id)
 redis.call("HDEL", meta_key, request_id)
+if progress_key then
+    redis.call("HDEL", progress_key, request_id)
+end
 
 return 1

@@ -1,6 +1,11 @@
--- Atomically promote due delayed tasks and claim up to N ready tasks with unique lease tokens.
--- KEYS: [1] ready, [2] delayed, [3] processing, [4] payload, [5] lease, [6] meta
--- ARGV: [1] worker_id, [2] now, [3] lease_seconds, [4] count, [5] token_prefix
+-- Atomically promote due delayed tasks and claim up to N ready tasks with unique lease tokens
+-- and monotonically increasing fencing tokens using Redis server TIME.
+-- KEYS: [1] ready, [2] delayed, [3] processing, [4] payload, [5] lease, [6] meta, [7] fence
+-- ARGV: [1] worker_id, [2] lease_seconds, [3] count, [4] token_prefix
+
+if redis.replicate_commands then
+    pcall(redis.replicate_commands)
+end
 
 local ready_key = KEYS[1]
 local delayed_key = KEYS[2]
@@ -8,16 +13,19 @@ local processing_key = KEYS[3]
 local payload_key = KEYS[4]
 local lease_key = KEYS[5]
 local meta_key = KEYS[6]
+local fence_key = KEYS[7]
 
 local worker_id = ARGV[1]
-local now = tonumber(ARGV[2])
-local lease_seconds = tonumber(ARGV[3])
-local count = tonumber(ARGV[4]) or 1
-local token_prefix = ARGV[5]
+local lease_seconds = tonumber(ARGV[2]) or 60
+local count = tonumber(ARGV[3]) or 1
+local token_prefix = ARGV[4]
 
 if count <= 0 then
     return {}
 end
+
+local t = redis.call("TIME")
+local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
 
 -- Step 1: Promote due delayed tasks into ready preserving their original priority
 local promote_limit = count * 4
@@ -57,6 +65,7 @@ for idx, req_id in ipairs(claimed_ids) do
         local attempts = (tonumber(meta_obj.attempts) or 0) + 1
         meta_obj.attempts = attempts
         local priority = tonumber(meta_obj.priority) or 300
+        local fencing_token = tonumber(redis.call("INCR", fence_key))
 
         local lease_token = token_prefix .. ":" .. tostring(idx) .. ":" .. tostring(attempts)
         local attempt_id = req_id .. ":attempt_" .. tostring(attempts)
@@ -67,6 +76,7 @@ for idx, req_id in ipairs(claimed_ids) do
             lease_token = lease_token,
             attempt_id = attempt_id,
             attempt = attempts,
+            fencing_token = fencing_token,
             lease_expires_at = lease_expires_at,
             priority = priority
         }

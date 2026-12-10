@@ -3,8 +3,7 @@
 
 import json
 from pathlib import Path
-import time
-from typing import Any, Callable, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 import uuid
 
 import redis
@@ -14,6 +13,8 @@ from feapder.queue.base import (
     Lease,
     QueueBackend,
     QueueConnectionError,
+    QueueFullError,
+    QueueGovernanceConfig,
     QueueStats,
 )
 
@@ -50,15 +51,22 @@ class RedisLeaseQueue(QueueBackend):
         password: Optional[str] = None,
         socket_timeout: float = 5.0,
         socket_connect_timeout: float = 5.0,
-        clock: Callable[[], float] = time.time,
+        clock: Optional[Callable[[], float]] = None,
+        governance: Optional[QueueGovernanceConfig] = None,
     ):
+        """
+        Note: All lease timestamps and delayed schedules are computed strictly using
+        Redis server TIME inside Lua scripts (the optional `clock` parameter is
+        retained only for signature compatibility and is not used for Redis timing).
+        """
         if not queue_id or "{" in queue_id or "}" in queue_id:
             raise ValueError(
                 f"Invalid queue_id {queue_id!r}: must be non-empty and must not contain '{{' or '}}'"
             )
 
         self.queue_id = queue_id
-        self._clock = clock
+        self.governance = governance or QueueGovernanceConfig()
+        self._deprecated_clock = clock
         self._owns_client = redis_client is None
 
         if redis_client is not None:
@@ -90,6 +98,8 @@ class RedisLeaseQueue(QueueBackend):
         self.key_lease = f"{prefix}:lease"
         self.key_meta = f"{prefix}:meta"
         self.key_dead = f"{prefix}:dead"
+        self.key_fence = f"{prefix}:fence"
+        self.key_progress = f"{prefix}:progress"
 
         self._script_enqueue = self._redis.register_script(_load_lua("enqueue.lua"))
         self._script_claim = self._redis.register_script(_load_lua("claim.lua"))
@@ -98,6 +108,12 @@ class RedisLeaseQueue(QueueBackend):
         self._script_nack = self._redis.register_script(_load_lua("nack.lua"))
         self._script_reap = self._redis.register_script(_load_lua("reap.lua"))
         self._script_stats = self._redis.register_script(_load_lua("stats.lua"))
+        self._script_update_progress = self._redis.register_script(
+            _load_lua("update_progress.lua")
+        )
+        self._script_dead_letter_admin = self._redis.register_script(
+            _load_lua("dead_letter_admin.lua")
+        )
 
     def _call_redis(self, fn, *args, **kwargs):
         try:
@@ -121,21 +137,33 @@ class RedisLeaseQueue(QueueBackend):
         delay_seconds: float = 0.0,
         max_retries: int = 3,
     ) -> bool:
-        now = self._clock()
-        available_at = now + max(0.0, float(delay_seconds))
+        self._validate_payload_size(payload_json)
+        validated_delay = self._validate_delay_seconds(delay_seconds)
+        max_q = int(self.governance.max_queue_size or 0)
         res = self._call_redis(
             self._script_enqueue,
-            keys=[self.key_ready, self.key_delayed, self.key_payload, self.key_meta],
+            keys=[
+                self.key_ready,
+                self.key_delayed,
+                self.key_payload,
+                self.key_meta,
+                self.key_processing,
+            ],
             args=[
                 request_id,
                 payload_json,
                 int(priority),
-                available_at,
-                now,
+                validated_delay,
                 int(max_retries),
+                max_q,
             ],
         )
-        return int(res) == 1
+        code = int(res)
+        if code == -1:
+            raise QueueFullError(
+                f"Redis queue {self.queue_id!r} backlog reached max_queue_size={max_q}"
+            )
+        return code == 1
 
     def claim(
         self,
@@ -146,7 +174,6 @@ class RedisLeaseQueue(QueueBackend):
     ) -> List[Lease]:
         if count <= 0:
             return []
-        now = self._clock()
         token_prefix = uuid.uuid4().hex
         raw_items = self._call_redis(
             self._script_claim,
@@ -157,8 +184,9 @@ class RedisLeaseQueue(QueueBackend):
                 self.key_payload,
                 self.key_lease,
                 self.key_meta,
+                self.key_fence,
             ],
-            args=[worker_id, now, float(lease_seconds), int(count), token_prefix],
+            args=[worker_id, float(lease_seconds), int(count), token_prefix],
         )
         leases: List[Lease] = []
         for entry in raw_items or []:
@@ -175,6 +203,7 @@ class RedisLeaseQueue(QueueBackend):
                     lease_expires_at=float(lease_data["lease_expires_at"]),
                     priority=int(lease_data["priority"]),
                     payload=payload_json,
+                    fencing_token=int(lease_data.get("fencing_token", 0)),
                 )
             )
         return leases
@@ -186,18 +215,23 @@ class RedisLeaseQueue(QueueBackend):
         *,
         lease_seconds: float = 60.0,
     ) -> bool:
-        now = self._clock()
         res = self._call_redis(
             self._script_renew,
             keys=[self.key_processing, self.key_lease],
-            args=[request_id, lease_token, now, float(lease_seconds)],
+            args=[request_id, lease_token, float(lease_seconds)],
         )
         return int(res) == 1
 
     def ack(self, request_id: str, lease_token: str) -> bool:
         res = self._call_redis(
             self._script_ack,
-            keys=[self.key_processing, self.key_lease, self.key_payload, self.key_meta],
+            keys=[
+                self.key_processing,
+                self.key_lease,
+                self.key_payload,
+                self.key_meta,
+                self.key_progress,
+            ],
             args=[request_id, lease_token],
         )
         return int(res) == 1
@@ -211,7 +245,8 @@ class RedisLeaseQueue(QueueBackend):
         error: str = "",
         force_dead: bool = False,
     ) -> int:
-        now = self._clock()
+        validated_delay = self._validate_delay_seconds(delay_seconds)
+        safe_error = self._truncate_error(error)
         res = self._call_redis(
             self._script_nack,
             keys=[
@@ -225,9 +260,8 @@ class RedisLeaseQueue(QueueBackend):
             args=[
                 request_id,
                 lease_token,
-                now,
-                max(0.0, float(delay_seconds)),
-                str(error or ""),
+                validated_delay,
+                safe_error,
                 "1" if force_dead else "0",
             ],
         )
@@ -241,7 +275,6 @@ class RedisLeaseQueue(QueueBackend):
     ) -> Tuple[int, int]:
         if int(limit) <= 0:
             return 0, 0
-        now = self._clock()
         res = self._call_redis(
             self._script_reap,
             keys=[
@@ -252,7 +285,7 @@ class RedisLeaseQueue(QueueBackend):
                 self.key_meta,
                 self.key_dead,
             ],
-            args=[now, max(0.0, float(retry_delay_seconds)), int(limit)],
+            args=[max(0.0, float(retry_delay_seconds)), int(limit)],
         )
         return int(res[0]), int(res[1])
 
@@ -291,6 +324,122 @@ class RedisLeaseQueue(QueueBackend):
                 )
             )
         return entries
+
+    def get_task_progress(self, request_id: str) -> Dict[str, List[str]]:
+        raw = self._call_redis(self._redis.hget, self.key_progress, request_id)
+        if not raw:
+            return {"children": [], "pipelines": []}
+        parsed = json.loads(_to_str(raw))
+        children = parsed.get("children")
+        pipelines = parsed.get("pipelines")
+        return {
+            "children": list(children) if isinstance(children, list) else [],
+            "pipelines": list(pipelines) if isinstance(pipelines, list) else [],
+        }
+
+    def record_child_enqueued(
+        self,
+        parent_request_id: str,
+        child_request_id: str,
+        *,
+        lease_token: Optional[str] = None,
+    ) -> bool:
+        res = self._call_redis(
+            self._script_update_progress,
+            keys=[self.key_lease, self.key_progress],
+            args=[
+                parent_request_id,
+                lease_token or "",
+                "children",
+                child_request_id,
+            ],
+        )
+        return int(res) == 1
+
+    def record_pipeline_committed(
+        self,
+        request_id: str,
+        pipeline_id: str,
+        *,
+        lease_token: Optional[str] = None,
+    ) -> bool:
+        res = self._call_redis(
+            self._script_update_progress,
+            keys=[self.key_lease, self.key_progress],
+            args=[request_id, lease_token or "", "pipelines", pipeline_id],
+        )
+        return int(res) == 1
+
+    def replay_dead_letter(
+        self,
+        request_id: str,
+        *,
+        reset_attempts: bool = True,
+        delay_seconds: float = 0.0,
+    ) -> bool:
+        delay = self._validate_delay_seconds(delay_seconds)
+        res = self._call_redis(
+            self._script_dead_letter_admin,
+            keys=[
+                self.key_ready,
+                self.key_delayed,
+                self.key_payload,
+                self.key_meta,
+                self.key_dead,
+                self.key_progress,
+            ],
+            args=[
+                "replay",
+                request_id,
+                "1" if reset_attempts else "0",
+                delay,
+            ],
+        )
+        return int(res) == 1
+
+    def delete_dead_letter(self, request_id: str) -> bool:
+        res = self._call_redis(
+            self._script_dead_letter_admin,
+            keys=[
+                self.key_ready,
+                self.key_delayed,
+                self.key_payload,
+                self.key_meta,
+                self.key_dead,
+                self.key_progress,
+            ],
+            args=["delete", request_id, "0", 0.0],
+        )
+        return int(res) == 1
+
+    def purge_expired_dead_letters(
+        self,
+        max_age_seconds: Optional[float] = None,
+        *,
+        limit: int = 500,
+    ) -> int:
+        if int(limit) <= 0:
+            return 0
+        ttl = (
+            max_age_seconds
+            if max_age_seconds is not None
+            else self.governance.dead_letter_ttl_seconds
+        )
+        if ttl is None:
+            return 0
+        res = self._call_redis(
+            self._script_dead_letter_admin,
+            keys=[
+                self.key_ready,
+                self.key_delayed,
+                self.key_payload,
+                self.key_meta,
+                self.key_dead,
+                self.key_progress,
+            ],
+            args=["purge_expired", max(0.0, float(ttl)), int(limit)],
+        )
+        return int(res)
 
     def close(self) -> None:
         if self._owns_client and self._redis is not None:

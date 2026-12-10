@@ -91,9 +91,15 @@ class FakeClock:
         self.now += seconds
 
 
+class _RealRedisClock:
+    """Waiter using real wall time because RedisLeaseQueue uses authoritative Redis TIME."""
+
+    def advance(self, seconds: float) -> None:
+        time.sleep(seconds)
+
+
 @pytest.fixture(params=["redis", "memory"])
 def queue_backend(request, redis_instance):
-    clock = FakeClock()
     if request.param == "redis":
         port, client = redis_instance
         client.flushdb()
@@ -101,13 +107,13 @@ def queue_backend(request, redis_instance):
             queue_id="product_spider",
             host="127.0.0.1",
             port=port,
-            clock=clock,
         )
         try:
-            yield q, clock
+            yield q, _RealRedisClock()
         finally:
             q.close()
     else:
+        clock = FakeClock()
         yield InMemoryLeaseQueue(clock=clock), clock
 
 
@@ -123,6 +129,8 @@ def test_redis_cluster_single_hash_tag_keys(redis_instance):
             q.key_lease,
             q.key_meta,
             q.key_dead,
+            q.key_fence,
+            q.key_progress,
         ]
         assert all("{product_spider}" in key for key in all_keys)
     finally:
@@ -158,38 +166,40 @@ def test_renew_prevents_reap_and_stale_ack_is_rejected(queue_backend):
     q, clock = queue_backend
     q.enqueue("req_long", '{"url":"https://example.com/slow"}', priority=50, max_retries=3)
 
-    # Worker A claims task with 30s lease
-    leases_a = q.claim("worker_A", lease_seconds=30.0, count=1)
+    # Worker A claims task with 0.35s lease
+    leases_a = q.claim("worker_A", lease_seconds=0.35, count=1)
     assert len(leases_a) == 1
     lease_a = leases_a[0]
     assert lease_a.attempt == 1
+    assert lease_a.fencing_token >= 1
 
-    # At t+20s Worker A renews for another 30s (expires at t+50s)
-    clock.advance(20.0)
-    assert q.renew(lease_a.request_id, lease_a.lease_token, lease_seconds=30.0) is True
+    # At t+0.20s Worker A renews for another 0.35s (expires at t+0.55s)
+    clock.advance(0.20)
+    assert q.renew(lease_a.request_id, lease_a.lease_token, lease_seconds=0.35) is True
 
-    # At t+35s (past original t+30s expiry), reaper MUST NOT reclaim renewed task
-    clock.advance(15.0)
+    # At t+0.40s (past original t+0.35s expiry), reaper MUST NOT reclaim renewed task
+    clock.advance(0.20)
     assert q.reap_expired() == (0, 0)
     assert q.stats().processing == 1
 
-    # Now Worker A hangs past t+50s -> reaper reclaims task at t+55s
-    clock.advance(20.0)
+    # Now Worker A hangs past t+0.55s -> reaper reclaims task at t+0.62s
+    clock.advance(0.22)
     assert q.reap_expired() == (1, 0)
     assert q.stats().ready == 1
     assert q.stats().processing == 0
 
-    # Worker B reclaims task with a NEW lease_token and attempt=2, preserving priority=50
-    leases_b = q.claim("worker_B", lease_seconds=30.0, count=1)
+    # Worker B reclaims task with a NEW lease_token, attempt=2, higher fencing_token, priority=50
+    leases_b = q.claim("worker_B", lease_seconds=0.35, count=1)
     assert len(leases_b) == 1
     lease_b = leases_b[0]
     assert lease_b.attempt == 2
     assert lease_b.priority == 50
     assert lease_b.lease_token != lease_a.lease_token
+    assert lease_b.fencing_token > lease_a.fencing_token
 
     # Stale Worker A calls ack / renew / nack with token-A -> ALL MUST FAIL
     assert q.ack(lease_a.request_id, lease_a.lease_token) is False
-    assert q.renew(lease_a.request_id, lease_a.lease_token, lease_seconds=30.0) is False
+    assert q.renew(lease_a.request_id, lease_a.lease_token, lease_seconds=0.35) is False
     assert q.nack(lease_a.request_id, lease_a.lease_token, error="stale") == 0
 
     # Worker B's lease and payload remain intact and Worker B acks cleanly
@@ -204,22 +214,22 @@ def test_nack_delayed_priority_and_dead_letter_after_max_retries(queue_backend):
     q.enqueue("req_high", '{"p":10}', priority=10, max_retries=1)
 
     # Priority 10 claimed before 300
-    first = q.claim("w1", lease_seconds=30.0, count=1)[0]
+    first = q.claim("w1", lease_seconds=5.0, count=1)[0]
     assert first.request_id == "req_high"
     assert first.attempt == 1
 
-    # Nack with 10s delay -> enters DELAYED (not claimable yet)
-    assert q.nack("req_high", first.lease_token, delay_seconds=10.0, error="503") == 1
+    # Nack with 0.25s delay -> enters DELAYED (not claimable yet)
+    assert q.nack("req_high", first.lease_token, delay_seconds=0.25, error="503") == 1
     assert q.stats().delayed == 1
 
-    # Advance 11s -> promoted back to READY with original priority 10 (beats req_low=300)
-    clock.advance(11.0)
-    second = q.claim("w2", lease_seconds=30.0, count=1)[0]
+    # Advance 0.30s -> promoted back to READY with original priority 10 (beats req_low=300)
+    clock.advance(0.30)
+    second = q.claim("w2", lease_seconds=5.0, count=1)[0]
     assert second.request_id == "req_high"
     assert second.attempt == 2  # exceeds max_retries=1 on next failure
 
     # Second failure exceeds max_retries -> moves to DEAD letter queue
-    assert q.nack("req_high", second.lease_token, delay_seconds=5.0, error="still 503") == 2
+    assert q.nack("req_high", second.lease_token, delay_seconds=0.25, error="still 503") == 2
     assert q.stats().dead == 1
     dead = q.get_dead_letters()
     assert len(dead) == 1
@@ -227,6 +237,22 @@ def test_nack_delayed_priority_and_dead_letter_after_max_retries(queue_backend):
     assert dead[0].attempts == 2
     assert dead[0].last_error == "still 503"
     assert dead[0].payload == '{"p":10}'
+
+    # Replay dead letter preserves request_id, resets attempts, and allows completion
+    assert q.replay_dead_letter("req_high", reset_attempts=True) is True
+    assert q.stats().dead == 0
+    replayed = q.claim("w3", lease_seconds=5.0, count=1)[0]
+    assert replayed.request_id == "req_high"
+    assert replayed.attempt == 1
+    assert q.ack(replayed.request_id, replayed.lease_token) is True
+
+    # Delete dead letter frees payload/meta so same request_id can be enqueued cleanly
+    low = q.claim("w4", lease_seconds=5.0, count=1)[0]
+    assert q.nack(low.request_id, low.lease_token, force_dead=True, error="fatal") == 2
+    assert q.enqueue("req_low", '{"p":300}', priority=300) is False  # still in dead
+    assert q.delete_dead_letter("req_low") is True
+    assert q.stats().dead == 0
+    assert q.enqueue("req_low", '{"p":300}', priority=300) is True
 
 
 def test_new_worker_startup_never_affects_in_flight_tasks(redis_instance):
@@ -337,6 +363,47 @@ def test_enqueue_and_claim_requests_with_schema_v2(redis_instance):
         assert restored_req.callback == "parse_item"
         assert restored_req.client_profile == "chrome152"
         assert restored_req.item_id == 77
+        assert req.request_id == req_id
         assert q.ack(lease.request_id, lease.lease_token) is True
     finally:
         q.close()
+
+
+def test_redis_queue_ignores_worker_clock_skew_and_tracks_progress(redis_instance):
+    port, client = redis_instance
+    client.flushdb()
+
+    # Worker A has clock -60s slow, Worker B has clock +60s fast; Redis server TIME must win
+    q_a = RedisLeaseQueue(
+        "clock_skew_test",
+        host="127.0.0.1",
+        port=port,
+        clock=lambda: time.time() - 60.0,
+    )
+    q_b = RedisLeaseQueue(
+        "clock_skew_test",
+        host="127.0.0.1",
+        port=port,
+        clock=lambda: time.time() + 60.0,
+    )
+    try:
+        assert q_a.enqueue("req_skew", '{"k":1}', delay_seconds=0.0) is True
+        lease = q_a.claim("worker_A", lease_seconds=0.5, count=1)[0]
+        assert lease.fencing_token == 1
+
+        # Even though Worker B thinks it is +60s ahead, Redis TIME says lease is NOT expired
+        assert q_b.reap_expired() == (0, 0)
+        assert q_a.stats().processing == 1
+
+        # Progress recording respects lease_token and cleans up on ack
+        assert q_a.record_child_enqueued("req_skew", "child_1", lease_token="wrong") is False
+        assert q_a.record_child_enqueued("req_skew", "child_1", lease_token=lease.lease_token) is True
+        assert q_a.record_pipeline_committed("req_skew", "pipe_0", lease_token=lease.lease_token) is True
+        prog = q_a.get_task_progress("req_skew")
+        assert prog == {"children": ["child_1"], "pipelines": ["pipe_0"]}
+
+        assert q_a.ack("req_skew", lease.lease_token) is True
+        assert q_a.get_task_progress("req_skew") == {"children": [], "pipelines": []}
+    finally:
+        q_a.close()
+        q_b.close()

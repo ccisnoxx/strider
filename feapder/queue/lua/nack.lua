@@ -1,8 +1,12 @@
--- Atomically negative-acknowledge a task only if lease_token matches.
+-- Atomically negative-acknowledge a task only if lease_token matches, using Redis server TIME.
 -- Transitions LEASED -> DELAYED/READY (returns 1) or DEAD if retries exhausted / force_dead (returns 2).
 -- Returns 0 if lease_token is missing or stale.
 -- KEYS: [1] ready, [2] delayed, [3] processing, [4] lease, [5] meta, [6] dead
--- ARGV: [1] request_id, [2] lease_token, [3] now, [4] delay_seconds, [5] error_msg, [6] force_dead
+-- ARGV: [1] request_id, [2] lease_token, [3] delay_seconds, [4] error_msg, [5] force_dead
+
+if redis.replicate_commands then
+    pcall(redis.replicate_commands)
+end
 
 local ready_key = KEYS[1]
 local delayed_key = KEYS[2]
@@ -13,10 +17,9 @@ local dead_key = KEYS[6]
 
 local request_id = ARGV[1]
 local supplied_token = ARGV[2]
-local now = tonumber(ARGV[3])
-local delay_seconds = tonumber(ARGV[4]) or 0
-local error_msg = ARGV[5] or ""
-local force_dead = ARGV[6] == "1"
+local delay_seconds = tonumber(ARGV[3]) or 0
+local error_msg = ARGV[4] or ""
+local force_dead = ARGV[5] == "1"
 
 local lease_raw = redis.call("HGET", lease_key, request_id)
 if not lease_raw then
@@ -27,6 +30,9 @@ local lease_obj = cjson.decode(lease_raw)
 if lease_obj.lease_token ~= supplied_token then
     return 0
 end
+
+local t = redis.call("TIME")
+local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
 
 redis.call("ZREM", processing_key, request_id)
 redis.call("HDEL", lease_key, request_id)

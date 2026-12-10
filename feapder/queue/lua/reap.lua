@@ -1,7 +1,11 @@
--- Atomically reap expired leases (processing score <= now) to delayed/ready or dead letter.
+-- Atomically reap expired leases (processing score <= Redis server TIME) to delayed/ready or dead letter.
 -- Clears lease metadata so stale workers' ack/renew/nack calls are guaranteed to fail.
 -- KEYS: [1] ready, [2] delayed, [3] processing, [4] lease, [5] meta, [6] dead
--- ARGV: [1] now, [2] retry_delay_seconds, [3] limit
+-- ARGV: [1] retry_delay_seconds, [2] limit
+
+if redis.replicate_commands then
+    pcall(redis.replicate_commands)
+end
 
 local ready_key = KEYS[1]
 local delayed_key = KEYS[2]
@@ -10,9 +14,11 @@ local lease_key = KEYS[4]
 local meta_key = KEYS[5]
 local dead_key = KEYS[6]
 
-local now = tonumber(ARGV[1])
-local retry_delay = tonumber(ARGV[2]) or 0
-local limit = tonumber(ARGV[3]) or 100
+local retry_delay = tonumber(ARGV[1]) or 0
+local limit = tonumber(ARGV[2]) or 100
+
+local t = redis.call("TIME")
+local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
 
 local expired_ids = redis.call("ZRANGEBYSCORE", processing_key, "-inf", now, "LIMIT", 0, limit)
 local requeued = 0
