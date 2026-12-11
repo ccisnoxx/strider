@@ -167,6 +167,7 @@ CURL_CFFI = dict(
     ja3=None,
     akamai=None,
     extra_fp=None,
+    allow_redirects=True,
     max_redirects=30,
     proxies=None,
     proxy=None,

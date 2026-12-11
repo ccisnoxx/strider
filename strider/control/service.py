@@ -8,6 +8,8 @@ import uuid
 from strider.control.models import RunCommand, RunRecord, RunStatus
 from strider.control.store import (
     QuotaExceededError,  # noqa: F401
+    RedisCommandQueue,
+    RedisRunStore,
     RunAlreadyExistsError,  # noqa: F401
     RunCommandQueue,
     RunStore,
@@ -69,14 +71,32 @@ class RunService:
             parameters=safe_params,
             created_at=self.store.server_time(),
         )
-        self.store.create_run_record(record, max_active_runs=self.max_active_runs)
-
         start_cmd = RunCommand(
             run_id=record.run_id,
             action="start",
             command_id=f"cmd_start_{record.run_id}",
             max_attempts=self.command_max_attempts,
         )
+
+        # Single-slot atomic Lua fast path when RunStore and CommandQueue share the same
+        # Redis client & namespace hash tag (zero crash window between record and start command).
+        if (
+            isinstance(self.store, RedisRunStore)
+            and isinstance(self.command_queue, RedisCommandQueue)
+            and self.store.redis_client is self.command_queue.redis_client
+            and self.store.namespace == self.command_queue.namespace
+            and type(self.command_queue).publish is RedisCommandQueue.publish
+            and "publish" not in self.command_queue.__dict__
+        ):
+            self.store.create_run_and_publish_start(
+                record,
+                start_cmd,
+                self.command_queue,
+                max_active_runs=self.max_active_runs,
+            )
+            return record
+
+        self.store.create_run_record(record, max_active_runs=self.max_active_runs)
         try:
             self.command_queue.publish(start_cmd)
         except Exception as exc:

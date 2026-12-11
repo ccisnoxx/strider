@@ -361,6 +361,8 @@ class FakeMysqlCursor:
                         r["done_count"],
                         r["fail_count"],
                         r["create_time"],
+                        r.get("batch_epoch", r["id"]),
+                        r.get("opening_stage", "ready"),
                     )
                 ]
             return len(self._rows)
@@ -368,16 +370,28 @@ class FakeMysqlCursor:
         if upper.startswith("INSERT INTO `SHARED_BATCHES`"):
             self.db.last_batch_id += 1
             self.lastrowid = self.db.last_batch_id
+            idx = 0
+            bname = ""
             if "`batch_name`" in sql:
-                bname, bdate, interval_val, unit = params
-            else:
-                bname = ""
-                bdate, interval_val, unit = params
+                bname = params[idx]
+                idx += 1
+            bdate = params[idx]
+            idx += 1
+            bepoch = self.lastrowid
+            if "`batch_epoch`" in sql:
+                bepoch = params[idx]
+                idx += 1
+            bstage = "ready"
+            if "`opening_stage`" in sql:
+                bstage = params[idx]
+                idx += 1
             self.db.batch_rows.append(
                 {
                     "id": self.lastrowid,
                     "batch_name": bname,
                     "batch_date": bdate,
+                    "batch_epoch": bepoch,
+                    "opening_stage": bstage,
                     "is_done": 0,
                     "total_count": 0,
                     "done_count": 0,
@@ -388,6 +402,16 @@ class FakeMysqlCursor:
             return 1
 
         if upper.startswith("UPDATE `SHARED_BATCHES`"):
+            if "SET `opening_stage` = %s" in sql:
+                stage = params[0]
+                bid = params[1]
+                bname = params[2] if len(params) > 2 else None
+                affected = 0
+                for r in self.db.batch_rows:
+                    if r["id"] == bid and (bname is None or r["batch_name"] == bname):
+                        r["opening_stage"] = stage
+                        affected += 1
+                return affected
             is_close = "`is_done` = 1" in sql
             if "`batch_name` = %s" in sql:
                 tot, done, fail, bid, bname = params
@@ -396,7 +420,11 @@ class FakeMysqlCursor:
                 bname = None
             affected = 0
             for r in self.db.batch_rows:
-                if r["id"] == bid and (bname is None or r["batch_name"] == bname):
+                if (
+                    r["id"] == bid
+                    and (bname is None or r["batch_name"] == bname)
+                    and (not r["is_done"] or "`is_done` = 0" not in sql)
+                ):
                     r["total_count"] = tot
                     r["done_count"] = done
                     r["fail_count"] = fail

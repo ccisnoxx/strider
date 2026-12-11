@@ -233,6 +233,23 @@ def compute_chunk_digest(
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:24]
 
 
+def _canonical_payload_digest(raw_payload: Any) -> str:
+    """Hash a serialized JSON payload canonically so dict key order never drifts across processes."""
+    raw_str = str(raw_payload)
+    try:
+        parsed = json.loads(raw_str)
+    except Exception:
+        return hashlib.sha256(raw_str.encode("utf-8")).hexdigest()
+    canonical = json.dumps(
+        parsed,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def compute_children_digest(
     child_entries: List[Dict[str, Any]],
     *,
@@ -247,9 +264,7 @@ def compute_children_digest(
                     child_payload_digests[idx]
                     if child_payload_digests is not None
                     and idx < len(child_payload_digests)
-                    else hashlib.sha256(
-                        str(c["payload_json"]).encode("utf-8")
-                    ).hexdigest()
+                    else _canonical_payload_digest(c["payload_json"])
                 ),
                 "priority": c["priority"],
             }
@@ -278,9 +293,7 @@ def compute_result_digest(
                     child_payload_digests[idx]
                     if child_payload_digests is not None
                     and idx < len(child_payload_digests)
-                    else hashlib.sha256(
-                        str(c["payload_json"]).encode("utf-8")
-                    ).hexdigest()
+                    else _canonical_payload_digest(c["payload_json"])
                 ),
                 "priority": c["priority"],
             }
@@ -319,6 +332,32 @@ def compute_result_digest(
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:32]
 
 
+def compute_scoped_item_dedup_key(
+    *,
+    table: str,
+    route_label: str,
+    schema_version: str,
+    item_fingerprint: str,
+) -> str:
+    """
+    Build a versioned, table+route+schema scoped dedup key shared by both batch-local
+    and cross-batch `item_dedup` stores so distinct tables or routes never collide.
+    """
+    canonical = json.dumps(
+        {
+            "v": 2,
+            "table": str(table or ""),
+            "route": str(route_label or "default"),
+            "schema_version": str(schema_version or "v1"),
+            "fp": str(item_fingerprint),
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return f"it2:{hashlib.sha256(canonical.encode('utf-8')).hexdigest()[:32]}"
+
+
 def normalize_items_into_buckets(
     items: List[Item],
     *,
@@ -344,7 +383,7 @@ def normalize_items_into_buckets(
 
     buckets_by_key: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
     custom_route_labels: Dict[Tuple[str, ...], str] = {}
-    seen_batch_fps: Set[Tuple[Any, str]] = set()
+    seen_batch_fps: Set[str] = set()
     has_custom_pipelines = False
 
     for item in items:
@@ -435,10 +474,16 @@ def normalize_items_into_buckets(
         if not is_update and item_dedup is not None:
             fp = item.fingerprint
             if fp is not None:
-                if (route_key, fp) in seen_batch_fps or item_dedup.get(fp):
+                scoped_fp = compute_scoped_item_dedup_key(
+                    table=table,
+                    route_label=route_label,
+                    schema_version=schema_version,
+                    item_fingerprint=fp,
+                )
+                if scoped_fp in seen_batch_fps or item_dedup.get(scoped_fp):
                     continue
-                seen_batch_fps.add((route_key, fp))
-                fp_to_record = fp
+                seen_batch_fps.add(scoped_fp)
+                fp_to_record = scoped_fp
 
         bucket_key = (operation, table, route_key, update_keys, schema_version)
         bucket = buckets_by_key.get(bucket_key)
@@ -1942,6 +1987,11 @@ class _SinkRouter:
     @property
     def registered_routes(self) -> Tuple[str, ...]:
         return tuple(sorted(self._named_route_slots.keys()))
+
+    @property
+    def default_pipelines(self) -> List[BasePipeline]:
+        """Public read-only snapshot of default-route pipeline instances."""
+        return [w.pipeline for _, w in self._default_workers]
 
     def has_route(self, route_name: str) -> bool:
         if route_name == "default":

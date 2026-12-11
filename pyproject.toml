@@ -126,6 +126,7 @@ files = [
     "strider/core/schema_limits.py",
     "strider/core/exceptions.py",
     "strider/core/events.py",
+    "strider/core/lease_processor.py",
     "strider/pipelines/sink_router.py",
     "strider/dedup/redis_item_dedup.py",
 ]

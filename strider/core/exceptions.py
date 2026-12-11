@@ -17,6 +17,14 @@ class MigrationError(ValueError):
     """
 
 
+class TaskResultConflictError(RuntimeError):
+    """Raised when a retried parse produces a different result digest after partial sink commit."""
+
+
+class RunIdMismatchError(RuntimeError):
+    """Raised when a worker claims a task belonging to a different run_id."""
+
+
 class RequestExecutionError(SpiderRuntimeError):
     """
     Structured execution error preserving the exact failing Request, Parser,

@@ -619,7 +619,10 @@ def test_p1_custom_sink_affinity_parser_open_nack_fp_policy_and_playwright_pool(
     )
     ex_open = RuntimeExecutor(ctx_open)
     ex_open.run_blocking(seed=True)
-    assert ex_open.status == "succeeded"
+    assert ex_open.result is not None
+    assert ex_open.result.execution_status == "succeeded"
+    assert ex_open.result.delivery_status == "failed"
+    assert ex_open.status == "failed"
     assert q_open.stats().processing == 0
     assert q_open.stats().dead == 1
     assert ctx_open.failed_count == 1

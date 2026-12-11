@@ -18,6 +18,7 @@ Zero additional third-party dependencies are required.
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from enum import Enum
 import hashlib
 import hmac
 import json
@@ -89,6 +90,17 @@ class SpawnedExecution:
     metadata: Dict[str, Any] = field(default_factory=dict)
 
 
+class ExecutionState(str, Enum):
+    """Explicit lifecycle state reported by an ExecutionBackend liveness probe."""
+
+    RUNNING = "running"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    STOPPED = "stopped"
+    UNKNOWN = "unknown"
+    LOST = "lost"
+
+
 @dataclass(frozen=True)
 class ExecutionProbeResult:
     """Authoritative or indeterminate liveness probe result for a RunRecord."""
@@ -97,6 +109,19 @@ class ExecutionProbeResult:
     verified: bool
     exit_code: Optional[int] = None
     reason: str = ""
+    state: Optional[ExecutionState] = None
+
+    @property
+    def resolved_state(self) -> ExecutionState:
+        if self.state is not None:
+            return self.state
+        if not self.verified:
+            return ExecutionState.UNKNOWN
+        if self.alive:
+            return ExecutionState.RUNNING
+        if self.exit_code is None:
+            return ExecutionState.LOST
+        return ExecutionState.SUCCEEDED if self.exit_code == 0 else ExecutionState.FAILED
 
 
 @dataclass(frozen=True)
@@ -166,6 +191,22 @@ class ExecutionBackend(ABC):
         if execution.proc is not None:
             return execution.proc.poll()
         return None
+
+    def poll_status(self, execution: SpawnedExecution) -> Optional[ExecutionProbeResult]:
+        """
+        Return a structured ExecutionProbeResult when execution has finished or disappeared,
+        or None if still running / indeterminate.
+        """
+        rc = self.poll_local(execution)
+        if rc is None:
+            return None
+        return ExecutionProbeResult(
+            alive=False,
+            verified=True,
+            exit_code=rc,
+            reason="exited",
+            state=ExecutionState.SUCCEEDED if rc == 0 else ExecutionState.FAILED,
+        )
 
     @abstractmethod
     def probe(self, record: RunRecord) -> ExecutionProbeResult:
@@ -497,17 +538,25 @@ class LocalProcessExecutionBackend(ExecutionBackend):
 
     def probe(self, record: RunRecord) -> ExecutionProbeResult:
         if record.pid is None:
-            return ExecutionProbeResult(alive=False, verified=True, reason="no_pid")
+            return ExecutionProbeResult(
+                alive=False, verified=True, reason="no_pid", state=ExecutionState.LOST
+            )
         matches, reason = verify_worker_process(
             record.pid,
             expected_birth_time=record.process_birth_time,
             expected_run_id=record.run_id,
         )
         if matches:
-            return ExecutionProbeResult(alive=True, verified=True, reason=reason)
+            return ExecutionProbeResult(
+                alive=True, verified=True, reason=reason, state=ExecutionState.RUNNING
+            )
         if reason == "identity_unavailable":
-            return ExecutionProbeResult(alive=True, verified=False, reason=reason)
-        return ExecutionProbeResult(alive=False, verified=True, reason=reason)
+            return ExecutionProbeResult(
+                alive=True, verified=False, reason=reason, state=ExecutionState.UNKNOWN
+            )
+        return ExecutionProbeResult(
+            alive=False, verified=True, reason=reason, state=ExecutionState.LOST
+        )
 
     def terminate(
         self, record: RunRecord, *, grace_period_seconds: float = 5.0
@@ -728,24 +777,34 @@ class DockerExecutionBackend(ExecutionBackend):
             process_birth_time=None,
         )
 
-    def poll_local(self, execution: SpawnedExecution) -> Optional[int]:
+    def poll_status(self, execution: SpawnedExecution) -> Optional[ExecutionProbeResult]:
         probe_res = self.probe(
             RunRecord(
-                run_id="",
+                run_id=str(execution.metadata.get("run_id") or ""),
                 spider_name="",
                 execution_backend=self.backend_name,
                 execution_ref=execution.execution_ref,
             )
         )
         if not probe_res.alive and probe_res.verified:
-            return 0 if probe_res.exit_code is None else probe_res.exit_code
+            return probe_res
         return None
+
+    def poll_local(self, execution: SpawnedExecution) -> Optional[int]:
+        probe_res = self.poll_status(execution)
+        if probe_res is None:
+            return None
+        # Never fabricate exit code 0 when a container disappeared without an authoritative exit code
+        return -1 if probe_res.exit_code is None else probe_res.exit_code
 
     def probe(self, record: RunRecord) -> ExecutionProbeResult:
         cid = self._container_id_from_ref(record.execution_ref)
         if not cid:
             return ExecutionProbeResult(
-                alive=False, verified=False, reason="missing_container_ref"
+                alive=False,
+                verified=False,
+                reason="missing_container_ref",
+                state=ExecutionState.UNKNOWN,
             )
         try:
             res = self._runner(
@@ -761,7 +820,10 @@ class DockerExecutionBackend(ExecutionBackend):
             )
         except Exception as exc:
             return ExecutionProbeResult(
-                alive=True, verified=False, reason=f"docker_error:{redact_exception(exc)}"
+                alive=True,
+                verified=False,
+                reason=f"docker_error:{redact_exception(exc)}",
+                state=ExecutionState.UNKNOWN,
             )
         stderr_txt = (
             res.stderr.decode("utf-8", errors="replace")
@@ -771,10 +833,17 @@ class DockerExecutionBackend(ExecutionBackend):
         if res.returncode != 0:
             if "no such" in stderr_txt.lower() or "not found" in stderr_txt.lower():
                 return ExecutionProbeResult(
-                    alive=False, verified=True, reason="container_not_found"
+                    alive=False,
+                    verified=True,
+                    exit_code=None,
+                    reason="container_not_found",
+                    state=ExecutionState.LOST,
                 )
             return ExecutionProbeResult(
-                alive=True, verified=False, reason=f"docker_inspect_failed:{stderr_txt.strip()}"
+                alive=True,
+                verified=False,
+                reason=f"docker_inspect_failed:{stderr_txt.strip()}",
+                state=ExecutionState.UNKNOWN,
             )
         stdout_txt = (
             res.stdout.decode("utf-8", errors="replace")
@@ -789,11 +858,20 @@ class DockerExecutionBackend(ExecutionBackend):
                 exit_code = int(parts[1].strip())
             except ValueError:
                 exit_code = None
+        if running:
+            state = ExecutionState.RUNNING
+        elif exit_code is None:
+            state = ExecutionState.LOST
+        elif exit_code == 0:
+            state = ExecutionState.SUCCEEDED
+        else:
+            state = ExecutionState.FAILED
         return ExecutionProbeResult(
             alive=running,
             verified=True,
             exit_code=None if running else exit_code,
             reason="running" if running else "exited",
+            state=state,
         )
 
     def terminate(
@@ -1029,24 +1107,34 @@ class KubernetesJobExecutionBackend(ExecutionBackend):
             process_birth_time=None,
         )
 
-    def poll_local(self, execution: SpawnedExecution) -> Optional[int]:
+    def poll_status(self, execution: SpawnedExecution) -> Optional[ExecutionProbeResult]:
         res = self.probe(
             RunRecord(
-                run_id="",
+                run_id=str(execution.metadata.get("run_id") or ""),
                 spider_name="",
                 execution_backend=self.backend_name,
                 execution_ref=execution.execution_ref,
             )
         )
         if not res.alive and res.verified:
-            return 0 if res.exit_code is None else res.exit_code
+            return res
         return None
+
+    def poll_local(self, execution: SpawnedExecution) -> Optional[int]:
+        res = self.poll_status(execution)
+        if res is None:
+            return None
+        # Never treat a missing/404 Kubernetes Job as exit code 0
+        return -1 if res.exit_code is None else res.exit_code
 
     def probe(self, record: RunRecord) -> ExecutionProbeResult:
         ns, job_name = self._parse_ref(record.execution_ref)
         if not job_name:
             return ExecutionProbeResult(
-                alive=False, verified=False, reason="missing_k8s_job_ref"
+                alive=False,
+                verified=False,
+                reason="missing_k8s_job_ref",
+                state=ExecutionState.UNKNOWN,
             )
         try:
             if self._api_transport is not None:
@@ -1054,13 +1142,18 @@ class KubernetesJobExecutionBackend(ExecutionBackend):
                 status_code, body = self._api_transport("GET", path, None)
                 if status_code == 404:
                     return ExecutionProbeResult(
-                        alive=False, verified=True, reason="job_not_found"
+                        alive=False,
+                        verified=True,
+                        exit_code=None,
+                        reason="job_not_found",
+                        state=ExecutionState.LOST,
                     )
                 if status_code != 200:
                     return ExecutionProbeResult(
                         alive=True,
                         verified=False,
                         reason=f"k8s_get_http_{status_code}",
+                        state=ExecutionState.UNKNOWN,
                     )
                 job_obj = body if isinstance(body, dict) else {}
             else:
@@ -1077,12 +1170,17 @@ class KubernetesJobExecutionBackend(ExecutionBackend):
                 if res.returncode != 0:
                     if "notfound" in stderr_txt.lower() or "not found" in stderr_txt.lower():
                         return ExecutionProbeResult(
-                            alive=False, verified=True, reason="job_not_found"
+                            alive=False,
+                            verified=True,
+                            exit_code=None,
+                            reason="job_not_found",
+                            state=ExecutionState.LOST,
                         )
                     return ExecutionProbeResult(
                         alive=True,
                         verified=False,
                         reason=f"kubectl_get_failed:{stderr_txt.strip()}",
+                        state=ExecutionState.UNKNOWN,
                     )
                 stdout_txt = (
                     res.stdout.decode("utf-8", errors="replace")
@@ -1092,7 +1190,10 @@ class KubernetesJobExecutionBackend(ExecutionBackend):
                 job_obj = json.loads(stdout_txt) if stdout_txt.strip() else {}
         except Exception as exc:
             return ExecutionProbeResult(
-                alive=True, verified=False, reason=f"k8s_error:{redact_exception(exc)}"
+                alive=True,
+                verified=False,
+                reason=f"k8s_error:{redact_exception(exc)}",
+                state=ExecutionState.UNKNOWN,
             )
 
         status = job_obj.get("status") or {}
@@ -1100,16 +1201,34 @@ class KubernetesJobExecutionBackend(ExecutionBackend):
         succeeded = int(status.get("succeeded") or 0)
         failed = int(status.get("failed") or 0)
         if active > 0:
-            return ExecutionProbeResult(alive=True, verified=True, reason="job_active")
+            return ExecutionProbeResult(
+                alive=True,
+                verified=True,
+                reason="job_active",
+                state=ExecutionState.RUNNING,
+            )
         if succeeded > 0:
             return ExecutionProbeResult(
-                alive=False, verified=True, exit_code=0, reason="job_succeeded"
+                alive=False,
+                verified=True,
+                exit_code=0,
+                reason="job_succeeded",
+                state=ExecutionState.SUCCEEDED,
             )
         if failed > 0:
             return ExecutionProbeResult(
-                alive=False, verified=True, exit_code=1, reason="job_failed"
+                alive=False,
+                verified=True,
+                exit_code=1,
+                reason="job_failed",
+                state=ExecutionState.FAILED,
             )
-        return ExecutionProbeResult(alive=True, verified=True, reason="job_pending")
+        return ExecutionProbeResult(
+            alive=True,
+            verified=True,
+            reason="job_pending",
+            state=ExecutionState.RUNNING,
+        )
 
     def _verify_deleted(
         self, record: RunRecord, *, timeout_seconds: float
@@ -1436,7 +1555,7 @@ class HostAgentExecutionBackend(ExecutionBackend):
             metadata={"host_id": host_id, "base_url": base_url, "run_id": run_id},
         )
 
-    def poll_local(self, execution: SpawnedExecution) -> Optional[int]:
+    def poll_status(self, execution: SpawnedExecution) -> Optional[ExecutionProbeResult]:
         res = self.probe(
             RunRecord(
                 run_id=str(execution.metadata.get("run_id") or ""),
@@ -1447,15 +1566,25 @@ class HostAgentExecutionBackend(ExecutionBackend):
             )
         )
         if not res.alive and res.verified:
-            return 0 if res.exit_code is None else res.exit_code
+            return res
         return None
+
+    def poll_local(self, execution: SpawnedExecution) -> Optional[int]:
+        res = self.poll_status(execution)
+        if res is None:
+            return None
+        # Never fabricate exit code 0 when a remote agent reports 404 / missing exit code
+        return -1 if res.exit_code is None else res.exit_code
 
     def probe(self, record: RunRecord) -> ExecutionProbeResult:
         base_url = self._resolve_base_url(record.host_id)
         ref = record.execution_ref or record.run_id
         if not base_url or not ref:
             return ExecutionProbeResult(
-                alive=True, verified=False, reason="missing_agent_endpoint_or_ref"
+                alive=True,
+                verified=False,
+                reason="missing_agent_endpoint_or_ref",
+                state=ExecutionState.UNKNOWN,
             )
         encoded_ref = urllib.parse.quote(str(ref), safe="")
         try:
@@ -1464,25 +1593,46 @@ class HostAgentExecutionBackend(ExecutionBackend):
             )
         except Exception as exc:
             return ExecutionProbeResult(
-                alive=True, verified=False, reason=f"agent_unreachable:{redact_exception(exc)}"
+                alive=True,
+                verified=False,
+                reason=f"agent_unreachable:{redact_exception(exc)}",
+                state=ExecutionState.UNKNOWN,
             )
         if status_code == 404:
             return ExecutionProbeResult(
-                alive=False, verified=True, reason="agent_run_not_found"
+                alive=False,
+                verified=True,
+                exit_code=None,
+                reason="agent_run_not_found",
+                state=ExecutionState.LOST,
             )
         if status_code != 200:
             return ExecutionProbeResult(
-                alive=True, verified=False, reason=f"agent_http_{status_code}"
+                alive=True,
+                verified=False,
+                reason=f"agent_http_{status_code}",
+                state=ExecutionState.UNKNOWN,
             )
         alive = bool(data.get("alive", True))
         verified = bool(data.get("verified", True))
         raw_rc = data.get("exit_code")
         exit_code = int(raw_rc) if raw_rc is not None else None
+        if not verified:
+            state = ExecutionState.UNKNOWN
+        elif alive:
+            state = ExecutionState.RUNNING
+        elif exit_code is None:
+            state = ExecutionState.LOST
+        elif exit_code == 0:
+            state = ExecutionState.SUCCEEDED
+        else:
+            state = ExecutionState.FAILED
         return ExecutionProbeResult(
             alive=alive,
             verified=verified,
             exit_code=exit_code,
             reason=str(data.get("reason") or ("alive" if alive else "exited")),
+            state=state,
         )
 
     def terminate(

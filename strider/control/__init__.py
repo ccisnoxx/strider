@@ -5,6 +5,7 @@ from strider.control.execution import (
     DockerExecutionBackend,
     ExecutionBackend,
     ExecutionProbeResult,
+    ExecutionState,
     HostAgentExecutionBackend,
     KubernetesJobExecutionBackend,
     LocalProcessExecutionBackend,
@@ -18,6 +19,7 @@ from strider.control.flask_app import (
     create_control_app,
 )
 from strider.control.models import (
+    ActivationStage,
     AdminRunView,
     CommandQueueStats,
     CommandStatus,
@@ -56,6 +58,7 @@ from strider.control.supervisor import (
 )
 
 __all__ = [
+    "ActivationStage",
     "AdminRunView",
     "CommandQueueStats",
     "CommandStatus",
@@ -64,6 +67,7 @@ __all__ = [
     "DockerExecutionBackend",
     "ExecutionBackend",
     "ExecutionProbeResult",
+    "ExecutionState",
     "HostAgentExecutionBackend",
     "InMemoryCommandQueue",
     "InMemoryRunStore",

@@ -603,7 +603,12 @@ def test_p3_parser_registry_defaults_to_strict_and_hook_events_recorded():
     )
     ex = RuntimeExecutor(ctx)
     ex.run_blocking(seed=True)
-    assert ex.status == "succeeded"
+    assert ex.result is not None
+    assert ex.result.execution_status == "succeeded"
+    assert ex.result.delivery_status == "partial_failure"
+    assert ex.result.succeeded == 1
+    assert ex.result.dead == 1
+    assert ex.status == "partial_failure"
 
     recorded = ctx.get_hook_events()
     assert len(recorded) == len(sink_events)

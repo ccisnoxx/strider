@@ -20,11 +20,23 @@ from contextlib import nullcontext
 import copy
 from dataclasses import dataclass, field
 from enum import Enum
-import hashlib
 import inspect
 import threading
 import time
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    List,
+    Mapping,
+    Optional,
+    Protocol,
+    Sequence,
+    Set,
+    Tuple,
+    Union,
+    runtime_checkable,
+)
 import uuid
 import warnings
 
@@ -40,31 +52,41 @@ from strider.core.events import (
     RedisEventOutboxStore,
     RuntimeEvent,
     TaskStateEvent,  # noqa: F401
-    bind_runtime_event_with_task_context,
 )
-from strider.core.exceptions import MigrationError, RequestExecutionError
+from strider.core.exceptions import (
+    MigrationError,
+    RequestExecutionError,
+    RunIdMismatchError,  # noqa: F401
+    TaskResultConflictError,
+)
+from strider.core.lease_processor import (
+    ChildPublishStatus,  # noqa: F401
+    ChildRequestPublisher,
+    CommitCoordinator,
+    CommitOutcome,  # noqa: F401
+    LeaseFailureHandler,
+    LeaseRequestLoader,
+    LoadedLeaseTask,  # noqa: F401
+    PreparedLeaseOutput,  # noqa: F401
+    ResponseTracker,
+    TaskResultManager,
+    _DETERMINISTIC_CHILD_REJECT_ERRORS,  # noqa: F401
+    _invoke_error_hook,  # noqa: F401
+    _materialize_hook_results,  # noqa: F401
+)
 from strider.core.schema_limits import MAX_RUN_ID_LENGTH, validate_bounded_identifier
-from strider.core.serialization import (
-    DeserializationError,
-    ParserRegistry,
-    SerializationError,
-    compute_deterministic_child_request_id,
-    compute_deterministic_compensation_request_id,
-    deserialize_request_v2,
-    safe_dumps,
-    safe_loads,
-    serialize_request_v2,
-)
+from strider.core.serialization import ParserRegistry
 from strider.dedup.redis_item_dedup import RedisItemDedup, is_distributed_item_dedup
 from strider.network.downloader import (
     CurlCffiDownloader,
     CurlCffiSessionDownloader,  # noqa: F401
 )
+from strider.network.downloader._curl_cffi import SUPPORTED_CURL_CFFI_CONFIG_KEYS
 from strider.network.downloader.base import (
     Downloader,
     RenderDownloader,  # noqa: F401
 )
-from strider.network.downloader.errors import InvalidRequestError
+from strider.network.downloader.errors import UnsupportedTransportOption
 from strider.network.item import Item
 from strider.network.request import Request
 from strider.pipelines import (
@@ -88,15 +110,15 @@ from strider.pipelines.sink_router import (
     _SinkCircuitBreaker,  # noqa: F401
     _SinkDispatcher,  # noqa: F401
     _SinkRouter,
-    buckets_from_item_events as _buckets_from_item_events,
+    buckets_from_item_events as _buckets_from_item_events,  # noqa: F401
     chunk_rows as _chunk_rows,  # noqa: F401
-    compute_children_digest as _compute_children_digest,
+    compute_children_digest as _compute_children_digest,  # noqa: F401
     compute_chunk_digest as _compute_chunk_digest,  # noqa: F401
     compute_pipeline_config_version,  # noqa: F401
-    compute_result_digest as _compute_result_digest,
+    compute_result_digest as _compute_result_digest,  # noqa: F401
     execute_buckets_for_pipelines as _execute_buckets_for_pipelines,  # noqa: F401
     execute_pipelines_for_items as _execute_pipelines_for_items,  # noqa: F401
-    normalize_items_into_buckets as _normalize_items_into_buckets,
+    normalize_items_into_buckets as _normalize_items_into_buckets,  # noqa: F401
     resolve_pipeline_id,
 )
 from strider.queue.base import (
@@ -107,16 +129,19 @@ from strider.queue.base import (
     QueueCapabilities,  # noqa: F401
     QueueCapabilityError,
     QueueConnectionError,
+    QueueFullError,
     QueueGovernanceConfig,
-    QueueResetConflictError,
-    TaskResult,
-    UncertaintyRecord,
+    QueueState,  # noqa: F401
+    QueueStats,
+    TaskResult,  # noqa: F401
+    UncertaintyRecord,  # noqa: F401
 )
 from strider.utils.log import log
 from strider.utils.redact import (
     QueueFieldEncryptor,
     redact_exception,
     redact_text,
+    redact_url,
     redact_value,
 )
 import strider.utils.tools as tools
@@ -135,12 +160,73 @@ class QueueBackendType(str, Enum):
     REDIS = "redis"
 
 
-class TaskResultConflictError(RuntimeError):
-    """Raised when a retried parse produces a different result digest after partial sink commit."""
+@dataclass(frozen=True)
+class RunResult:
+    """
+    Structured execution and data-delivery summary for a RuntimeExecutor run.
+
+    Separates process/executor completion (`execution_status`) from crawl/data
+    completeness (`delivery_status`) so downstream schedulers can distinguish
+    clean completion from dead letters, uncertain sink writes, or failed events.
+    """
+
+    execution_status: str  # "succeeded" | "failed" | "stopped"
+    delivery_status: str  # "complete" | "partial_failure" | "failed" | "uncertain" | "incomplete"
+    succeeded: int = 0
+    dead: int = 0
+    uncertain: int = 0
+    pending_events: int = 0
+    failed_events: int = 0
+    shutdown_incomplete: bool = False
+
+    @property
+    def is_complete(self) -> bool:
+        return (
+            self.execution_status == "succeeded"
+            and self.delivery_status == "complete"
+        )
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "execution_status": self.execution_status,
+            "delivery_status": self.delivery_status,
+            "succeeded": int(self.succeeded),
+            "dead": int(self.dead),
+            "uncertain": int(self.uncertain),
+            "pending_events": int(self.pending_events),
+            "failed_events": int(self.failed_events),
+            "shutdown_incomplete": bool(self.shutdown_incomplete),
+        }
 
 
-class RunIdMismatchError(RuntimeError):
-    """Raised when a worker claims a task belonging to a different run_id."""
+@dataclass(frozen=True)
+class RuntimeStats:
+    """Public snapshot of RuntimeExecutor worker, seeding, and queue state."""
+
+    status: str
+    worker_count: int
+    alive_workers: int
+    idle_workers: int
+    seeding_done: bool
+    seeded_count: int
+    succeeded: int
+    failed: int
+    stale: int
+    uncertain: int
+    queue: QueueStats
+
+
+@runtime_checkable
+class RuntimeLifecycle(Protocol):
+    """Public lifecycle contract for RuntimeExecutor consumers (e.g. TaskBatchRunner)."""
+
+    def wait_started(self, timeout: float = 5.0) -> bool: ...
+
+    def is_idle(self) -> bool: ...
+
+    def stats(self) -> RuntimeStats: ...
+
+    def stop(self, *, graceful: bool = True) -> None: ...
 
 
 @dataclass(frozen=True)
@@ -219,34 +305,6 @@ class _InMemoryItemDedup:
             return True
 
 
-def _invoke_error_hook(parser: Any, hook_name: str, request: Request, response: Any, exc: Exception):
-    hook = getattr(parser, hook_name, None)
-    if not callable(hook):
-        return None
-    try:
-        sig = inspect.signature(hook)
-        params = [
-            p
-            for p in sig.parameters.values()
-            if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
-        ]
-        has_varargs = any(p.kind == p.VAR_POSITIONAL for p in sig.parameters.values())
-        if not has_varargs and len(params) == 2:
-            return hook(request, response)
-    except (TypeError, ValueError):
-        pass
-    return hook(request, response, exc)
-
-
-def _materialize_hook_results(raw: Any) -> List[Any]:
-    if raw is None:
-        return []
-    if isinstance(raw, (Request, Item, RuntimeEvent)) or callable(raw):
-        return [raw]
-    return list(raw)
-
-
-
 @dataclass(frozen=True)
 class RedisConfig:
     url: Optional[str] = None
@@ -268,6 +326,7 @@ class MysqlConfig:
     read_timeout: int = 30
     write_timeout: int = 30
     max_retries: int = 3
+    insert_policy: str = "ignore_duplicate"
 
 
 _DEFAULT_USERAGENT = (
@@ -294,6 +353,114 @@ class TransportConfig:
     user_agent_type: str = "chrome"
     default_useragent: str = _DEFAULT_USERAGENT
     render_downloader: str = _DEFAULT_RENDER_DOWNLOADER
+    http_version: Any = None
+    ja3: Optional[str] = None
+    akamai: Optional[str] = None
+    extra_fp: Any = None
+    allow_redirects: bool = True
+    max_redirects: int = 30
+    proxies: Optional[Mapping[str, Any]] = None
+    proxy: Optional[str] = None
+    proxy_auth: Any = None
+    cert: Any = None
+
+    @classmethod
+    def from_curl_cffi_dict(
+        cls,
+        curl_cfg: Optional[Mapping[str, Any]],
+        *,
+        downloader: str = "strider.network.downloader.CurlCffiDownloader",
+        session_downloader: str = "strider.network.downloader.CurlCffiSessionDownloader",
+        use_session: bool = False,
+        stream: bool = False,
+        timeout: Any = 22,
+        random_headers: bool = True,
+        user_agent_type: str = "chrome",
+        default_useragent: str = _DEFAULT_USERAGENT,
+        render_downloader: str = _DEFAULT_RENDER_DOWNLOADER,
+    ) -> "TransportConfig":
+        raw = dict(curl_cfg or {})
+        unknown = sorted(set(raw.keys()) - SUPPORTED_CURL_CFFI_CONFIG_KEYS)
+        if unknown:
+            raise UnsupportedTransportOption(
+                unknown[0],
+                f"Unsupported CURL_CFFI config option(s): {', '.join(repr(k) for k in unknown)}",
+            )
+        retry_cfg = raw.get("retry", 0)
+        if retry_cfg not in (0, None, False):
+            raise UnsupportedTransportOption(
+                "retry",
+                "curl_cffi internal retries must be 0; manage retries at the Strider layer",
+            )
+        raw_proxies = raw.get("proxies")
+        proxies_copy = (
+            dict(raw_proxies) if isinstance(raw_proxies, Mapping) else raw_proxies
+        )
+        raw_extra_fp = raw.get("extra_fp")
+        extra_fp_copy = (
+            copy.deepcopy(raw_extra_fp)
+            if isinstance(raw_extra_fp, (dict, list))
+            else raw_extra_fp
+        )
+        resolved_timeout = raw["timeout"] if raw.get("timeout") is not None else timeout
+        return cls(
+            downloader=downloader,
+            session_downloader=session_downloader,
+            use_session=bool(use_session),
+            impersonate=raw.get("impersonate"),
+            verify=raw.get("verify", True),
+            trust_env=bool(raw.get("trust_env", False)),
+            default_headers=bool(raw.get("default_headers", True)),
+            stream=bool(stream),
+            timeout=resolved_timeout,
+            max_sessions=int(raw.get("max_sessions", 64)),
+            allow_floating_impersonate=bool(
+                raw.get("allow_floating_impersonate", False)
+            ),
+            random_headers=bool(raw.get("random_headers", random_headers)),
+            user_agent_type=str(raw.get("user_agent_type", user_agent_type)),
+            default_useragent=str(raw.get("default_useragent", default_useragent)),
+            render_downloader=str(render_downloader),
+            http_version=raw.get("http_version"),
+            ja3=raw.get("ja3"),
+            akamai=raw.get("akamai"),
+            extra_fp=extra_fp_copy,
+            allow_redirects=bool(raw.get("allow_redirects", True)),
+            max_redirects=int(raw.get("max_redirects", 30)),
+            proxies=proxies_copy,
+            proxy=raw.get("proxy"),
+            proxy_auth=raw.get("proxy_auth"),
+            cert=raw.get("cert"),
+        )
+
+    def to_curl_cffi_config(self) -> Dict[str, Any]:
+        return {
+            "impersonate": self.impersonate,
+            "verify": self.verify,
+            "trust_env": self.trust_env,
+            "default_headers": self.default_headers,
+            "retry": 0,
+            "max_sessions": self.max_sessions,
+            "allow_floating_impersonate": self.allow_floating_impersonate,
+            "http_version": self.http_version,
+            "ja3": self.ja3,
+            "akamai": self.akamai,
+            "extra_fp": copy.deepcopy(self.extra_fp)
+            if isinstance(self.extra_fp, (dict, list))
+            else self.extra_fp,
+            "allow_redirects": self.allow_redirects,
+            "max_redirects": self.max_redirects,
+            "proxies": dict(self.proxies)
+            if isinstance(self.proxies, Mapping)
+            else self.proxies,
+            "proxy": self.proxy,
+            "proxy_auth": self.proxy_auth,
+            "cert": self.cert,
+            "timeout": self.timeout,
+            "random_headers": self.random_headers,
+            "user_agent_type": self.user_agent_type,
+            "default_useragent": self.default_useragent,
+        }
 
 
 @dataclass(frozen=True)
@@ -335,6 +502,7 @@ class RuntimeConfig:
     queue_id: Optional[str] = None
     thread_count: int = 1
     keep_alive: bool = False
+    enable_request_filter: bool = False
     grace_period_seconds: float = 10.0
     redis: RedisConfig = field(default_factory=RedisConfig)
     mysql: MysqlConfig = field(default_factory=MysqlConfig)
@@ -364,6 +532,9 @@ class RuntimeConfig:
     event_outbox_lease_seconds: float = 30.0
     event_outbox_retry_backoff_seconds: float = 0.25
     event_outbox_drain_timeout_seconds: float = 3.0
+    event_outbox_succeeded_retention_seconds: Optional[float] = None
+    event_outbox_dead_retention_seconds: Optional[float] = None
+    allow_partial_success: bool = False
 
     def __post_init__(self) -> None:
         if isinstance(self.queue_backend, QueueBackendType):
@@ -454,6 +625,7 @@ class RuntimeConfig:
             "require_atomic_child_enqueue": self.require_atomic_child_enqueue,
             "thread_count": self.thread_count,
             "keep_alive": self.keep_alive,
+            "enable_request_filter": self.enable_request_filter,
             "grace_period_seconds": self.grace_period_seconds,
             "redis": {
                 "url": "***" if self.redis.url else None,
@@ -470,6 +642,7 @@ class RuntimeConfig:
                 "password": "***" if self.mysql.password else None,
                 "charset": self.mysql.charset,
                 "max_retries": self.mysql.max_retries,
+                "insert_policy": self.mysql.insert_policy,
             },
             "transport": {
                 "downloader": self.transport.downloader,
@@ -477,8 +650,28 @@ class RuntimeConfig:
                 "use_session": self.transport.use_session,
                 "impersonate": self.transport.impersonate,
                 "verify": self.transport.verify,
+                "trust_env": self.transport.trust_env,
+                "default_headers": self.transport.default_headers,
                 "timeout": self.transport.timeout,
                 "max_sessions": self.transport.max_sessions,
+                "allow_floating_impersonate": self.transport.allow_floating_impersonate,
+                "http_version": self.transport.http_version,
+                "ja3": self.transport.ja3,
+                "akamai": self.transport.akamai,
+                "extra_fp": redact_value(self.transport.extra_fp),
+                "allow_redirects": self.transport.allow_redirects,
+                "max_redirects": self.transport.max_redirects,
+                "proxy": redact_url(self.transport.proxy)
+                if isinstance(self.transport.proxy, str)
+                else self.transport.proxy,
+                "proxies": {
+                    k: redact_url(v) if isinstance(v, str) else v
+                    for k, v in self.transport.proxies.items()
+                }
+                if isinstance(self.transport.proxies, Mapping)
+                else self.transport.proxies,
+                "proxy_auth": "***" if self.transport.proxy_auth else None,
+                "cert": "***" if self.transport.cert else None,
                 "random_headers": self.transport.random_headers,
                 "user_agent_type": self.transport.user_agent_type,
             },
@@ -515,24 +708,18 @@ class RuntimeConfig:
         result_conflict_policy: str = "dead_letter",
         persist_task_result: bool = True,
         require_idempotent_sinks: bool = False,
+        enable_request_filter: Optional[bool] = None,
     ) -> "RuntimeConfig":
         """Build an immutable snapshot from strider.setting without mutating globals."""
         import strider.setting as setting
 
         curl_cfg = dict(getattr(setting, "CURL_CFFI", {}) or {})
-        resolved_transport = transport or TransportConfig(
+        resolved_transport = transport or TransportConfig.from_curl_cffi_dict(
+            curl_cfg,
             downloader=setting.DOWNLOADER,
             session_downloader=setting.SESSION_DOWNLOADER,
             use_session=bool(setting.USE_SESSION),
-            impersonate=curl_cfg.get("impersonate"),
-            verify=curl_cfg.get("verify", True),
-            trust_env=bool(curl_cfg.get("trust_env", False)),
-            default_headers=bool(curl_cfg.get("default_headers", True)),
             timeout=setting.REQUEST_TIMEOUT,
-            max_sessions=int(curl_cfg.get("max_sessions", 64)),
-            allow_floating_impersonate=bool(
-                curl_cfg.get("allow_floating_impersonate", False)
-            ),
             random_headers=bool(setting.RANDOM_HEADERS),
             user_agent_type=str(setting.USER_AGENT_TYPE),
             default_useragent=str(setting.DEFAULT_USERAGENT),
@@ -579,6 +766,11 @@ class RuntimeConfig:
                 thread_count if thread_count is not None else setting.SPIDER_THREAD_COUNT
             ),
             keep_alive=bool(keep_alive if keep_alive is not None else setting.KEEP_ALIVE),
+            enable_request_filter=bool(
+                enable_request_filter
+                if enable_request_filter is not None
+                else getattr(setting, "REQUEST_FILTER_ENABLE", False)
+            ),
             redis=resolved_redis,
             mysql=resolved_mysql,
             transport=resolved_transport,
@@ -799,9 +991,7 @@ class RuntimeContext:
                     pass
             raise
         self._sink_dispatcher: _SinkRouter = self._sink_router
-        self._pipelines: List[BasePipeline] = [
-            w.pipeline for _, w in self._sink_router._default_workers
-        ]
+        self._pipelines: List[BasePipeline] = self._sink_router.default_pipelines
         self.pipeline_config_version: str = self._sink_router.pipeline_config_version
         self._closed = False
         self._queue_closed = False
@@ -847,15 +1037,7 @@ class RuntimeContext:
 
     @staticmethod
     def _extract_queue_redis_client(queue: QueueBackend) -> Optional[Any]:
-        direct = getattr(queue, "_redis", None)
-        if direct is not None:
-            return direct
-        shards = getattr(queue, "_all_shards", None)
-        if shards:
-            first_client = getattr(shards[0], "_redis", None)
-            if first_client is not None:
-                return first_client
-        return None
+        return queue.get_shared_redis_client()
 
     def _init_event_outbox(
         self, config: RuntimeConfig, queue: QueueBackend
@@ -1209,20 +1391,7 @@ class RuntimeContext:
         cls_path = tcfg.session_downloader if use_session else tcfg.downloader
         cls = tools.import_cls(cls_path)
         if issubclass(cls, CurlCffiDownloader):
-            dl_cfg = {
-                "impersonate": tcfg.impersonate,
-                "verify": tcfg.verify,
-                "trust_env": tcfg.trust_env,
-                "default_headers": tcfg.default_headers,
-                "retry": 0,
-                "max_sessions": tcfg.max_sessions,
-                "allow_floating_impersonate": tcfg.allow_floating_impersonate,
-                "timeout": tcfg.timeout,
-                "random_headers": tcfg.random_headers,
-                "user_agent_type": tcfg.user_agent_type,
-                "default_useragent": tcfg.default_useragent,
-            }
-            return cls(config=dl_cfg, use_global_setting=False)
+            return cls(config=tcfg.to_curl_cffi_config(), use_global_setting=False)
         return cls()
 
     def notify_child_enqueuing(self, parent_request_id: str, child_request_id: str) -> None:
@@ -1230,12 +1399,13 @@ class RuntimeContext:
             try:
                 self._on_child_enqueuing(parent_request_id, child_request_id)
             except Exception as exc:
-                log.warning(
-                    "on_child_enqueuing callback error parent=%s child=%s: %s",
+                log.error(
+                    "Critical on_child_enqueuing registration failed parent=%s child=%s: %s",
                     parent_request_id,
                     child_request_id,
                     redact_exception(exc),
                 )
+                raise
 
     def notify_child_enqueue_aborted(
         self, parent_request_id: str, child_request_id: str
@@ -1256,12 +1426,13 @@ class RuntimeContext:
             try:
                 self._on_child_enqueued(parent_request_id, child_request_id)
             except Exception as exc:
-                log.warning(
-                    "on_child_enqueued callback error parent=%s child=%s: %s",
+                log.error(
+                    "Critical on_child_enqueued registration failed parent=%s child=%s: %s",
                     parent_request_id,
                     child_request_id,
                     redact_exception(exc),
                 )
+                raise
 
     def notify_task_finished(
         self, request_id: str, outcome: str, error: Optional[str] = None
@@ -1366,6 +1537,11 @@ class RuntimeContext:
         if self._sink_router is None:
             return []
         return self._sink_router.sink_health()
+
+    def has_pipeline_route(self, route_name: str) -> bool:
+        if self._sink_router is None:
+            return False
+        return self._sink_router.has_route(route_name)
 
     def record_hook_event(
         self,
@@ -1481,6 +1657,22 @@ class ParserWorker(threading.Thread):
         self._owned_parsers: Dict[str, Any] = {}
         self._worker_pipelines: Optional[List[BasePipeline]] = None
         self.is_idle = True
+        self._request_loader = LeaseRequestLoader(worker_id, context)
+        self._result_manager = TaskResultManager(context)
+        self._child_publisher = ChildRequestPublisher(context)
+        self._commit_coordinator = CommitCoordinator(
+            context,
+            self._child_publisher,
+            self._commit_items,
+        )
+        self._failure_handler = LeaseFailureHandler(
+            worker_id=worker_id,
+            context=context,
+            stop_event=stop_event,
+            child_publisher=self._child_publisher,
+            get_parser_fn=self._get_parser,
+            commit_items_fn=self._commit_items,
+        )
 
     def _get_parser(self, parser_name: str) -> Tuple[Any, Optional[threading.Lock]]:
         v2_bindings = self.context.get_v2_parser_bindings()
@@ -1826,89 +2018,25 @@ class ParserWorker(threading.Thread):
                 parent_parser_name=parser_name if sync_depth == 0 else None,
             ) from exc
 
-    def process_lease(self, lease: Lease) -> None:
-        cfg = self.context.config
-        queue = self.context.queue
-        registry = self.context.parser_registry
-        response = None
-        response_dl = None
+    @staticmethod
+    def _child_confirmed_absent_from_queue(
+        queue: QueueBackend, child_id: str
+    ) -> bool:
+        return ChildRequestPublisher.child_confirmed_absent_from_queue(queue, child_id)
 
-        try:
-            request = deserialize_request_v2(
-                lease.payload,
-                parser_registry=registry,
-                field_encryptor=self.context.field_encryptor,
-            )
-        except (DeserializationError, ValueError, TypeError) as exc:
-            redacted_err = redact_exception(exc)
-            log.error("Invalid Request V2 payload %s: %s", lease.request_id, redacted_err)
-            try:
-                queue.nack(
-                    lease.request_id,
-                    lease.lease_token,
-                    error=redacted_err,
-                    force_dead=True,
-                )
-            except QueueConnectionError as nack_exc:
-                log.warning(
-                    "Worker %s failed to dead-letter invalid payload %s: %s",
-                    self.worker_id,
-                    lease.request_id,
-                    redact_exception(nack_exc),
-                )
-            self.context.record_failure()
-            self.context.notify_task_finished(lease.request_id, "dead", redacted_err)
+    def _sync_existing_child_terminal_state(
+        self, queue: QueueBackend, child_id: str
+    ) -> None:
+        self._child_publisher.sync_existing_child_terminal_state(queue, child_id)
+
+    def process_lease(self, lease: Lease) -> None:
+        task = self._request_loader.load(lease)
+        if task is None:
             return
 
-        # Enforce strict Run ownership on every claimed task so different Runs never
-        # consume each other's tasks or misattribute children/receipts/stats.
-        if cfg.strict_run_id:
-            payload_run_id = getattr(request, "run_id", None)
-            if payload_run_id != self.context.run_id:
-                err_msg = (
-                    f"RunIdMismatchError: task request_id={lease.request_id} belongs to "
-                    f"run_id={payload_run_id!r}, rejected by run_id={self.context.run_id!r}"
-                )
-                log.error("Worker %s %s", self.worker_id, err_msg)
-                try:
-                    queue.nack(
-                        lease.request_id,
-                        lease.lease_token,
-                        error=err_msg,
-                        force_dead=True,
-                    )
-                except QueueConnectionError as nack_exc:
-                    log.warning(
-                        "Worker %s failed to nack cross-run task %s: %s",
-                        self.worker_id,
-                        lease.request_id,
-                        redact_exception(nack_exc),
-                    )
-                self.context.record_failure()
-                self.context.notify_task_finished(lease.request_id, "dead", err_msg)
-                return
-
-        parser_name = request.parser_name
-        if not parser_name:
-            names = registry.names()
-            if len(names) == 1:
-                parser_name = names[0]
-                request.parser_name = parser_name
-            else:
-                queue.nack(
-                    lease.request_id,
-                    lease.lease_token,
-                    error="Missing parser_name",
-                    force_dead=True,
-                )
-                self.context.record_failure()
-                self.context.notify_task_finished(
-                    lease.request_id, "dead", "Missing parser_name"
-                )
-                return
-
+        cfg = self.context.config
         renewer = LeaseRenewer(
-            queue,
+            self.context.queue,
             lease,
             lease_seconds=cfg.retry.lease_seconds,
             interval_seconds=cfg.retry.renew_interval_seconds,
@@ -1926,1045 +2054,36 @@ class ParserWorker(threading.Thread):
                 user_task_id=task_ctx.user_task_id,
             )
             task_ctx_mgr.__enter__()
+
+        response_tracker = ResponseTracker()
         try:
             with renewer:
-                existing_task_result: Optional[TaskResult] = None
-                can_persist_result = (
-                    queue.capabilities.durable_task_result
-                    or getattr(queue, "_allow_degraded_fallback", False)
+                prepared = self._result_manager.restore_or_execute(
+                    task,
+                    task_ctx=task_ctx,
+                    response_tracker=response_tracker,
+                    execute_pipeline=self._execute_request_pipeline,
                 )
-                existing_tr_raw = (
-                    queue.get_task_result(lease.request_id)
-                    if (cfg.persist_task_result or can_persist_result)
-                    else None
-                )
-                if existing_tr_raw:
-                    try:
-                        existing_task_result = TaskResult.from_dict(
-                            safe_loads(
-                                existing_tr_raw,
-                                allow_legacy_literal=False,
-                                restore_bytes=True,
-                            )
-                        )
-                    except Exception as tr_exc:
-                        log.warning(
-                            "Ignoring unreadable TaskResult for request_id=%s: %s",
-                            lease.request_id,
-                            redact_exception(tr_exc),
-                        )
-                        existing_task_result = None
-
-                progress = queue.get_task_progress(lease.request_id)
-                enqueued_children: Set[str] = set(progress.get("children", ()))
-                committed_pipelines: Set[str] = set(progress.get("pipelines", ()))
-                has_staged_events: bool = self.context.event_outbox.has_staged_for_request(
-                    lease.request_id
-                )
-
-                child_entries: List[Dict[str, Any]] = []
-                buckets: List[Dict[str, Any]] = []
-                callbacks: List[Callable] = []
-                bound_events: List[RuntimeEvent] = []
-                result_digest: str = ""
-                children_digest: str = ""
-                force_overwrite_result = False
-
-                def _has_irrevocable_tree_or_events() -> bool:
-                    return bool(enqueued_children or has_staged_events)
-
-                def _try_reset_or_conflict(reason_msg: str) -> bool:
-                    """
-                    Enforce D12 conflict semantics:
-                    - Irrevocable side effects (enqueued_children or staged_events) NEVER allow reset.
-                    - Only committed_pipelines alone may reset when policy=='reset_progress'.
-                    Returns True if progress was reset, False if lease became stale.
-                    Raises TaskResultConflictError on conflict.
-                    """
-                    if _has_irrevocable_tree_or_events():
-                        raise TaskResultConflictError(
-                            f"{reason_msg} with irreversible side effects "
-                            f"(enqueued_children={len(enqueued_children)}, "
-                            f"staged_events={has_staged_events}, "
-                            f"committed_pipelines={len(committed_pipelines)})"
-                        )
-                    if committed_pipelines:
-                        if cfg.result_conflict_policy == "reset_progress":
-                            try:
-                                reset_ok = queue.reset_task_progress(
-                                    lease.request_id, lease_token=lease.lease_token
-                                )
-                            except QueueResetConflictError as qrc_exc:
-                                raise TaskResultConflictError(
-                                    f"{reason_msg}: {qrc_exc}"
-                                ) from qrc_exc
-                            if not reset_ok:
-                                lease.is_stale = True
-                                self.context.record_stale()
-                                return False
-                            committed_pipelines.clear()
-                            return True
-                        raise TaskResultConflictError(
-                            f"{reason_msg} with {len(committed_pipelines)} already-committed sink chunks"
-                        )
-                    return True
-
-                def _is_task_result_compatible_with_sinks(tr: TaskResult) -> Tuple[bool, str]:
-                    stored_ver = str(getattr(tr, "pipeline_config_version", "") or "")
-                    cur_ver = str(self.context.pipeline_config_version or "")
-                    if stored_ver and cur_ver and stored_ver != cur_ver:
-                        return (
-                            False,
-                            f"pipeline_config_version changed (previous={stored_ver} current={cur_ver})",
-                        )
-                    for ev in tr.item_events:
-                        for rname in ev.get("route_names") or ():
-                            if not self.context._sink_router.has_route(str(rname)):
-                                return (
-                                    False,
-                                    f"persisted static pipeline route {rname!r} is no longer registered",
-                                )
-                    return True, ""
-
-                if existing_task_result is not None:
-                    tr_ok, tr_reason = _is_task_result_compatible_with_sinks(
-                        existing_task_result
-                    )
-                    if not tr_ok:
-                        if not _try_reset_or_conflict(
-                            f"TaskResult incompatible on retry for request_id={lease.request_id}: {tr_reason}"
-                        ):
-                            return
-                        existing_task_result = None
-                        force_overwrite_result = True
-
-                if (
-                    existing_task_result is not None
-                    and existing_task_result.replayable
-                    and cfg.persist_task_result
-                ):
-                    # Immutable TaskResult replay: all sinks consume the exact same first-attempt
-                    # parse output without re-fetching or splitting across live page changes.
-                    result_digest = existing_task_result.payload_digest
-                    children_digest = existing_task_result.children_digest
-                    child_entries = list(existing_task_result.children)
-                    buckets = _buckets_from_item_events(
-                        existing_task_result.item_events
-                    )
-                    bound_events = [
-                        RuntimeEvent.from_dict(ev_d)
-                        for ev_d in existing_task_result.post_commit_events
-                    ]
-                else:
-                    validated, child_requests, items, callbacks, runtime_events, response, response_dl = (
-                        self._execute_request_pipeline(request, parser_name, sync_depth=0)
-                    )
-                    if not validated:
-                        if _has_irrevocable_tree_or_events() or committed_pipelines:
-                            if not _try_reset_or_conflict(
-                                f"Validation returned False on retry for request_id={lease.request_id} "
-                                "after prior side effects"
-                            ):
-                                return
-                        if queue.ack(lease.request_id, lease.lease_token):
-                            self.context.record_success()
-                            self.context.notify_task_finished(
-                                lease.request_id, "succeeded"
-                            )
-                        else:
-                            lease.is_stale = True
-                            self.context.record_stale()
-                        return
-
-                    if lease.is_stale:
-                        self.context.record_stale()
-                        return
-
-                    child_payload_digests: List[str] = []
-                    for child_idx, child in enumerate(child_requests):
-                        explicit_id = getattr(child, "request_id", None)
-                        if not explicit_id or explicit_id == lease.request_id:
-                            child_id = compute_deterministic_child_request_id(
-                                self.context.run_id,
-                                lease.request_id,
-                                child,
-                                child_idx,
-                            )
-                            child.request_id = child_id
-                        else:
-                            child_id = explicit_id
-                        plain_child_payload = serialize_request_v2(
-                            child,
-                            request_id=child_id,
-                            run_id=self.context.run_id,
-                            field_encryptor=None,
-                        )
-                        child_payload_digests.append(
-                            hashlib.sha256(plain_child_payload.encode("utf-8")).hexdigest()
-                        )
-                        if self.context.field_encryptor is not None:
-                            child_payload_json = serialize_request_v2(
-                                child,
-                                request_id=child_id,
-                                run_id=self.context.run_id,
-                                field_encryptor=self.context.field_encryptor,
-                            )
-                        else:
-                            child_payload_json = plain_child_payload
-                        child_entries.append(
-                            {
-                                "child_id": child_id,
-                                "payload_json": child_payload_json,
-                                "priority": int(getattr(child, "priority", 300)),
-                            }
-                        )
-
-                    buckets, item_events, has_custom_pipelines = (
-                        _normalize_items_into_buckets(
-                            items,
-                            invoke_pre_to_db=True,
-                            item_dedup=self.context.item_dedup,
-                            allow_legacy_item_pipelines=cfg.pipeline.allow_legacy_item_pipelines,
-                        )
-                    )
-                    now_ev_ts = time.time()
-                    bound_events = [
-                        bind_runtime_event_with_task_context(
-                            ev,
-                            run_id=self.context.run_id,
-                            request_id=lease.request_id,
-                            parser_name=parser_name,
-                            scope="post_commit",
-                            logical_index=ev_idx,
-                            task_ctx=task_ctx,
-                            now=now_ev_ts,
-                        )
-                        for ev_idx, ev in enumerate(runtime_events)
-                    ]
-                    post_commit_event_dicts = [ev.to_dict() for ev in bound_events]
-                    children_digest = _compute_children_digest(
-                        child_entries,
-                        child_payload_digests=child_payload_digests,
-                    )
-                    result_digest = _compute_result_digest(
-                        child_entries,
-                        item_events,
-                        child_payload_digests=child_payload_digests,
-                        post_commit_events=post_commit_event_dicts or None,
-                    )
-
-                    # D12 L2 children lock: if a prior non-replayable attempt persisted its
-                    # child request list (e.g. legacy custom pipelines or oversized items),
-                    # lock child_entries to the first persisted snapshot whenever children
-                    # match or protect against a divergent second child tree.
-                    if (
-                        existing_task_result is not None
-                        and not existing_task_result.replayable
-                        and existing_task_result.children_replayable
-                        and existing_task_result.children
-                    ):
-                        prev_children_digest = (
-                            existing_task_result.children_digest
-                            or _compute_children_digest(list(existing_task_result.children))
-                        )
-                        if prev_children_digest != children_digest:
-                            if _has_irrevocable_tree_or_events() or committed_pipelines:
-                                if not _try_reset_or_conflict(
-                                    f"Child request tree diverged on retry for request_id={lease.request_id}: "
-                                    f"previous_children={prev_children_digest} current_children={children_digest}"
-                                ):
-                                    return
-                                force_overwrite_result = True
-                            else:
-                                force_overwrite_result = True
-                        else:
-                            # Reuse exact first-persisted child entries to guarantee identical payloads
-                            child_entries = list(existing_task_result.children)
-                            if existing_task_result.post_commit_events and not bound_events:
-                                bound_events = [
-                                    RuntimeEvent.from_dict(ev_d)
-                                    for ev_d in existing_task_result.post_commit_events
-                                ]
-
-                    should_overwrite_result = force_overwrite_result
-                    if (
-                        existing_task_result is not None
-                        and existing_task_result.payload_digest != result_digest
-                    ):
-                        if not _try_reset_or_conflict(
-                            f"Parse result digest changed on retry for request_id={lease.request_id}: "
-                            f"previous={existing_task_result.payload_digest} current={result_digest}"
-                        ):
-                            return
-                        should_overwrite_result = True
-
-                    if (
-                        (child_entries or buckets or post_commit_event_dicts)
-                        and (existing_task_result is None or should_overwrite_result)
-                        and (cfg.persist_task_result or can_persist_result)
-                    ):
-                        tr_json: Optional[str] = None
-                        max_prog = queue.governance.max_progress_bytes
-                        can_try_full = (
-                            cfg.persist_task_result
-                            and not has_custom_pipelines
-                            and not callbacks
-                        )
-                        if can_try_full:
-                            full_tr = TaskResult(
-                                result_id=f"res_{result_digest}",
-                                request_id=lease.request_id,
-                                payload_digest=result_digest,
-                                children=tuple(child_entries),
-                                item_events=tuple(item_events),
-                                replayable=True,
-                                pipeline_config_version=self.context.pipeline_config_version,
-                                children_digest=children_digest,
-                                children_replayable=True,
-                                post_commit_events=tuple(post_commit_event_dicts),
-                            )
-                            try:
-                                candidate = safe_dumps(
-                                    full_tr.to_dict(), allow_bytes_envelope=True
-                                )
-                                if not max_prog or len(candidate.encode("utf-8")) <= max_prog:
-                                    tr_json = candidate
-                            except SerializationError:
-                                tr_json = None
-
-                        # D12 L2 fallback: persist child requests (+ post_commit_events) even when
-                        # items cannot be serialized (custom pipelines, legacy callbacks, or oversized items).
-                        if tr_json is None and cfg.persist_task_result and (
-                            child_entries or post_commit_event_dicts
-                        ):
-                            children_only_tr = TaskResult(
-                                result_id=f"res_{result_digest}",
-                                request_id=lease.request_id,
-                                payload_digest=result_digest,
-                                children=tuple(child_entries),
-                                item_events=(),
-                                replayable=False,
-                                pipeline_config_version=self.context.pipeline_config_version,
-                                children_digest=children_digest,
-                                children_replayable=bool(child_entries),
-                                post_commit_events=tuple(post_commit_event_dicts),
-                            )
-                            try:
-                                candidate = safe_dumps(
-                                    children_only_tr.to_dict(), allow_bytes_envelope=True
-                                )
-                                if not max_prog or len(candidate.encode("utf-8")) <= max_prog:
-                                    tr_json = candidate
-                            except SerializationError:
-                                tr_json = None
-
-                        if tr_json is None:
-                            digest_only_tr = TaskResult(
-                                result_id=f"res_{result_digest}",
-                                request_id=lease.request_id,
-                                payload_digest=result_digest,
-                                children=(),
-                                item_events=(),
-                                replayable=False,
-                                pipeline_config_version=self.context.pipeline_config_version,
-                                children_digest=children_digest,
-                                children_replayable=False,
-                                post_commit_events=(),
-                            )
-                            tr_json = safe_dumps(digest_only_tr.to_dict())
-
-                        save_status, stored_raw = queue.save_task_result(
-                            lease.request_id,
-                            tr_json,
-                            lease_token=lease.lease_token,
-                            overwrite=should_overwrite_result,
-                        )
-                        if save_status == "stale":
-                            lease.is_stale = True
-                            self.context.record_stale()
-                            return
-                        if save_status == "exists" and stored_raw:
-                            # P1-4: Refresh progress/outbox state before resolving concurrent TaskResult conflict
-                            fresh_progress = queue.get_task_progress(lease.request_id)
-                            enqueued_children = set(fresh_progress.get("children", ()))
-                            committed_pipelines = set(fresh_progress.get("pipelines", ()))
-                            has_staged_events = self.context.event_outbox.has_staged_for_request(
-                                lease.request_id
-                            )
-                            stored_tr = TaskResult.from_dict(
-                                safe_loads(
-                                    stored_raw,
-                                    allow_legacy_literal=False,
-                                    restore_bytes=True,
-                                )
-                            )
-                            stored_ok, stored_reason = _is_task_result_compatible_with_sinks(
-                                stored_tr
-                            )
-                            if not stored_ok:
-                                if not _try_reset_or_conflict(
-                                    f"TaskResult incompatible on retry for request_id={lease.request_id}: {stored_reason}"
-                                ):
-                                    return
-                                ov_status, _ = queue.save_task_result(
-                                    lease.request_id,
-                                    tr_json,
-                                    lease_token=lease.lease_token,
-                                    overwrite=True,
-                                )
-                                if ov_status == "stale":
-                                    lease.is_stale = True
-                                    self.context.record_stale()
-                                    return
-                            elif stored_tr.replayable and stored_tr.payload_digest != result_digest:
-                                result_digest = stored_tr.payload_digest
-                                children_digest = stored_tr.children_digest
-                                child_entries = list(stored_tr.children)
-                                buckets = _buckets_from_item_events(stored_tr.item_events)
-                                bound_events = [
-                                    RuntimeEvent.from_dict(ev_d)
-                                    for ev_d in stored_tr.post_commit_events
-                                ]
-                                callbacks = []
-                            elif stored_tr.payload_digest != result_digest:
-                                # Non-replayable stored snapshot diverged: check ALL side effects
-                                # (children, staged events, AND committed pipelines); NEVER mix
-                                # old children with new buckets!
-                                if not _try_reset_or_conflict(
-                                    f"Concurrent TaskResult digest conflict for request_id={lease.request_id}: "
-                                    f"stored={stored_tr.payload_digest} current={result_digest}"
-                                ):
-                                    return
-                                ov_status, _ = queue.save_task_result(
-                                    lease.request_id,
-                                    tr_json,
-                                    lease_token=lease.lease_token,
-                                    overwrite=True,
-                                )
-                                if ov_status == "stale":
-                                    lease.is_stale = True
-                                    self.context.record_stale()
-                                    return
-                            elif stored_tr.children_replayable and stored_tr.children:
-                                child_entries = list(stored_tr.children)
-
-                if lease.is_stale:
-                    self.context.record_stale()
+                if prepared.status != "ready":
                     return
-
-                # Commit order:
-                # 1. single-Lua atomic child enqueue + parent progress
-                # 2. chunk/result-digest tracked per-item pipeline commit
-                # 3. durable Event Outbox staging (idempotent by idempotency_key)
-                # 4. ack parent (+ completed tombstone)
-                use_non_atomic_child_fallback = (
-                    not queue.capabilities.atomic_child_enqueue
-                    and cfg.require_atomic_child_enqueue is False
-                    and not getattr(queue, "_all_shards", None)
-                )
-                for child_entry in child_entries:
-                    if lease.is_stale:
-                        self.context.record_stale()
-                        return
-                    child_id = child_entry["child_id"]
-                    if child_id in enqueued_children:
-                        continue
-                    self.context.notify_child_enqueuing(lease.request_id, child_id)
-                    try:
-                        if use_non_atomic_child_fallback:
-                            if queue.capabilities.fencing and not queue.verify_lease(
-                                lease.request_id, lease.lease_token
-                            ):
-                                enqueue_status = 0
-                            else:
-                                child_inserted = queue.enqueue(
-                                    child_id,
-                                    child_entry["payload_json"],
-                                    priority=int(child_entry.get("priority", 300)),
-                                    max_retries=cfg.retry.max_retries,
-                                )
-                                rec_ok = queue.record_child_enqueued(
-                                    lease.request_id,
-                                    child_id,
-                                    lease_token=lease.lease_token,
-                                )
-                                enqueue_status = (1 if child_inserted else 2) if rec_ok else 0
-                        else:
-                            enqueue_status = queue.enqueue_child_with_progress(
-                                lease.request_id,
-                                child_id,
-                                child_entry["payload_json"],
-                                lease_token=lease.lease_token,
-                                priority=int(child_entry.get("priority", 300)),
-                                max_retries=cfg.retry.max_retries,
-                            )
-                    except Exception:
-                        self.context.notify_child_enqueue_aborted(
-                            lease.request_id, child_id
-                        )
-                        raise
-                    if enqueue_status == 0:
-                        self.context.notify_child_enqueue_aborted(
-                            lease.request_id, child_id
-                        )
-                        lease.is_stale = True
-                        self.context.record_stale()
-                        return
-                    if enqueue_status != 1:
-                        self.context.notify_child_enqueue_aborted(
-                            lease.request_id, child_id
-                        )
-                    enqueued_children.add(child_id)
-                    if enqueue_status == 1:
-                        self.context.notify_child_enqueued(lease.request_id, child_id)
-
-                if lease.is_stale:
-                    self.context.record_stale()
-                    return
-
-                committed = self._commit_items(
-                    [],
-                    request_id=lease.request_id,
-                    lease_token=lease.lease_token,
-                    committed_pipelines=committed_pipelines,
-                    lease=lease,
-                    buckets=buckets,
-                    result_digest=result_digest,
-                    invoke_pre_to_db=False,
-                )
-                if lease.is_stale:
-                    self.context.record_stale()
-                    return
-                if not committed:
-                    raise RuntimeError("Pipeline commit returned False")
-
-                if bound_events:
-                    if lease.is_stale or (
-                        queue.capabilities.fencing
-                        and not queue.verify_lease(lease.request_id, lease.lease_token)
-                    ):
-                        lease.is_stale = True
-                        self.context.record_stale()
-                        return
-                    self.context.stage_runtime_events(bound_events)
-
-                acked = queue.ack(lease.request_id, lease.lease_token)
-                if not acked:
-                    lease.is_stale = True
-                    self.context.record_stale()
-                else:
-                    for cb in callbacks:
-                        cb_name = getattr(cb, "__name__", type(cb).__name__)
-                        try:
-                            cb()
-                            self.context.record_hook_event(
-                                request_id=lease.request_id,
-                                parser_name=parser_name,
-                                hook_type="post_commit_callback",
-                                status="succeeded",
-                                details={"callback": cb_name},
-                            )
-                        except Exception as cb_exc:
-                            redacted_cb = redact_exception(cb_exc)
-                            log.error(
-                                "Post-commit callback %s failed for request_id=%s: %s",
-                                cb_name,
-                                lease.request_id,
-                                redacted_cb,
-                            )
-                            self.context.record_hook_event(
-                                request_id=lease.request_id,
-                                parser_name=parser_name,
-                                hook_type="post_commit_callback",
-                                status="failed",
-                                error=redacted_cb,
-                                details={"callback": cb_name},
-                            )
-                    self.context.record_success()
-                    self.context.notify_task_finished(lease.request_id, "succeeded")
-
+                self._commit_coordinator.commit(task, prepared)
         except StaleFencingTokenError as stale_exc:
-            lease.is_stale = True
-            log.warning(
-                "Worker %s aborted stale sink write request_id=%s: %s",
-                self.worker_id,
-                lease.request_id,
-                redact_exception(stale_exc),
-            )
-            self.context.record_stale()
+            self._failure_handler.handle_stale_fencing(lease, stale_exc)
         except SinkCommitUncertaintyError as u_exc:
-            u_res = u_exc.result
-            redacted_u = redact_exception(u_exc)
-            if lease.is_stale:
-                self.context.record_stale()
-                return
-            self.context.record_hook_event(
-                request_id=lease.request_id,
-                parser_name=parser_name,
-                hook_type="sink_commit_uncertainty",
-                status="uncertain",
-                error=redacted_u,
-                details={
-                    "pipeline_id": u_res.pipeline_id,
-                    "progress_key": u_res.progress_key,
-                    "delivery_guarantee": u_res.delivery_guarantee,
-                    "in_flight_timeout": u_res.in_flight_timeout,
-                    "table": u_res.table,
-                    "chunk_digest": u_res.chunk_digest,
-                },
-            )
-            if u_res.delivery_guarantee in (
-                DELIVERY_GUARANTEE_TRANSACTIONAL,
-                DELIVERY_GUARANTEE_NATIVE_IDEMPOTENT,
-            ):
-                log.warning(
-                    "Worker %s NACKing idempotent sink uncertainty request_id=%s pipeline=%s guarantee=%s: %s",
-                    self.worker_id,
-                    lease.request_id,
-                    u_res.pipeline_id,
-                    u_res.delivery_guarantee,
-                    redacted_u,
-                )
-                nack_code = 0
-                nack_conn_failed = False
-                try:
-                    nack_code = queue.nack(
-                        lease.request_id,
-                        lease.lease_token,
-                        delay_seconds=cfg.retry.retry_delay_seconds,
-                        error=redacted_u,
-                        force_dead=False,
-                    )
-                except QueueConnectionError as nack_exc:
-                    nack_conn_failed = True
-                    log.warning(
-                        "Worker %s failed to nack uncertain request_id=%s: %s",
-                        self.worker_id,
-                        lease.request_id,
-                        redact_exception(nack_exc),
-                    )
-                if nack_code == 2:
-                    self.context.notify_task_finished(
-                        lease.request_id, "dead", redacted_u
-                    )
-                if nack_code == 0 and not nack_conn_failed:
-                    self.context.record_stale()
-                else:
-                    self.context.record_failure()
-            else:
-                log.error(
-                    "Worker %s parking non-idempotent sink uncertainty request_id=%s pipeline=%s (auto-retry paused): %s",
-                    self.worker_id,
-                    lease.request_id,
-                    u_res.pipeline_id,
-                    redacted_u,
-                )
-                u_record = UncertaintyRecord(
-                    run_id=self.context.run_id,
-                    request_id=lease.request_id,
-                    pipeline_id=u_res.pipeline_id,
-                    progress_key=u_res.progress_key,
-                    table=u_res.table,
-                    chunk_digest=u_res.chunk_digest,
-                    reason=redacted_u,
-                    delivery_guarantee=u_res.delivery_guarantee,
-                    in_flight_timeout=u_res.in_flight_timeout,
-                    created_at=time.time(),
-                )
-                parked = False
-                park_error: Optional[Exception] = None
-                park_attempts = 1 + max(0, int(cfg.pipeline.progress_persist_retries))
-                park_backoff = max(
-                    0.0, float(cfg.pipeline.progress_persist_backoff_seconds)
-                )
-                for p_idx in range(park_attempts):
-                    if lease.is_stale:
-                        break
-                    try:
-                        parked = queue.record_uncertainty(
-                            lease.request_id, lease.lease_token, u_record
-                        )
-                        park_error = None
-                        break
-                    except Exception as park_exc:
-                        park_error = park_exc
-                        if p_idx + 1 < park_attempts and not lease.is_stale:
-                            delay = min(0.5, park_backoff * (3 ** p_idx))
-                            if delay > 0:
-                                self._stop_event.wait(timeout=delay)
-                if parked:
-                    self.context.record_uncertain()
-                    self.context.notify_task_finished(
-                        lease.request_id,
-                        "dead",
-                        f"sink_commit_uncertainty: {redacted_u}",
-                    )
-                elif park_error is not None:
-                    log.error(
-                        "Worker %s FAILED persisting uncertainty record after %s attempts "
-                        "request_id=%s record=%s error=%s",
-                        self.worker_id,
-                        park_attempts,
-                        lease.request_id,
-                        u_record.to_dict(),
-                        redact_exception(park_error),
-                    )
-                    self.context.record_uncertain()
-                else:
-                    self.context.record_stale()
+            self._failure_handler.handle_uncertainty(task, u_exc)
         except Exception as exc:
-            # D15: Unwrap structured RequestExecutionError to attribute sync sub-request
-            # failures to the exact failing child Request, Parser, Response, and cause.
-            if isinstance(exc, RequestExecutionError):
-                failed_request = exc.request if exc.request is not None else request
-                failed_parser_name = exc.parser_name or parser_name
-                response = exc.response if exc.response is not None else response
-                response_dl = exc.downloader
-                root_cause: Exception = exc.cause
-                fail_stage = exc.stage
-                fail_sync_depth = exc.sync_depth
-            else:
-                failed_request = request
-                failed_parser_name = parser_name
-                response = getattr(exc, "_strider_response", response)
-                response_dl = getattr(exc, "_strider_downloader", None)
-                root_cause = exc
-                fail_stage = "runtime"
-                fail_sync_depth = 0
-            redacted_exc = redact_exception(root_cause)
-            if lease.is_stale:
-                log.warning(
-                    "Worker %s suppressed error handling for stale lease request_id=%s: %s",
-                    self.worker_id,
-                    lease.request_id,
-                    redacted_exc,
-                )
-                self.context.record_stale()
-                return
-
-            log.error(
-                "Worker %s failed request_id=%s parser=%s stage=%s sync_depth=%s attempt=%s: %s",
-                self.worker_id,
-                lease.request_id,
-                failed_parser_name,
-                fail_stage,
-                fail_sync_depth,
-                lease.attempt,
-                redacted_exc,
+            self._failure_handler.handle_exception(
+                task,
+                exc,
+                task_ctx=task_ctx,
+                response_tracker=response_tracker,
             )
-
-            # Invoke BaseParser.exception_request hook on the ACTUAL failing parser
-            # (guarded so parser init/open failures still execute queue.nack()).
-            parser_obj = None
-            lock_ctx = nullcontext()
-            abandoned = bool(
-                getattr(request, "is_abandoned", False)
-                or getattr(failed_request, "is_abandoned", False)
-            )
-            try:
-                parser_obj, parser_lock = self._get_parser(failed_parser_name)
-                lock_ctx = parser_lock if parser_lock is not None else nullcontext()
-                with lock_ctx:
-                    exc_results = _materialize_hook_results(
-                        _invoke_error_hook(
-                            parser_obj,
-                            "exception_request",
-                            failed_request,
-                            response,
-                            root_cause,
-                        )
-                    )
-                comp_idx = 0
-                exc_events: List[RuntimeEvent] = []
-                now_ts = time.time()
-                for res in exc_results:
-                    if isinstance(res, Request):
-                        if getattr(res, "is_abandoned", False):
-                            abandoned = True
-                            continue
-                        if res is not failed_request and res is not request:
-                            if lease.is_stale or (
-                                queue.capabilities.fencing
-                                and not queue.verify_lease(
-                                    lease.request_id, lease.lease_token
-                                )
-                            ):
-                                lease.is_stale = True
-                                break
-                            res.parser_name = res.parser_name or failed_parser_name
-                            explicit_comp_id = getattr(res, "request_id", None)
-                            if not explicit_comp_id or explicit_comp_id == lease.request_id:
-                                comp_id = compute_deterministic_compensation_request_id(
-                                    self.context.run_id,
-                                    lease.request_id,
-                                    lease.attempt,
-                                    res,
-                                    comp_idx,
-                                )
-                                res.request_id = comp_id
-                            else:
-                                comp_id = str(explicit_comp_id)
-                            comp_idx += 1
-                            comp_payload = serialize_request_v2(
-                                res,
-                                request_id=comp_id,
-                                run_id=self.context.run_id,
-                                field_encryptor=self.context.field_encryptor,
-                            )
-                            comp_priority = queue._validate_priority(
-                                getattr(res, "priority", 300)
-                            )
-                            self.context.notify_child_enqueuing(lease.request_id, comp_id)
-                            try:
-                                if queue.capabilities.atomic_child_enqueue or getattr(
-                                    queue, "_all_shards", None
-                                ):
-                                    comp_status = queue.enqueue_child_with_progress(
-                                        lease.request_id,
-                                        comp_id,
-                                        comp_payload,
-                                        lease_token=lease.lease_token,
-                                        priority=comp_priority,
-                                        max_retries=cfg.retry.max_retries,
-                                    )
-                                    if comp_status == 0:
-                                        self.context.notify_child_enqueue_aborted(
-                                            lease.request_id, comp_id
-                                        )
-                                        lease.is_stale = True
-                                        break
-                                    comp_inserted = comp_status == 1
-                                else:
-                                    comp_inserted = queue.enqueue(
-                                        comp_id,
-                                        comp_payload,
-                                        priority=comp_priority,
-                                        max_retries=cfg.retry.max_retries,
-                                    )
-                                    if queue.capabilities.durable_progress:
-                                        queue.record_child_enqueued(
-                                            lease.request_id,
-                                            comp_id,
-                                            lease_token=lease.lease_token,
-                                        )
-                            except Exception:
-                                self.context.notify_child_enqueue_aborted(
-                                    lease.request_id, comp_id
-                                )
-                                raise
-                            if comp_inserted:
-                                self.context.notify_child_enqueued(
-                                    lease.request_id, comp_id
-                                )
-                            else:
-                                self.context.notify_child_enqueue_aborted(
-                                    lease.request_id, comp_id
-                                )
-                    elif isinstance(res, RuntimeEvent):
-                        exc_events.append(
-                            bind_runtime_event_with_task_context(
-                                res,
-                                run_id=self.context.run_id,
-                                request_id=lease.request_id,
-                                parser_name=failed_parser_name,
-                                scope=f"exception_request:attempt:{lease.attempt}",
-                                logical_index=len(exc_events),
-                                task_ctx=task_ctx,
-                                now=now_ts,
-                            )
-                        )
-                    elif callable(res):
-                        if not cfg.allow_non_durable_callbacks:
-                            raise MigrationError(
-                                f"{failed_parser_name}.exception_request yielded a non-durable "
-                                "callable. Yield a CompensationEvent / NotificationEvent / TaskStateEvent "
-                                "instead, or pass allow_non_durable_callbacks=True temporarily during migration."
-                            )
-                        warnings.warn(
-                            f"{failed_parser_name}.exception_request yielded a non-durable callable "
-                            "under allow_non_durable_callbacks=True (best-effort only; planned for removal in 1.0.0).",
-                            DeprecationWarning,
-                            stacklevel=2,
-                        )
-                        res()
-                if exc_events and not lease.is_stale:
-                    self.context.stage_runtime_events(exc_events)
-                self.context.record_hook_event(
-                    request_id=lease.request_id,
-                    parser_name=failed_parser_name,
-                    hook_type="exception_request",
-                    status="succeeded",
-                    error=redacted_exc,
-                    details={
-                        "abandoned": abandoned,
-                        "yielded": len(exc_results),
-                        "staged_events": len(exc_events),
-                        "parent_parser_name": parser_name,
-                        "stage": fail_stage,
-                        "sync_depth": fail_sync_depth,
-                    },
-                )
-            except Exception as hook_exc:
-                redacted_hook = redact_exception(hook_exc)
-                log.warning("exception_request hook error: %s", redacted_hook)
-                self.context.record_hook_event(
-                    request_id=lease.request_id,
-                    parser_name=failed_parser_name,
-                    hook_type="exception_request",
-                    status="failed",
-                    error=redacted_hook,
-                    details={
-                        "parent_parser_name": parser_name,
-                        "stage": fail_stage,
-                        "sync_depth": fail_sync_depth,
-                    },
-                )
-
-            _non_retryable = (
-                InvalidRequestError,
-                SerializationError,
-                DeserializationError,
-                TaskResultConflictError,
-                RunIdMismatchError,
-                MigrationError,
-                QueueResetConflictError,
-            )
-            force_dead = (
-                abandoned
-                or fail_stage == "sync_depth"
-                or isinstance(exc, _non_retryable)
-                or isinstance(root_cause, _non_retryable)
-            )
-            if lease.is_stale:
-                self.context.record_stale()
-                return
-            nack_code = 0
-            nack_conn_failed = False
-            try:
-                nack_code = queue.nack(
-                    lease.request_id,
-                    lease.lease_token,
-                    delay_seconds=cfg.retry.retry_delay_seconds,
-                    error=redacted_exc,
-                    force_dead=force_dead,
-                )
-            except QueueConnectionError as nack_exc:
-                nack_conn_failed = True
-                log.warning(
-                    "Worker %s failed to nack request_id=%s: %s",
-                    self.worker_id,
-                    lease.request_id,
-                    redact_exception(nack_exc),
-                )
-
-            # Invoke BaseParser.failed_request hook when task moves to DEAD (nack_code == 2).
-            # Per legacy BaseParser contract, yielded Request is for failed-table recording
-            # (already in Queue V2 dead letter), never re-enqueued into the active retry loop.
-            if nack_code == 2:
-                if parser_obj is not None:
-                    try:
-                        with lock_ctx:
-                            failed_results = _materialize_hook_results(
-                                _invoke_error_hook(
-                                    parser_obj,
-                                    "failed_request",
-                                    failed_request,
-                                    response,
-                                    root_cause,
-                                )
-                            )
-                        fallback_items: List[Item] = []
-                        fallback_cbs: List[Callable] = []
-                        fallback_events: List[RuntimeEvent] = []
-                        now_fb_ts = time.time()
-                        for res in failed_results:
-                            if isinstance(res, Item):
-                                fallback_items.append(res)
-                            elif isinstance(res, RuntimeEvent):
-                                fallback_events.append(
-                                    bind_runtime_event_with_task_context(
-                                        res,
-                                        run_id=self.context.run_id,
-                                        request_id=lease.request_id,
-                                        parser_name=failed_parser_name,
-                                        scope="failed_request",
-                                        logical_index=len(fallback_events),
-                                        task_ctx=task_ctx,
-                                        now=now_fb_ts,
-                                    )
-                                )
-                            elif callable(res):
-                                if not cfg.allow_non_durable_callbacks:
-                                    raise MigrationError(
-                                        f"{failed_parser_name}.failed_request yielded a non-durable "
-                                        "callable. Yield a CompensationEvent / NotificationEvent / TaskStateEvent "
-                                        "instead, or pass allow_non_durable_callbacks=True temporarily during migration."
-                                    )
-                                warnings.warn(
-                                    f"{failed_parser_name}.failed_request yielded a non-durable callable "
-                                    "under allow_non_durable_callbacks=True (best-effort only; planned for removal in 1.0.0).",
-                                    DeprecationWarning,
-                                    stacklevel=2,
-                                )
-                                fallback_cbs.append(res)
-                        if fallback_items:
-                            fb_ok = self._commit_items(
-                                fallback_items,
-                                request_id=f"{lease.request_id}:failed_hook",
-                                lease_token="",
-                                committed_pipelines=set(),
-                                lease=None,
-                            )
-                            if not fb_ok:
-                                raise RuntimeError(
-                                    f"failed_request fallback item commit returned False for request_id={lease.request_id}"
-                                )
-                        if fallback_events:
-                            self.context.stage_runtime_events(fallback_events)
-                        for cb in fallback_cbs:
-                            cb()
-                        self.context.record_hook_event(
-                            request_id=lease.request_id,
-                            parser_name=failed_parser_name,
-                            hook_type="failed_request",
-                            status="succeeded",
-                            error=redacted_exc,
-                            details={
-                                "fallback_items": len(fallback_items),
-                                "fallback_callbacks": len(fallback_cbs),
-                                "fallback_events": len(fallback_events),
-                                "parent_parser_name": parser_name,
-                                "stage": fail_stage,
-                                "sync_depth": fail_sync_depth,
-                            },
-                        )
-                    except Exception as fhook_exc:
-                        redacted_fhook = redact_exception(fhook_exc)
-                        log.warning("failed_request hook error: %s", redacted_fhook)
-                        self.context.record_hook_event(
-                            request_id=lease.request_id,
-                            parser_name=failed_parser_name,
-                            hook_type="failed_request",
-                            status="failed",
-                            error=redacted_fhook,
-                            details={
-                                "parent_parser_name": parser_name,
-                                "stage": fail_stage,
-                                "sync_depth": fail_sync_depth,
-                            },
-                        )
-                self.context.notify_task_finished(
-                    lease.request_id, "dead", redacted_exc
-                )
-
-            if nack_code == 0 and not nack_conn_failed:
-                self.context.record_stale()
-            else:
-                self.context.record_failure()
         finally:
             if task_ctx_mgr is not None:
                 task_ctx_mgr.__exit__(None, None, None)
-            self._release_response(response, response_dl)
+            self._release_response(
+                response_tracker.response, response_tracker.downloader
+            )
 
     def run(self) -> None:
         cfg = self.context.config
@@ -3031,8 +2150,15 @@ class RuntimeExecutor:
         self._state_lock = threading.Lock()
         self._workers: List[ParserWorker] = []
         self._reaper_thread: Optional[threading.Thread] = None
+        self._seed_thread: Optional[threading.Thread] = None
         self._main_thread: Optional[threading.Thread] = None
+        self._seeding_done = threading.Event()
+        self._seed_error: Optional[BaseException] = None
+        self._seeded_count: int = 0
+        self._started_event = threading.Event()
         self._status = "created"
+        self._execution_status = "created"
+        self._result: Optional[RunResult] = None
         self._graceful_stop = True
         self._stop_requested = False
         self._remaining_workers = 0
@@ -3063,6 +2189,39 @@ class RuntimeExecutor:
         """Block until run-level `_start_parsers()` finishes populating `run_state`."""
         return self._parsers_started_event.wait(timeout=timeout)
 
+    def wait_started(self, timeout: float = 5.0) -> bool:
+        """Block until parsers, workers, and seeder have finished starting."""
+        return self._started_event.wait(timeout=timeout)
+
+    @property
+    def worker_count(self) -> int:
+        return len(self._workers)
+
+    def is_idle(self) -> bool:
+        """Return True iff at least one worker exists and all workers are currently idle."""
+        workers = list(self._workers)
+        return bool(workers) and all(w.is_idle for w in workers)
+
+    def stats(self) -> RuntimeStats:
+        """Return a consistent public snapshot of runtime workers, counters, and queue backlog."""
+        workers = list(self._workers)
+        alive = sum(1 for w in workers if w.is_alive())
+        idle = sum(1 for w in workers if w.is_idle)
+        q_stats = self.context.queue.stats()
+        return RuntimeStats(
+            status=self.status,
+            worker_count=len(workers),
+            alive_workers=alive,
+            idle_workers=idle,
+            seeding_done=self._seeding_done.is_set(),
+            seeded_count=int(self._seeded_count),
+            succeeded=int(self.context.succeeded_count),
+            failed=int(self.context.failed_count),
+            stale=int(self.context.stale_count),
+            uncertain=int(self.context.uncertain_count),
+            queue=q_stats,
+        )
+
     def ensure_parsers_started(self) -> None:
         """Idempotently invoke run-level `_start_parsers()` once; concurrent callers wait until ready."""
         with self._state_lock:
@@ -3088,6 +2247,81 @@ class RuntimeExecutor:
             if self._stop_requested and self._status in ("created", "running"):
                 return "stopping"
             return self._status
+
+    @property
+    def result(self) -> Optional[RunResult]:
+        with self._state_lock:
+            return self._result
+
+    def _compute_run_result(self, execution_status: str) -> Tuple[RunResult, str]:
+        dead = 0
+        uncertain = 0
+        try:
+            q_stats = self.context.queue.stats()
+            dead = int(getattr(q_stats, "dead", 0) or 0)
+            uncertain = int(getattr(q_stats, "uncertain", 0) or 0)
+        except Exception:
+            pass
+
+        pending_events = 0
+        failed_events = 0
+        try:
+            ev_stats = self.context.event_outbox.stats()
+            pending_events = int(ev_stats.get("pending", 0) or 0) + int(
+                ev_stats.get("leased", 0) or 0
+            )
+            failed_events = int(ev_stats.get("dead", 0) or 0)
+        except Exception:
+            pass
+
+        succeeded = int(getattr(self.context, "succeeded_count", 0) or 0)
+        shutdown_incomplete = bool(self.shutdown_incomplete)
+
+        if execution_status == "failed":
+            delivery_status = "failed"
+        elif execution_status == "stopped" or shutdown_incomplete:
+            delivery_status = "incomplete"
+        elif uncertain > 0:
+            delivery_status = "uncertain"
+        elif dead > 0 or failed_events > 0 or pending_events > 0:
+            delivery_status = "partial_failure" if succeeded > 0 else "failed"
+        else:
+            delivery_status = "complete"
+
+        res = RunResult(
+            execution_status=execution_status,
+            delivery_status=delivery_status,
+            succeeded=succeeded,
+            dead=dead,
+            uncertain=uncertain,
+            pending_events=pending_events,
+            failed_events=failed_events,
+            shutdown_incomplete=shutdown_incomplete,
+        )
+
+        if execution_status in ("failed", "stopped"):
+            resolved_status = execution_status
+        elif delivery_status == "complete":
+            resolved_status = "succeeded"
+        elif (
+            delivery_status == "partial_failure"
+            and bool(self.context.config.allow_partial_success)
+        ):
+            resolved_status = "partial_success"
+        else:
+            resolved_status = delivery_status
+        return res, resolved_status
+
+    def _capture_run_result(self) -> RunResult:
+        with self._state_lock:
+            exec_st = self._execution_status
+            if exec_st not in ("succeeded", "failed", "stopped"):
+                exec_st = "stopped" if self._stop_requested else "failed"
+        run_res, resolved_status = self._compute_run_result(exec_st)
+        with self._state_lock:
+            self._result = run_res
+            self._status = resolved_status
+        return run_res
 
     @staticmethod
     def _invoke_optional_arg_hook(hook: Callable, run_state: Any) -> Any:
@@ -3301,6 +2535,10 @@ class RuntimeExecutor:
             self._finish_and_close_parsers()
         finally:
             try:
+                self._capture_run_result()
+            except Exception as exc:
+                log.warning("capture_run_result error: %s", redact_exception(exc))
+            try:
                 self.context.close()
             finally:
                 with self._state_lock:
@@ -3312,16 +2550,51 @@ class RuntimeExecutor:
                     except Exception:
                         pass
 
-    def seed_start_requests(self) -> int:
+    def seed_start_requests(
+        self,
+        *,
+        wait_on_full: bool = False,
+        backpressure_interval: float = 0.01,
+    ) -> int:
         seeded = 0
         cfg = self.context.config
         registry = self.context.parser_registry
+        item_flush_size = max(1, int(cfg.pipeline.batch_max_size or 100))
+
+        def _flush_seed_items(
+            p_name: str, items_buf: List[Item], batch_idx: int
+        ) -> None:
+            if not items_buf:
+                return
+            seed_req_id = (
+                f"{self.context.run_id}:seed:{p_name}"
+                if batch_idx == 0
+                else f"{self.context.run_id}:seed:{p_name}:{batch_idx}"
+            )
+            ok = self.context.commit_items(
+                items_buf,
+                request_id=seed_req_id,
+                lease_token="",
+                committed_pipelines=set(),
+                stop_event=self._stop_event,
+            )
+            if not ok:
+                raise RuntimeError(
+                    f"Failed to commit seed items from {p_name}.start_requests"
+                )
+            items_buf.clear()
+
         for parser_name in registry.names():
+            if self._stop_event.is_set():
+                break
             owned_temp = False
             parser: Any = None
             seed_items: List[Item] = []
+            seed_item_batch_idx = 0
             seed_callbacks: List[Callable] = []
             seed_events: List[RuntimeEvent] = []
+            results_iter: Any = None
+            lock_ctx: Any = nullcontext()
             try:
                 if registry.is_run_parser(parser_name):
                     rp = registry.get_run_parser(parser_name)
@@ -3341,100 +2614,142 @@ class RuntimeExecutor:
                     lock_ctx = shared_lock if shared_lock is not None else nullcontext()
                     with lock_ctx:
                         results = parser.start_requests()
-                        if results is not None and not isinstance(results, Iterable):
-                            raise TypeError(
-                                f"{parser_name}.start_requests/seed must return an iterable"
-                            )
-                        results = list(results or [])
 
                 if results is not None and not isinstance(results, Iterable):
                     raise TypeError(
                         f"{parser_name}.start_requests/seed must return an iterable"
                     )
+
                 now_seed_ts = time.time()
-                for res in results or []:
-                    if isinstance(res, Request):
-                        res.parser_name = res.parser_name or parser_name
-                        self.context.queue.enqueue_request(
-                            res,
-                            run_id=self.context.run_id,
-                            max_retries=cfg.retry.max_retries,
-                        )
-                        seeded += 1
-                    elif isinstance(res, Item):
-                        seed_items.append(res)
-                    elif isinstance(res, RuntimeEvent):
-                        seed_events.append(
-                            res.bind_context(
-                                run_id=self.context.run_id,
+                if results is not None:
+                    results_iter = iter(results)
+                    while not self._stop_event.is_set():
+                        with lock_ctx:
+                            try:
+                                res = next(results_iter)
+                            except StopIteration:
+                                break
+                        if isinstance(res, Request):
+                            res.parser_name = res.parser_name or parser_name
+                            explicit_seed_id = getattr(res, "request_id", None)
+                            dedup_filtered = (
+                                not explicit_seed_id
+                                and cfg.enable_request_filter
+                                and bool(getattr(res, "filter_repeat", True))
+                            )
+                            seed_req_id = (
+                                f"fp_{res.compute_fingerprint()}"
+                                if dedup_filtered
+                                else explicit_seed_id
+                            )
+                            backoff = max(0.002, float(backpressure_interval))
+                            while not self._stop_event.is_set():
+                                try:
+                                    self.context.queue.enqueue_request(
+                                        res,
+                                        request_id=seed_req_id,
+                                        run_id=self.context.run_id,
+                                        max_retries=cfg.retry.max_retries,
+                                        log_duplicate=not dedup_filtered,
+                                    )
+                                    seeded += 1
+                                    self._seeded_count += 1
+                                    break
+                                except QueueFullError:
+                                    if not wait_on_full:
+                                        raise
+                                    if self._stop_event.wait(backoff):
+                                        break
+                                    backoff = min(0.05, backoff * 1.5)
+                        elif isinstance(res, Item):
+                            seed_items.append(res)
+                            if len(seed_items) >= item_flush_size:
+                                _flush_seed_items(
+                                    parser_name, seed_items, seed_item_batch_idx
+                                )
+                                seed_item_batch_idx += 1
+                        elif isinstance(res, RuntimeEvent):
+                            seed_events.append(
+                                res.bind_context(
+                                    run_id=self.context.run_id,
+                                    request_id=f"{self.context.run_id}:seed:{parser_name}",
+                                    parser_name=parser_name,
+                                    scope="seed",
+                                    logical_index=len(seed_events),
+                                    now=now_seed_ts,
+                                )
+                            )
+                        elif callable(res):
+                            if not cfg.allow_non_durable_callbacks:
+                                raise MigrationError(
+                                    f"{parser_name}.start_requests/seed yielded a non-durable callable. "
+                                    "Yield a durable RuntimeEvent (PostCommitEvent, NotificationEvent, TaskStateEvent) "
+                                    "instead, or pass allow_non_durable_callbacks=True temporarily during migration."
+                                )
+                            warnings.warn(
+                                f"{parser_name}.start_requests/seed yielded a non-durable callable "
+                                "under allow_non_durable_callbacks=True (best-effort only; planned for removal in 1.0.0).",
+                                DeprecationWarning,
+                                stacklevel=2,
+                            )
+                            seed_callbacks.append(res)
+                        elif res is not None:
+                            raise TypeError(
+                                f"start_requests must yield Request, Item, RuntimeEvent, or callable, got {type(res).__name__}"
+                            )
+
+                if not self._stop_event.is_set():
+                    if seed_items:
+                        _flush_seed_items(parser_name, seed_items, seed_item_batch_idx)
+                        seed_item_batch_idx += 1
+
+                    if seed_events:
+                        self.context.stage_runtime_events(seed_events)
+
+                    for cb in seed_callbacks:
+                        if self._stop_event.is_set():
+                            break
+                        cb_name = getattr(cb, "__name__", type(cb).__name__)
+                        try:
+                            cb()
+                            self.context.record_hook_event(
                                 request_id=f"{self.context.run_id}:seed:{parser_name}",
                                 parser_name=parser_name,
-                                scope="seed",
-                                logical_index=len(seed_events),
-                                now=now_seed_ts,
+                                hook_type="seed_callback",
+                                status="succeeded",
+                                details={"callback": cb_name},
                             )
-                        )
-                    elif callable(res):
-                        if not cfg.allow_non_durable_callbacks:
-                            raise MigrationError(
-                                f"{parser_name}.start_requests/seed yielded a non-durable callable. "
-                                "Yield a durable RuntimeEvent (PostCommitEvent, NotificationEvent, TaskStateEvent) "
-                                "instead, or pass allow_non_durable_callbacks=True temporarily during migration."
+                        except Exception as cb_exc:
+                            redacted_cb = redact_exception(cb_exc)
+                            self.context.record_hook_event(
+                                request_id=f"{self.context.run_id}:seed:{parser_name}",
+                                parser_name=parser_name,
+                                hook_type="seed_callback",
+                                status="failed",
+                                error=redacted_cb,
+                                details={"callback": cb_name},
                             )
-                        warnings.warn(
-                            f"{parser_name}.start_requests/seed yielded a non-durable callable "
-                            "under allow_non_durable_callbacks=True (best-effort only; planned for removal in 1.0.0).",
-                            DeprecationWarning,
-                            stacklevel=2,
-                        )
-                        seed_callbacks.append(res)
-                    elif res is not None:
-                        raise TypeError(
-                            f"start_requests must yield Request, Item, RuntimeEvent, or callable, got {type(res).__name__}"
-                        )
-
-                if seed_items:
-                    seed_req_id = f"{self.context.run_id}:seed:{parser_name}"
-                    ok = self.context.commit_items(
-                        seed_items,
-                        request_id=seed_req_id,
-                        lease_token="",
-                        committed_pipelines=set(),
-                        stop_event=self._stop_event,
-                    )
-                    if not ok:
-                        raise RuntimeError(
-                            f"Failed to commit seed items from {parser_name}.start_requests"
-                        )
-
-                if seed_events:
-                    self.context.stage_runtime_events(seed_events)
-
-                for cb in seed_callbacks:
-                    cb_name = getattr(cb, "__name__", type(cb).__name__)
-                    try:
-                        cb()
-                        self.context.record_hook_event(
-                            request_id=f"{self.context.run_id}:seed:{parser_name}",
-                            parser_name=parser_name,
-                            hook_type="seed_callback",
-                            status="succeeded",
-                            details={"callback": cb_name},
-                        )
-                    except Exception as cb_exc:
-                        redacted_cb = redact_exception(cb_exc)
-                        self.context.record_hook_event(
-                            request_id=f"{self.context.run_id}:seed:{parser_name}",
-                            parser_name=parser_name,
-                            hook_type="seed_callback",
-                            status="failed",
-                            error=redacted_cb,
-                            details={"callback": cb_name},
-                        )
-                        raise
+                            raise
             finally:
+                close_iter = getattr(results_iter, "close", None)
+                if callable(close_iter):
+                    try:
+                        with lock_ctx:
+                            close_iter()
+                    except Exception:
+                        pass
                 registry.close_seed_parser(parser_name, parser, owned=owned_temp)
         return seeded
+
+    def _seed_producer_loop(self) -> None:
+        try:
+            self.seed_start_requests(wait_on_full=True)
+        except BaseException as exc:
+            with self._state_lock:
+                self._seed_error = exc
+            self._stop_event.set()
+        finally:
+            self._seeding_done.set()
 
     def _reaper_loop(self) -> None:
         cfg = self.context.config
@@ -3491,10 +2806,14 @@ class RuntimeExecutor:
         with self._state_lock:
             if self._stop_event.is_set() or self._stop_requested:
                 self._status = "stopped"
+                self._execution_status = "stopped"
                 early_stop = True
             else:
                 self._status = "running"
+                self._execution_status = "running"
         if early_stop:
+            self._seeding_done.set()
+            self._started_event.set()
             self._finalize_run_resources()
             return
 
@@ -3506,6 +2825,10 @@ class RuntimeExecutor:
                 cfg.sanitized_dict(),
             )
             self.ensure_parsers_started()
+            min_idem_retention = max(
+                float(cfg.queue_governance.completed_tombstone_ttl_seconds or 0.0),
+                float(cfg.queue_governance.progress_ttl_seconds or 0.0),
+            )
             self._event_dispatcher = EventOutboxDispatcher(
                 self.context.event_outbox,
                 self.context.event_handlers,
@@ -3514,11 +2837,12 @@ class RuntimeExecutor:
                 lease_seconds=cfg.event_outbox_lease_seconds,
                 retry_backoff_seconds=cfg.event_outbox_retry_backoff_seconds,
                 record_hook_event=self.context.record_hook_event,
+                succeeded_retention_seconds=cfg.event_outbox_succeeded_retention_seconds,
+                dead_retention_seconds=cfg.event_outbox_dead_retention_seconds,
+                min_idempotency_retention_seconds=min_idem_retention,
             )
             self.context._on_events_staged = self._event_dispatcher.wake
             self._event_dispatcher.start()
-            if seed:
-                self.seed_start_requests()
 
             worker_count = max(1, cfg.thread_count)
             with self._state_lock:
@@ -3543,8 +2867,25 @@ class RuntimeExecutor:
             )
             self._reaper_thread.start()
 
+            self._seed_error = None
+            if seed:
+                self._seeding_done.clear()
+                self._seed_thread = threading.Thread(
+                    target=self._seed_producer_loop,
+                    name=f"{cfg.spider_name}-seeder",
+                    daemon=True,
+                )
+                self._seed_thread.start()
+            else:
+                self._seeding_done.set()
+
+            self._started_event.set()
+
             while not self._stop_event.is_set():
+                if self._seed_error is not None:
+                    raise self._seed_error
                 if not cfg.keep_alive:
+                    seeding_done = self._seeding_done.is_set()
                     try:
                         stats = self.context.queue.stats()
                     except QueueConnectionError as exc:
@@ -3554,10 +2895,16 @@ class RuntimeExecutor:
                         )
                         self._stop_event.wait(0.2)
                         continue
-                    if stats.active == 0 and all(w.is_idle for w in self._workers):
+                    if (
+                        seeding_done
+                        and stats.active == 0
+                        and self.is_idle()
+                    ):
+                        if self._seed_error is not None:
+                            raise self._seed_error
                         break
                     if (
-                        stats.active > 0
+                        (stats.active > 0 or not seeding_done)
                         and self._workers
                         and all(not w.is_alive() for w in self._workers)
                     ):
@@ -3566,6 +2913,9 @@ class RuntimeExecutor:
                             f"{stats.active} tasks remain active"
                         )
                 self._stop_event.wait(0.05)
+
+            if self._seed_error is not None:
+                raise self._seed_error
 
             with self._state_lock:
                 final_status = (
@@ -3582,13 +2932,17 @@ class RuntimeExecutor:
             )
             all_workers_exited = self._join_owned_threads(timeout=join_timeout)
             with self._state_lock:
+                self._execution_status = final_status
                 self._status = final_status
         except BaseException as exc:
+            self._started_event.set()
             if isinstance(exc, Exception):
                 self.error = exc
             with self._state_lock:
                 graceful = self._graceful_stop
-                self._status = "failed" if isinstance(exc, Exception) else "stopped"
+                exec_st = "failed" if isinstance(exc, Exception) else "stopped"
+                self._execution_status = exec_st
+                self._status = exec_st
                 self._stop_event.set()
             join_timeout = (
                 cfg.grace_period_seconds
@@ -3611,6 +2965,7 @@ class RuntimeExecutor:
                 if finalize_now:
                     self._finalize_run_resources()
                 else:
+                    self._capture_run_result()
                     still_alive = [w.worker_id for w in self._workers if w.is_alive()]
                     log.error(
                         "RuntimeExecutor shutdown grace period expired with live workers %s; "
@@ -3620,6 +2975,9 @@ class RuntimeExecutor:
 
     def _join_owned_threads(self, timeout: float = 10.0) -> bool:
         deadline = time.monotonic() + max(0.01, timeout)
+        if self._seed_thread is not None and self._seed_thread.is_alive():
+            remaining = max(0.0, deadline - time.monotonic())
+            self._seed_thread.join(timeout=min(2.0, max(0.05, remaining)))
         for worker in self._workers:
             remaining = max(0.0, deadline - time.monotonic())
             if worker.is_alive():

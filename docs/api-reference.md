@@ -29,6 +29,7 @@ CURL_CFFI = dict(
     ja3=None,
     akamai=None,
     extra_fp=None,
+    allow_redirects=True,
     max_redirects=30,
     proxies=None,
     proxy=None,
@@ -162,12 +163,22 @@ db.close()
 - 仅对 `TRANSIENT_MYSQL_ERRNOS`（`1040`、`1158-1161`、`1205`、`1213`、`2002`、`2003`、`2006`、`2013`、`2055`）及 `InterfaceError` 重试；耗尽必抛异常。
 - 写操作失败自动 `conn.rollback()`，所有操作 `finally` 先关 `cursor` 再释放 `conn`。
 
-### 4.2 事务收据与幂等围栏（`strider.pipelines.receipt`）
+### 4.2 事务收据、写入策略与交付语义（`strider.pipelines.receipt` / `strider.pipelines`）
 
-对于非幂等外部存储或需要强一致防重写的场景，可通过 `MysqlReceiptStore`（或 `InMemoryReceiptStore`）配合 `IdempotentPipelineWrapper` 强制执行 `UNIQUE(run_id, request_id, item_key, pipeline_name)` 与单调 `fencing_token` 校验：
+Strider 通过 `resolve_delivery_guarantee(pipeline, receipt_store)` 按真实协议能力区分三档交付语义，不会将普通外部存储包装为伪 Exactly-Once：
+
+| 交付等级 | 适用条件 | 实际保障 |
+|---|---|---|
+| `transactional` | `TransactionalPipeline`（如 `MysqlPipeline`）与同库 `MysqlReceiptStore` | 围栏锁、收据预留与业务 DML 在同一 MySQL 事务内原子提交/回滚 |
+| `native_idempotent` | Sink 实现 `write_with_idempotency_keys()` | 将确定性幂等键下推给支持原生幂等键的外部服务 |
+| `at_least_once` | 普通非事务外部存储（即使配置独立收据表或围栏） | 收据表与围栏可拦截重试和旧 Worker，但外部写入与落收据之间仍存在崩溃重放窗口 |
+
+- 关键业务可在 `RuntimeConfig(require_idempotent_sinks=True)` 下强制拒绝仅具备 `at_least_once` 的 Sink。
+- `MysqlPipeline` 支持显式 `insert_policy: InsertPolicy`（`InsertPolicy.STRICT` / `InsertPolicy.IGNORE_DUPLICATE` / `InsertPolicy.UPSERT`），`commit_with_receipts()` 返回的 `CommitResult` 独立报告 `committed_count`（真实业务写入行数）、`receipt_reserved_count`、`inserted_count`、`updated_count`、`ignored_count`、`warning_count` 与 `failed_count`。
 
 ```python
 from strider.db.mysqldb import MysqlDB
+from strider.pipelines import InsertPolicy
 from strider.pipelines.mysql_pipeline import MysqlPipeline
 from strider.pipelines.receipt import IdempotentPipelineWrapper, MysqlReceiptStore
 
@@ -180,7 +191,7 @@ receipt_store = MysqlReceiptStore(
 receipt_store.ensure_schema()
 
 pipeline = IdempotentPipelineWrapper(
-    MysqlPipeline(),
+    MysqlPipeline(db=db, insert_policy=InsertPolicy.IGNORE_DUPLICATE),
     receipt_store,
     pipeline_name="products_mysql",
 )

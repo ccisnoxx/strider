@@ -9,7 +9,17 @@ Created on 2021/3/17 10:57 下午
 """
 
 import abc
+from enum import Enum
 from typing import Any, Dict, List, Optional, Tuple
+
+
+class InsertPolicy(str, Enum):
+    """Explicit write policy for SQL pipelines when encountering duplicate or invalid rows."""
+
+    STRICT = "strict"
+    IGNORE_DUPLICATE = "ignore_duplicate"
+    UPSERT = "upsert"
+
 
 DELIVERY_GUARANTEE_TRANSACTIONAL = "transactional"
 DELIVERY_GUARANTEE_NATIVE_IDEMPOTENT = "native_idempotent"

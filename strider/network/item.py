@@ -8,12 +8,39 @@ Created on 2018-07-26 22:28:10
 @email:  boris_liu@foxmail.com
 """
 
+import hashlib
+import json
 import re
 from reprlib import recursive_repr
-from typing import List, Optional, Tuple
+from typing import Any, List, Optional, Tuple
 
 import strider.utils.tools as tools
 from strider.utils.redact import redact_value
+
+
+def _typed_canonical_value(value: Any) -> Any:
+    """Tag Python types explicitly so 0, False, '', None, and missing never collide."""
+    if value is None:
+        return ["null", None]
+    if isinstance(value, bool):
+        return ["bool", value]
+    if isinstance(value, int):
+        return ["int", value]
+    if isinstance(value, float):
+        return ["float", value]
+    if isinstance(value, str):
+        return ["str", value]
+    if isinstance(value, (list, tuple)):
+        return ["list", [_typed_canonical_value(v) for v in value]]
+    if isinstance(value, dict):
+        return [
+            "dict",
+            [
+                [str(k), _typed_canonical_value(v)]
+                for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))
+            ],
+        ]
+    return [type(value).__name__, str(value)]
 
 
 class ItemMetaclass(type):
@@ -187,17 +214,45 @@ class Item(metaclass=ItemMetaclass):
 
     @property
     def fingerprint(self):
-        args = []
-        for key, value in self.to_dict.items():
-            if value:
-                if (self.unique_key and key in self.unique_key) or not self.unique_key:
-                    args.append(key + str(value))
-
-        if args:
-            args = sorted(args)
-            return tools.get_md5(*args)
-        else:
+        data = self.to_dict
+        if not data:
             return None
+        if self.unique_key:
+            selected = {
+                str(k): (
+                    _typed_canonical_value(data[k])
+                    if k in data
+                    else ["missing", None]
+                )
+                for k in sorted(str(uk) for uk in self.unique_key)
+            }
+            if all(v[0] in ("missing", "null") for v in selected.values()):
+                return None
+        else:
+            selected = {
+                str(k): _typed_canonical_value(v)
+                for k, v in sorted(data.items(), key=lambda kv: str(kv[0]))
+                if v is not None
+            }
+            if not selected:
+                return None
+
+        schema_ver_raw = getattr(self, "__schema_version__", None)
+        if schema_ver_raw is None:
+            schema_ver_raw = getattr(self, "schema_version", 1)
+        canonical = json.dumps(
+            {
+                "v": 2,
+                "table": str(self.table_name or ""),
+                "schema_version": str(schema_ver_raw),
+                "fields": selected,
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:32]
 
     def to_UpdateItem(self):
         update_item = UpdateItem(**self.__dict__)

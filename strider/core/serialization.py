@@ -16,10 +16,13 @@ import functools
 import hashlib
 import http.cookiejar as cookiejar
 import inspect
+import ipaddress
 import json
 import math
 import threading
+import time
 from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Optional, Tuple
+from urllib.parse import urlparse
 import uuid
 
 from strider.utils.log import log
@@ -29,6 +32,28 @@ REQUEST_SCHEMA_VERSION = 2
 
 _BYTES_ENVELOPE_KEY = "__strider_b64__"
 _ESCAPED_ENVELOPE_KEY = "__strider_escaped__"
+_COOKIEJAR_ENVELOPE_KEY = "__strider_cookiejar__"
+_COOKIE_ENTRY_FIELDS = frozenset(
+    {
+        "version",
+        "name",
+        "value",
+        "port",
+        "port_specified",
+        "domain",
+        "domain_specified",
+        "domain_initial_dot",
+        "path",
+        "path_specified",
+        "secure",
+        "expires",
+        "discard",
+        "comment",
+        "comment_url",
+        "rest",
+        "rfc2109",
+    }
+)
 _SENSITIVE_V2_TOP_FIELDS = ("headers", "cookies", "body", "json")
 _SENSITIVE_V2_OPTION_FIELDS = ("auth", "proxy_auth", "proxies", "proxy")
 
@@ -113,6 +138,343 @@ class SerializationError(ValueError):
 
 class DeserializationError(ValueError):
     """Raised when a serialized payload fails schema or security validation."""
+
+
+def extract_cookiejar(raw: Any) -> Optional[cookiejar.CookieJar]:
+    """Return the underlying CookieJar if `raw` is a CookieJar or wraps `.jar`."""
+    if isinstance(raw, cookiejar.CookieJar):
+        return raw
+    inner = getattr(raw, "jar", None)
+    if isinstance(inner, cookiejar.CookieJar):
+        return inner
+    return None
+
+
+def is_cookiejar_envelope(value: Any) -> bool:
+    return (
+        isinstance(value, Mapping)
+        and len(value) == 1
+        and _COOKIEJAR_ENVELOPE_KEY in value
+    )
+
+
+def serialize_cookiejar(jar: cookiejar.CookieJar) -> Dict[str, Any]:
+    """Serialize a CookieJar into a canonical JSON-safe envelope preserving RFC 6265 scope."""
+    entries: List[Dict[str, Any]] = []
+    for c in jar:
+        raw_rest = getattr(c, "_rest", None)
+        rest_dict: Dict[str, Optional[str]] = {}
+        if isinstance(raw_rest, Mapping):
+            for rk, rv in sorted(raw_rest.items(), key=lambda kv: str(kv[0])):
+                rest_dict[str(rk)] = None if rv is None else str(rv)
+        expires_val = c.expires
+        if expires_val is not None:
+            expires_val = int(expires_val)
+        entries.append(
+            {
+                "version": int(getattr(c, "version", 0) or 0),
+                "name": str(c.name),
+                "value": None if c.value is None else str(c.value),
+                "port": None if c.port is None else str(c.port),
+                "port_specified": bool(c.port_specified),
+                "domain": str(c.domain or ""),
+                "domain_specified": bool(c.domain_specified),
+                "domain_initial_dot": bool(c.domain_initial_dot),
+                "path": str(c.path or "/"),
+                "path_specified": bool(c.path_specified),
+                "secure": bool(c.secure),
+                "expires": expires_val,
+                "discard": bool(c.discard),
+                "comment": None if c.comment is None else str(c.comment),
+                "comment_url": None if c.comment_url is None else str(c.comment_url),
+                "rest": rest_dict,
+                "rfc2109": bool(getattr(c, "rfc2109", False)),
+            }
+        )
+    entries.sort(
+        key=lambda e: (
+            e["domain"].lower(),
+            e["path"],
+            e["name"],
+            e["port"] or "",
+            bool(e["secure"]),
+            bool(e["domain_initial_dot"]),
+            "" if e["value"] is None else e["value"],
+        )
+    )
+    return {_COOKIEJAR_ENVELOPE_KEY: entries}
+
+
+def deserialize_cookiejar(envelope: Any) -> cookiejar.CookieJar:
+    """Strictly deserialize a serialized CookieJar envelope back into a CookieJar."""
+    if not is_cookiejar_envelope(envelope):
+        raise DeserializationError("Invalid CookieJar envelope")
+    raw_entries = envelope[_COOKIEJAR_ENVELOPE_KEY]
+    if not isinstance(raw_entries, list):
+        raise DeserializationError(
+            f"{_COOKIEJAR_ENVELOPE_KEY!r} must be a list of cookie objects"
+        )
+    jar = cookiejar.CookieJar()
+    for idx, entry in enumerate(raw_entries):
+        if not isinstance(entry, dict):
+            raise DeserializationError(
+                f"Cookie entry at index {idx} must be a JSON object"
+            )
+        unknown = set(entry.keys()) - _COOKIE_ENTRY_FIELDS
+        if unknown:
+            raise DeserializationError(
+                f"Unexpected fields in cookie entry {idx}: {sorted(unknown)}"
+            )
+        name = entry.get("name")
+        if not isinstance(name, str) or not name:
+            raise DeserializationError(
+                f"Cookie entry {idx} 'name' must be a non-empty string"
+            )
+        value = entry.get("value")
+        if value is not None and not isinstance(value, str):
+            raise DeserializationError(
+                f"Cookie entry {idx} 'value' must be a string or null"
+            )
+        version = entry.get("version", 0)
+        if isinstance(version, bool) or not isinstance(version, int):
+            raise DeserializationError(
+                f"Cookie entry {idx} 'version' must be an integer"
+            )
+        port = entry.get("port")
+        if port is not None and not isinstance(port, str):
+            raise DeserializationError(
+                f"Cookie entry {idx} 'port' must be a string or null"
+            )
+        domain = entry.get("domain", "")
+        if not isinstance(domain, str):
+            raise DeserializationError(
+                f"Cookie entry {idx} 'domain' must be a string"
+            )
+        path = entry.get("path", "/")
+        if not isinstance(path, str):
+            raise DeserializationError(
+                f"Cookie entry {idx} 'path' must be a string"
+            )
+        expires = entry.get("expires")
+        if expires is not None and (
+            isinstance(expires, bool) or not isinstance(expires, (int, float))
+        ):
+            raise DeserializationError(
+                f"Cookie entry {idx} 'expires' must be a number or null"
+            )
+        comment = entry.get("comment")
+        if comment is not None and not isinstance(comment, str):
+            raise DeserializationError(
+                f"Cookie entry {idx} 'comment' must be a string or null"
+            )
+        comment_url = entry.get("comment_url")
+        if comment_url is not None and not isinstance(comment_url, str):
+            raise DeserializationError(
+                f"Cookie entry {idx} 'comment_url' must be a string or null"
+            )
+        rest = entry.get("rest")
+        if rest is None:
+            rest = {}
+        elif not isinstance(rest, dict) or not all(
+            isinstance(k, str) and (v is None or isinstance(v, str))
+            for k, v in rest.items()
+        ):
+            raise DeserializationError(
+                f"Cookie entry {idx} 'rest' must be a mapping of string keys to string/null values"
+            )
+        bool_vals: Dict[str, bool] = {}
+        for bf, default_val in (
+            ("port_specified", False),
+            ("domain_specified", bool(domain)),
+            ("domain_initial_dot", domain.startswith(".")),
+            ("path_specified", bool(path)),
+            ("secure", False),
+            ("discard", expires is None),
+            ("rfc2109", False),
+        ):
+            raw_b = entry.get(bf, default_val)
+            if not isinstance(raw_b, bool):
+                raise DeserializationError(
+                    f"Cookie entry {idx} {bf!r} must be a boolean"
+                )
+            bool_vals[bf] = raw_b
+
+        jar.set_cookie(
+            cookiejar.Cookie(
+                version=version,
+                name=name,
+                value=value,
+                port=port,
+                port_specified=bool_vals["port_specified"],
+                domain=domain,
+                domain_specified=bool_vals["domain_specified"],
+                domain_initial_dot=bool_vals["domain_initial_dot"],
+                path=path or "/",
+                path_specified=bool_vals["path_specified"],
+                secure=bool_vals["secure"],
+                expires=None if expires is None else int(expires),
+                discard=bool_vals["discard"],
+                comment=comment,
+                comment_url=comment_url,
+                rest=dict(rest),
+                rfc2109=bool_vals["rfc2109"],
+            )
+        )
+    return jar
+
+
+def _is_ip_literal(host: str) -> bool:
+    if not host:
+        return False
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return False
+
+
+def cookie_matches_url(
+    cookie: cookiejar.Cookie,
+    url: str,
+    *,
+    now: Optional[float] = None,
+) -> bool:
+    """Evaluate RFC 6265 §5.4 cookie selection rules for a target URL."""
+    check_now = time.time() if now is None else float(now)
+    if cookie.expires is not None and cookie.expires <= check_now:
+        return False
+
+    parsed = urlparse(url or "")
+    scheme = (parsed.scheme or "").lower()
+    if cookie.secure and scheme not in ("https", "wss"):
+        return False
+
+    if cookie.port_specified and cookie.port:
+        allowed_ports = {
+            p.strip() for p in str(cookie.port).split(",") if p.strip()
+        }
+        req_port = parsed.port
+        if req_port is None:
+            if scheme in ("https", "wss"):
+                req_port = 443
+            elif scheme in ("http", "ws"):
+                req_port = 80
+        if req_port is None or str(req_port) not in allowed_ports:
+            return False
+
+    raw_domain = (cookie.domain or "").lower().rstrip(".")
+    if raw_domain:
+        req_host = (parsed.hostname or "").lower().rstrip(".")
+        if not req_host:
+            return False
+        is_domain_cookie = bool(cookie.domain_initial_dot) or raw_domain.startswith(".")
+        base_domain = raw_domain.lstrip(".")
+        if not base_domain:
+            return False
+        if is_domain_cookie:
+            if req_host != base_domain:
+                if _is_ip_literal(req_host) or not req_host.endswith("." + base_domain):
+                    return False
+        else:
+            if req_host != base_domain:
+                return False
+    elif cookie.domain_specified:
+        return False
+
+    cookie_path = cookie.path or "/"
+    req_path = parsed.path or "/"
+    if req_path != cookie_path:
+        if not req_path.startswith(cookie_path):
+            return False
+        if not cookie_path.endswith("/") and req_path[len(cookie_path)] != "/":
+            return False
+
+    return True
+
+
+def _clone_cookie(
+    cookie: cookiejar.Cookie, *, normalize_for_curl: bool = False
+) -> cookiejar.Cookie:
+    raw_rest = getattr(cookie, "_rest", None)
+    rest_copy = dict(raw_rest) if isinstance(raw_rest, Mapping) else {}
+    is_domain_cookie = bool(cookie.domain_initial_dot) or (
+        isinstance(cookie.domain, str) and cookie.domain.startswith(".")
+    )
+    domain_specified = (
+        is_domain_cookie if normalize_for_curl else bool(cookie.domain_specified)
+    )
+    return cookiejar.Cookie(
+        version=int(getattr(cookie, "version", 0) or 0),
+        name=cookie.name,
+        value=cookie.value,
+        port=cookie.port,
+        port_specified=bool(cookie.port_specified),
+        domain=cookie.domain,
+        domain_specified=domain_specified,
+        domain_initial_dot=bool(cookie.domain_initial_dot),
+        path=cookie.path or "/",
+        path_specified=bool(cookie.path_specified),
+        secure=bool(cookie.secure),
+        expires=cookie.expires,
+        discard=bool(cookie.discard),
+        comment=cookie.comment,
+        comment_url=cookie.comment_url,
+        rest=rest_copy,
+        rfc2109=bool(getattr(cookie, "rfc2109", False)),
+    )
+
+
+def clone_cookiejar(
+    jar: cookiejar.CookieJar, *, normalize_for_curl: bool = False
+) -> cookiejar.CookieJar:
+    cloned = cookiejar.CookieJar()
+    for c in jar:
+        cloned.set_cookie(_clone_cookie(c, normalize_for_curl=normalize_for_curl))
+    return cloned
+
+
+def filter_cookiejar_for_url(
+    jar: cookiejar.CookieJar,
+    url: Optional[str],
+    *,
+    now: Optional[float] = None,
+    normalize_for_curl: bool = False,
+) -> cookiejar.CookieJar:
+    """Return a CookieJar containing only non-expired cookies eligible for `url`."""
+    check_now = time.time() if now is None else float(now)
+    filtered = cookiejar.CookieJar()
+    for c in jar:
+        if url:
+            if not cookie_matches_url(c, url, now=check_now):
+                continue
+        elif c.expires is not None and c.expires <= check_now:
+            continue
+        filtered.set_cookie(_clone_cookie(c, normalize_for_curl=normalize_for_curl))
+    return filtered
+
+
+def select_cookies_for_url(
+    jar: cookiejar.CookieJar,
+    url: str,
+    *,
+    now: Optional[float] = None,
+) -> Dict[str, str]:
+    """Select name->value cookies matching `url` per RFC 6265 §5.4 (most specific wins)."""
+    check_now = time.time() if now is None else float(now)
+    matched = [c for c in jar if cookie_matches_url(c, url, now=check_now)]
+    matched.sort(
+        key=lambda c: (
+            len(c.path or "/"),
+            0 if (c.domain_initial_dot or (c.domain or "").startswith(".")) else 1,
+            len((c.domain or "").lstrip(".")),
+            1 if c.secure else 0,
+        )
+    )
+    selected: Dict[str, str] = {}
+    for c in matched:
+        if c.value is not None:
+            selected[c.name] = c.value
+    return selected
 
 
 _DISALLOWED_PARSER_METHODS = frozenset(
@@ -359,8 +721,9 @@ def safe_dumps(
     allow_bytes_envelope: bool = False,
     max_depth: int = DEFAULT_MAX_JSON_DEPTH,
     max_nodes: int = DEFAULT_MAX_JSON_NODES,
+    sort_keys: bool = True,
 ) -> str:
-    """Serialize data strictly to UTF-8 JSON (never pickle, never repr)."""
+    """Serialize data strictly to canonical UTF-8 JSON (never pickle, never repr)."""
     normalized = ensure_json_safe(
         data,
         allow_bytes_envelope=allow_bytes_envelope,
@@ -368,7 +731,11 @@ def safe_dumps(
         max_nodes=max_nodes,
     )
     return json.dumps(
-        normalized, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+        normalized,
+        ensure_ascii=False,
+        sort_keys=sort_keys,
+        separators=(",", ":"),
+        allow_nan=False,
     )
 
 
@@ -1090,10 +1457,11 @@ def serialize_request_v2(
     body = req_kwargs.get("data")
     json_body = req_kwargs.get("json")
     raw_cookies = req_kwargs.get("cookies")
-    if hasattr(raw_cookies, "get_dict") and callable(raw_cookies.get_dict):
+    raw_jar = extract_cookiejar(raw_cookies)
+    if raw_jar is not None:
+        cookies = serialize_cookiejar(raw_jar)
+    elif hasattr(raw_cookies, "get_dict") and callable(raw_cookies.get_dict):
         cookies = raw_cookies.get_dict()
-    elif isinstance(raw_cookies, cookiejar.CookieJar):
-        cookies = {c.name: c.value for c in raw_cookies}
     else:
         cookies = raw_cookies
 
@@ -1102,7 +1470,7 @@ def serialize_request_v2(
     )
 
     options = {}
-    for opt_key in _V2_ALLOWED_OPTIONS:
+    for opt_key in sorted(_V2_ALLOWED_OPTIONS):
         if opt_key in req_kwargs and req_kwargs[opt_key] is not None:
             options[opt_key] = ensure_json_safe(
                 req_kwargs[opt_key], path=f"options.{opt_key}"
@@ -1439,7 +1807,10 @@ def deserialize_request_v2(
         req_kwargs["json"] = raw_json
     raw_cookies = _decrypt_sensitive(data.get("cookies"), "cookies")
     if raw_cookies is not None:
-        req_kwargs["cookies"] = raw_cookies
+        if is_cookiejar_envelope(raw_cookies):
+            req_kwargs["cookies"] = deserialize_cookiejar(raw_cookies)
+        else:
+            req_kwargs["cookies"] = raw_cookies
 
     for opt_k, opt_v in options.items():
         if opt_k == "timeout" and isinstance(opt_v, list) and len(opt_v) == 2:

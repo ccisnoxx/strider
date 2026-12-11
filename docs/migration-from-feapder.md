@@ -63,7 +63,7 @@ Strider 为完全独立的 Python 包与命令行工具（不提供 `feapder` �
 
 - **Fail-Fast 初始化与脱敏**：连接失败立即抛出 `MysqlConnectionError`，日志、异常与 `repr` 绝不打印明文密码。
 - **写操作异常上抛**：`add` / `add_batch` / `update` / `delete` / `execute` / `find` 仅对瞬时 `errno` 重试，写失败自动回滚，重试耗尽一律抛异常（原判断 `if db.add(sql) is None:` 的业务代码需改为 `try ... except Exception:`）。
-- **At-least-once + 幂等收据**：业务表应建唯一索引并配合 `UpdateItem`；对非幂等外部存储建议使用 `MysqlReceiptStore` + `IdempotentPipelineWrapper` 执行收据去重与 `fencing_token` 围栏校验。
+- **交付语义分级与幂等收据**：同库 `MysqlPipeline + MysqlReceiptStore` 提供单事务 `transactional` 提交，并可通过 `InsertPolicy` 显式控制冲突策略；支持 `write_with_idempotency_keys()` 的目标提供 `native_idempotent`；普通非事务外部存储即使配合独立收据表与 `fencing_token` 围栏仍属 `at_least_once`（写外部与落收据之间存在崩溃重复窗口），业务侧应设计唯一键或开启 `require_idempotent_sinks=True`。
 
 ### 3.5 序列化安全（禁用 `eval` 与 `pickle`）
 

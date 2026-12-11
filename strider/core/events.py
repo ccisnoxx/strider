@@ -434,6 +434,8 @@ class OutboxEventRecord:
 class EventOutboxStore(ABC):
     """Abstract persistent Outbox store for RuntimeEvent reliable delivery."""
 
+    supports_lease_renewal: bool = False
+
     @abstractmethod
     def stage_events(self, events: Sequence[RuntimeEvent]) -> Tuple[int, List[str]]:
         """
@@ -454,6 +456,29 @@ class EventOutboxStore(ABC):
     @abstractmethod
     def ack_event(self, event_id: str, lease_token: str) -> bool:
         """Mark a LEASED event as SUCCEEDED iff `lease_token` still owns it."""
+
+    def renew_event(
+        self,
+        event_id: str,
+        lease_token: str,
+        *,
+        lease_seconds: float = 30.0,
+    ) -> bool:
+        """Extend lease expiry for a LEASED event iff `lease_token` still owns it."""
+        return False
+
+    def renew_events(
+        self,
+        event_tokens: Sequence[Tuple[str, str]],
+        *,
+        lease_seconds: float = 30.0,
+    ) -> int:
+        """Extend leases for a batch of `(event_id, lease_token)` pairs; returns renewed count."""
+        renewed = 0
+        for eid, tok in event_tokens:
+            if self.renew_event(eid, tok, lease_seconds=lease_seconds):
+                renewed += 1
+        return renewed
 
     @abstractmethod
     def nack_event(
@@ -504,9 +529,45 @@ class EventOutboxStore(ABC):
         """Return count of PENDING events whose `next_retry_at <= now` (immediately drainable)."""
         return int(self.stats().get(EventStatus.PENDING.value, 0))
 
+    def next_pending_delay_seconds(self) -> Optional[float]:
+        """Return seconds until the earliest PENDING event becomes due, or None if none pending."""
+        return None
+
     @abstractmethod
     def has_staged_for_request(self, request_id: str) -> bool:
         """Return True iff at least one event has already been staged for `request_id`."""
+
+    def purge_terminal_events(
+        self,
+        *,
+        succeeded_max_age_seconds: Optional[float] = None,
+        dead_max_age_seconds: Optional[float] = None,
+        min_idempotency_retention_seconds: float = 0.0,
+        limit: int = 500,
+    ) -> Dict[str, int]:
+        """
+        Purge aged SUCCEEDED and/or DEAD events together with their metadata and idempotency keys.
+        Raises ValueError if `succeeded_max_age_seconds` is shorter than `min_idempotency_retention_seconds`.
+        """
+        if (
+            succeeded_max_age_seconds is not None
+            and float(succeeded_max_age_seconds) < float(min_idempotency_retention_seconds)
+        ):
+            raise ValueError(
+                f"succeeded_max_age_seconds ({succeeded_max_age_seconds}) must be >= "
+                f"min_idempotency_retention_seconds ({min_idempotency_retention_seconds})"
+            )
+        return {"succeeded": 0, "dead": 0}
+
+    def retention_stats(self) -> Dict[str, Any]:
+        """Return counts plus oldest pending/succeeded/dead ages for observability."""
+        st = self.stats()
+        return {
+            **st,
+            "oldest_pending_age_seconds": None,
+            "oldest_succeeded_age_seconds": None,
+            "oldest_dead_age_seconds": None,
+        }
 
     def close(self) -> None:
         pass
@@ -514,6 +575,8 @@ class EventOutboxStore(ABC):
 
 class InMemoryEventOutboxStore(EventOutboxStore):
     """Thread-safe in-memory EventOutboxStore mirroring RedisEventOutboxStore semantics."""
+
+    supports_lease_renewal: bool = True
 
     def __init__(self, *, clock: Callable[[], float] = time.time):
         self._clock = clock
@@ -643,6 +706,51 @@ class InMemoryEventOutboxStore(EventOutboxStore):
             meta["lease_expires_at"] = 0.0
             meta["updated_at"] = now
             return True
+
+    def renew_event(
+        self,
+        event_id: str,
+        lease_token: str,
+        *,
+        lease_seconds: float = 30.0,
+    ) -> bool:
+        now = float(self._clock())
+        with self._lock:
+            meta = self._meta.get(event_id)
+            if (
+                meta is None
+                or meta["status"] != EventStatus.LEASED.value
+                or meta.get("lease_token") != lease_token
+            ):
+                return False
+            meta["lease_expires_at"] = now + max(0.1, float(lease_seconds))
+            meta["updated_at"] = now
+            return True
+
+    def renew_events(
+        self,
+        event_tokens: Sequence[Tuple[str, str]],
+        *,
+        lease_seconds: float = 30.0,
+    ) -> int:
+        if not event_tokens:
+            return 0
+        now = float(self._clock())
+        ttl = max(0.1, float(lease_seconds))
+        renewed = 0
+        with self._lock:
+            for event_id, lease_token in event_tokens:
+                meta = self._meta.get(event_id)
+                if (
+                    meta is None
+                    or meta["status"] != EventStatus.LEASED.value
+                    or meta.get("lease_token") != lease_token
+                ):
+                    continue
+                meta["lease_expires_at"] = now + ttl
+                meta["updated_at"] = now
+                renewed += 1
+        return renewed
 
     def nack_event(
         self,
@@ -775,11 +883,123 @@ class InMemoryEventOutboxStore(EventOutboxStore):
                 and float(meta.get("next_retry_at", 0.0)) <= now
             )
 
+    def next_pending_delay_seconds(self) -> Optional[float]:
+        now = float(self._clock())
+        earliest: Optional[float] = None
+        with self._lock:
+            for meta in self._meta.values():
+                if meta["status"] != EventStatus.PENDING.value:
+                    continue
+                ts = float(meta.get("next_retry_at", 0.0))
+                if earliest is None or ts < earliest:
+                    earliest = ts
+        if earliest is None:
+            return None
+        return max(0.0, earliest - now)
+
     def has_staged_for_request(self, request_id: str) -> bool:
         if not request_id:
             return False
         with self._lock:
             return bool(self._request_events.get(request_id))
+
+    def purge_terminal_events(
+        self,
+        *,
+        succeeded_max_age_seconds: Optional[float] = None,
+        dead_max_age_seconds: Optional[float] = None,
+        min_idempotency_retention_seconds: float = 0.0,
+        limit: int = 500,
+    ) -> Dict[str, int]:
+        if (
+            succeeded_max_age_seconds is not None
+            and float(succeeded_max_age_seconds) < float(min_idempotency_retention_seconds)
+        ):
+            raise ValueError(
+                f"succeeded_max_age_seconds ({succeeded_max_age_seconds}) must be >= "
+                f"min_idempotency_retention_seconds ({min_idempotency_retention_seconds})"
+            )
+        if limit <= 0:
+            return {"succeeded": 0, "dead": 0}
+        now = float(self._clock())
+        purged_succ = 0
+        purged_dead = 0
+
+        def _delete_locked(eid: str) -> None:
+            ev = self._events.pop(eid, None)
+            self._meta.pop(eid, None)
+            if ev is not None:
+                if ev.idempotency_key and self._idem_to_id.get(ev.idempotency_key) == eid:
+                    self._idem_to_id.pop(ev.idempotency_key, None)
+                if ev.request_id:
+                    req_set = self._request_events.get(ev.request_id)
+                    if req_set is not None:
+                        req_set.discard(eid)
+                        if not req_set:
+                            self._request_events.pop(ev.request_id, None)
+
+        with self._lock:
+            if succeeded_max_age_seconds is not None and float(succeeded_max_age_seconds) >= 0:
+                cutoff = now - float(succeeded_max_age_seconds)
+                candidates = [
+                    (float(meta.get("updated_at", 0.0)), eid)
+                    for eid, meta in self._meta.items()
+                    if meta["status"] == EventStatus.SUCCEEDED.value
+                    and float(meta.get("updated_at", 0.0)) <= cutoff
+                ]
+                candidates.sort(key=lambda pair: (pair[0], pair[1]))
+                for _, eid in candidates[:limit]:
+                    _delete_locked(eid)
+                    purged_succ += 1
+
+            if dead_max_age_seconds is not None and float(dead_max_age_seconds) >= 0:
+                cutoff = now - float(dead_max_age_seconds)
+                candidates = [
+                    (float(meta.get("updated_at", 0.0)), eid)
+                    for eid, meta in self._meta.items()
+                    if meta["status"] == EventStatus.DEAD.value
+                    and float(meta.get("updated_at", 0.0)) <= cutoff
+                ]
+                candidates.sort(key=lambda pair: (pair[0], pair[1]))
+                for _, eid in candidates[:limit]:
+                    _delete_locked(eid)
+                    purged_dead += 1
+        return {"succeeded": purged_succ, "dead": purged_dead}
+
+    def retention_stats(self) -> Dict[str, Any]:
+        now = float(self._clock())
+        counts = {s.value: 0 for s in EventStatus}
+        oldest_pending: Optional[float] = None
+        oldest_succ: Optional[float] = None
+        oldest_dead: Optional[float] = None
+        with self._lock:
+            for meta in self._meta.values():
+                st = str(meta["status"])
+                counts[st] = counts.get(st, 0) + 1
+                if st == EventStatus.PENDING.value:
+                    ts = float(meta.get("next_retry_at", 0.0))
+                    if oldest_pending is None or ts < oldest_pending:
+                        oldest_pending = ts
+                elif st == EventStatus.SUCCEEDED.value:
+                    ts = float(meta.get("updated_at", 0.0))
+                    if oldest_succ is None or ts < oldest_succ:
+                        oldest_succ = ts
+                elif st == EventStatus.DEAD.value:
+                    ts = float(meta.get("updated_at", 0.0))
+                    if oldest_dead is None or ts < oldest_dead:
+                        oldest_dead = ts
+        return {
+            **counts,
+            "oldest_pending_age_seconds": (
+                max(0.0, now - oldest_pending) if oldest_pending is not None else None
+            ),
+            "oldest_succeeded_age_seconds": (
+                max(0.0, now - oldest_succ) if oldest_succ is not None else None
+            ),
+            "oldest_dead_age_seconds": (
+                max(0.0, now - oldest_dead) if oldest_dead is not None else None
+            ),
+        }
 
 
 _REDIS_OUTBOX_STAGE_LUA = """
@@ -1047,6 +1267,105 @@ local now = tonumber(t[1]) + (tonumber(t[2]) / 1000000.0)
 return tonumber(redis.call("ZCOUNT", KEYS[1], "-inf", now)) or 0
 """
 
+_REDIS_OUTBOX_RENEW_LUA = """
+if redis.replicate_commands then
+    pcall(redis.replicate_commands)
+end
+local t = redis.call("TIME")
+local now = tonumber(t[1]) + (tonumber(t[2]) / 1000000.0)
+local leased_key = KEYS[1]
+local meta_key = KEYS[2]
+
+local lease_seconds = tonumber(ARGV[1]) or 30.0
+if lease_seconds < 0.1 then
+    lease_seconds = 0.1
+end
+local renewed = 0
+for i = 2, #ARGV, 2 do
+    local eid = ARGV[i]
+    local tok = ARGV[i + 1]
+    if eid and tok then
+        local raw_meta = redis.call("HGET", meta_key, eid)
+        if raw_meta then
+            local meta = cjson.decode(raw_meta)
+            if meta.status == "leased" and meta.lease_token == tok then
+                local expires = now + lease_seconds
+                meta.lease_expires_at = expires
+                meta.updated_at = now
+                redis.call("HSET", meta_key, eid, cjson.encode(meta))
+                redis.call("ZADD", leased_key, expires, eid)
+                renewed = renewed + 1
+            end
+        end
+    end
+end
+return renewed
+"""
+
+_REDIS_OUTBOX_PURGE_LUA = """
+if redis.replicate_commands then
+    pcall(redis.replicate_commands)
+end
+local succeeded_key = KEYS[1]
+local dead_key = KEYS[2]
+local idem_key = KEYS[3]
+local data_key = KEYS[4]
+local meta_key = KEYS[5]
+local req_key = KEYS[6]
+
+local succ_max_age = tonumber(ARGV[1]) or -1
+local dead_max_age = tonumber(ARGV[2]) or -1
+local limit = tonumber(ARGV[3]) or 500
+local explicit_now = ARGV[4] or ""
+
+local now
+if explicit_now ~= "" then
+    now = tonumber(explicit_now)
+else
+    local t = redis.call("TIME")
+    now = tonumber(t[1]) + (tonumber(t[2]) / 1000000.0)
+end
+
+local function purge_zset(zkey, max_age)
+    if max_age < 0 or limit <= 0 then
+        return 0
+    end
+    local cutoff = now - max_age
+    local expired = redis.call("ZRANGEBYSCORE", zkey, "-inf", cutoff, "LIMIT", 0, limit)
+    local removed = 0
+    for _, eid in ipairs(expired) do
+        local raw_data = redis.call("HGET", data_key, eid)
+        redis.call("ZREM", zkey, eid)
+        redis.call("HDEL", data_key, eid)
+        redis.call("HDEL", meta_key, eid)
+        if raw_data then
+            local ok, ev = pcall(cjson.decode, raw_data)
+            if ok and type(ev) == "table" then
+                local ikey = ev.idempotency_key
+                if ikey and ikey ~= "" then
+                    if redis.call("HGET", idem_key, ikey) == eid then
+                        redis.call("HDEL", idem_key, ikey)
+                    end
+                end
+                local rid = ev.request_id
+                if rid and rid ~= "" then
+                    local left = tonumber(redis.call("HINCRBY", req_key, rid, -1)) or 0
+                    if left <= 0 then
+                        redis.call("HDEL", req_key, rid)
+                    end
+                end
+            end
+        end
+        removed = removed + 1
+    end
+    return removed
+end
+
+local p_succ = purge_zset(succeeded_key, succ_max_age)
+local p_dead = purge_zset(dead_key, dead_max_age)
+return { p_succ, p_dead }
+"""
+
 
 def _to_str(val: Any) -> str:
     if isinstance(val, bytes):
@@ -1058,6 +1377,8 @@ class RedisEventOutboxStore(EventOutboxStore):
     """
     Redis Cluster-safe single-slot EventOutboxStore powered by server-TIME Lua scripts.
     """
+
+    supports_lease_renewal: bool = True
 
     def __init__(
         self,
@@ -1116,6 +1437,8 @@ class RedisEventOutboxStore(EventOutboxStore):
         self._script_reap = self._redis.register_script(_REDIS_OUTBOX_REAP_LUA)
         self._script_replay = self._redis.register_script(_REDIS_OUTBOX_REPLAY_LUA)
         self._script_due_count = self._redis.register_script(_REDIS_OUTBOX_DUE_COUNT_LUA)
+        self._script_renew = self._redis.register_script(_REDIS_OUTBOX_RENEW_LUA)
+        self._script_purge = self._redis.register_script(_REDIS_OUTBOX_PURGE_LUA)
 
     @staticmethod
     def _decode_record(raw_data: Any, raw_meta: Any) -> OutboxEventRecord:
@@ -1216,6 +1539,47 @@ class RedisEventOutboxStore(EventOutboxStore):
         )
         return code == 1
 
+    def renew_event(
+        self,
+        event_id: str,
+        lease_token: str,
+        *,
+        lease_seconds: float = 30.0,
+    ) -> bool:
+        return (
+            self.renew_events(
+                [(event_id, lease_token)], lease_seconds=lease_seconds
+            )
+            == 1
+        )
+
+    def renew_events(
+        self,
+        event_tokens: Sequence[Tuple[str, str]],
+        *,
+        lease_seconds: float = 30.0,
+    ) -> int:
+        pairs = [(str(eid), str(tok)) for eid, tok in event_tokens if eid and tok]
+        if not pairs:
+            return 0
+        ttl = max(0.1, float(lease_seconds))
+        total = 0
+        chunk_size = 256
+        for start in range(0, len(pairs), chunk_size):
+            chunk = pairs[start : start + chunk_size]
+            flat_args: List[Any] = [ttl]
+            for eid, tok in chunk:
+                flat_args.append(eid)
+                flat_args.append(tok)
+            total += int(
+                self._script_renew(
+                    keys=[self.key_leased, self.key_meta],
+                    args=flat_args,
+                )
+                or 0
+            )
+        return total
+
     def nack_event(
         self,
         event_id: str,
@@ -1312,6 +1676,20 @@ class RedisEventOutboxStore(EventOutboxStore):
     def due_pending_count(self) -> int:
         return int(self._script_due_count(keys=[self.key_ready], args=[]) or 0)
 
+    def next_pending_delay_seconds(self) -> Optional[float]:
+        rows = self._redis.zrange(self.key_ready, 0, 0, withscores=True)
+        if not rows:
+            return None
+        earliest = float(rows[0][1])
+        try:
+            raw_t = self._redis.time()
+            if isinstance(raw_t, dict):
+                raw_t = next(iter(raw_t.values()))
+            now = float(raw_t[0]) + float(raw_t[1]) / 1_000_000.0
+        except Exception:
+            now = time.time()
+        return max(0.0, earliest - now)
+
     def has_staged_for_request(self, request_id: str) -> bool:
         if not request_id:
             return False
@@ -1322,6 +1700,91 @@ class RedisEventOutboxStore(EventOutboxStore):
             return int(_to_str(raw)) > 0
         except ValueError:
             return False
+
+    def purge_terminal_events(
+        self,
+        *,
+        succeeded_max_age_seconds: Optional[float] = None,
+        dead_max_age_seconds: Optional[float] = None,
+        min_idempotency_retention_seconds: float = 0.0,
+        limit: int = 500,
+    ) -> Dict[str, int]:
+        if (
+            succeeded_max_age_seconds is not None
+            and float(succeeded_max_age_seconds) < float(min_idempotency_retention_seconds)
+        ):
+            raise ValueError(
+                f"succeeded_max_age_seconds ({succeeded_max_age_seconds}) must be >= "
+                f"min_idempotency_retention_seconds ({min_idempotency_retention_seconds})"
+            )
+        if limit <= 0:
+            return {"succeeded": 0, "dead": 0}
+        succ_arg = (
+            float(succeeded_max_age_seconds)
+            if succeeded_max_age_seconds is not None
+            else -1.0
+        )
+        dead_arg = (
+            float(dead_max_age_seconds) if dead_max_age_seconds is not None else -1.0
+        )
+        if succ_arg < 0 and dead_arg < 0:
+            return {"succeeded": 0, "dead": 0}
+        res = self._script_purge(
+            keys=[
+                self.key_succeeded,
+                self.key_dead,
+                self.key_idem,
+                self.key_data,
+                self.key_meta,
+                self.key_req,
+            ],
+            args=[succ_arg, dead_arg, int(limit), ""],
+        )
+        return {
+            "succeeded": int(res[0]) if res and len(res) > 0 else 0,
+            "dead": int(res[1]) if res and len(res) > 1 else 0,
+        }
+
+    def retention_stats(self) -> Dict[str, Any]:
+        try:
+            raw_t = self._redis.time()
+            if isinstance(raw_t, dict):
+                raw_t = next(iter(raw_t.values()))
+            now = float(raw_t[0]) + float(raw_t[1]) / 1_000_000.0
+        except Exception:
+            now = time.time()
+        pipe = self._redis.pipeline(transaction=False)
+        pipe.zcard(self.key_ready)
+        pipe.zcard(self.key_leased)
+        pipe.zcard(self.key_succeeded)
+        pipe.zcard(self.key_dead)
+        pipe.zrange(self.key_ready, 0, 0, withscores=True)
+        pipe.zrange(self.key_succeeded, 0, 0, withscores=True)
+        pipe.zrange(self.key_dead, 0, 0, withscores=True)
+        (
+            pending,
+            leased,
+            succeeded,
+            dead,
+            oldest_p_rows,
+            oldest_s_rows,
+            oldest_d_rows,
+        ) = pipe.execute()
+        return {
+            EventStatus.PENDING.value: int(pending or 0),
+            EventStatus.LEASED.value: int(leased or 0),
+            EventStatus.SUCCEEDED.value: int(succeeded or 0),
+            EventStatus.DEAD.value: int(dead or 0),
+            "oldest_pending_age_seconds": (
+                max(0.0, now - float(oldest_p_rows[0][1])) if oldest_p_rows else None
+            ),
+            "oldest_succeeded_age_seconds": (
+                max(0.0, now - float(oldest_s_rows[0][1])) if oldest_s_rows else None
+            ),
+            "oldest_dead_age_seconds": (
+                max(0.0, now - float(oldest_d_rows[0][1])) if oldest_d_rows else None
+            ),
+        }
 
     def close(self) -> None:
         if self._closed:
@@ -1334,10 +1797,88 @@ class RedisEventOutboxStore(EventOutboxStore):
                 pass
 
 
+class _EventLeaseRenewer:
+    """Background lease renewer keeping active & queued batch event leases alive during delivery."""
+
+    def __init__(
+        self,
+        store: EventOutboxStore,
+        records: Sequence[OutboxEventRecord],
+        *,
+        lease_seconds: float,
+        renew_interval_seconds: float,
+        stop_event: Optional[threading.Event] = None,
+    ):
+        self._store = store
+        self._lease_seconds = max(0.1, float(lease_seconds))
+        self._interval = max(0.02, float(renew_interval_seconds))
+        self._external_stop = stop_event
+        self._local_stop = threading.Event()
+        self._lock = threading.Lock()
+        self._active: Dict[str, str] = {
+            r.event.event_id: r.lease_token for r in records if r.lease_token
+        }
+        self._lost_ids: Set[str] = set()
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self) -> None:
+        if not self._active:
+            return
+        self._thread = threading.Thread(
+            target=self._run,
+            name="event-outbox-lease-renewer",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def mark_done(self, event_id: str) -> None:
+        with self._lock:
+            self._active.pop(event_id, None)
+
+    def is_lost(self, event_id: str) -> bool:
+        with self._lock:
+            return event_id in self._lost_ids
+
+    def _run(self) -> None:
+        while not self._local_stop.wait(timeout=self._interval):
+            if self._external_stop is not None and self._external_stop.is_set():
+                break
+            with self._lock:
+                pairs = list(self._active.items())
+            if not pairs:
+                break
+            try:
+                renewed = self._store.renew_events(
+                    pairs, lease_seconds=self._lease_seconds
+                )
+                if renewed < len(pairs):
+                    for eid, tok in pairs:
+                        try:
+                            if not self._store.renew_event(
+                                eid, tok, lease_seconds=self._lease_seconds
+                            ):
+                                with self._lock:
+                                    self._lost_ids.add(eid)
+                                    self._active.pop(eid, None)
+                        except Exception:
+                            pass
+            except Exception as exc:
+                log.warning(
+                    "EventOutboxDispatcher lease renewal transient error: %s",
+                    redact_exception(exc),
+                )
+
+    def stop(self) -> None:
+        self._local_stop.set()
+        t = self._thread
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=max(0.2, min(1.0, self._interval * 2.0)))
+
+
 class EventOutboxDispatcher:
     """
     Background dispatcher reliably draining EventOutboxStore entries via explicitly
-    registered EventHandlerRegistry callables with lease reaping, exponential retry
+    registered EventHandlerRegistry callables with lease renewal, reaping, exponential retry
     backoff, dead-letter handling, and graceful shutdown drain.
     """
 
@@ -1349,18 +1890,54 @@ class EventOutboxDispatcher:
         worker_id: str = "event-outbox-dispatcher",
         poll_interval: float = 0.05,
         lease_seconds: float = 30.0,
+        renew_interval_seconds: Optional[float] = None,
         retry_backoff_seconds: float = 0.25,
         batch_size: int = 16,
         record_hook_event: Optional[Callable[..., Any]] = None,
+        succeeded_retention_seconds: Optional[float] = None,
+        dead_retention_seconds: Optional[float] = None,
+        min_idempotency_retention_seconds: float = 0.0,
+        purge_interval_seconds: float = 60.0,
     ):
+        if (
+            succeeded_retention_seconds is not None
+            and float(succeeded_retention_seconds)
+            < float(min_idempotency_retention_seconds)
+        ):
+            raise ValueError(
+                f"succeeded_retention_seconds ({succeeded_retention_seconds}) must be >= "
+                f"min_idempotency_retention_seconds ({min_idempotency_retention_seconds})"
+            )
         self._store = store
         self._registry = registry
         self._worker_id = worker_id
         self._poll_interval = max(0.01, float(poll_interval))
-        self._lease_seconds = max(1.0, float(lease_seconds))
+        self._lease_seconds = max(0.1, float(lease_seconds))
+        default_renew = max(0.03, min(10.0, self._lease_seconds / 3.0))
+        if renew_interval_seconds is not None:
+            self._renew_interval_seconds = max(
+                0.02, min(float(renew_interval_seconds), self._lease_seconds * 0.5)
+            )
+        else:
+            self._renew_interval_seconds = default_renew
         self._retry_backoff_seconds = max(0.0, float(retry_backoff_seconds))
         self._batch_size = max(1, int(batch_size))
         self._record_hook_event = record_hook_event
+        self._succeeded_retention_seconds = (
+            float(succeeded_retention_seconds)
+            if succeeded_retention_seconds is not None
+            else None
+        )
+        self._dead_retention_seconds = (
+            float(dead_retention_seconds)
+            if dead_retention_seconds is not None
+            else None
+        )
+        self._min_idempotency_retention_seconds = max(
+            0.0, float(min_idempotency_retention_seconds)
+        )
+        self._purge_interval_seconds = max(1.0, float(purge_interval_seconds))
+        self._last_purge_at: float = 0.0
 
         self._wake_event = threading.Event()
         self._stop_event = threading.Event()
@@ -1407,10 +1984,65 @@ class EventOutboxDispatcher:
             )
             return 0
 
+        if not records:
+            return 0
+
+        supports_renewal = bool(getattr(self._store, "supports_lease_renewal", False))
+        renewer = (
+            _EventLeaseRenewer(
+                self._store,
+                records,
+                lease_seconds=self._lease_seconds,
+                renew_interval_seconds=self._renew_interval_seconds,
+                stop_event=self._stop_event,
+            )
+            if supports_renewal
+            else None
+        )
+        if renewer is not None:
+            renewer.start()
+
         processed = 0
-        for rec in records:
-            processed += 1
-            self._deliver_record(rec)
+        try:
+            for idx, rec in enumerate(records):
+                eid = rec.event.event_id
+                if renewer is not None and renewer.is_lost(eid):
+                    log.warning(
+                        "EventOutboxDispatcher skipping event_id=%s: lease lost before delivery",
+                        eid,
+                    )
+                    continue
+                if idx > 0 and supports_renewal and rec.lease_token:
+                    try:
+                        still_owned = self._store.renew_event(
+                            eid,
+                            rec.lease_token,
+                            lease_seconds=self._lease_seconds,
+                        )
+                    except Exception as exc:
+                        log.warning(
+                            "EventOutboxDispatcher pre-delivery renew transient error event_id=%s: %s",
+                            eid,
+                            redact_exception(exc),
+                        )
+                        still_owned = True
+                    if not still_owned:
+                        log.warning(
+                            "EventOutboxDispatcher skipping tail event_id=%s: lease expired/reclaimed before execution",
+                            eid,
+                        )
+                        if renewer is not None:
+                            renewer.mark_done(eid)
+                        continue
+                processed += 1
+                try:
+                    self._deliver_record(rec)
+                finally:
+                    if renewer is not None:
+                        renewer.mark_done(eid)
+        finally:
+            if renewer is not None:
+                renewer.stop()
         return processed
 
     def _emit_audit(
@@ -1514,11 +2146,44 @@ class EventOutboxDispatcher:
             return
         if acked:
             self._emit_audit(ev, status="succeeded", attempts=rec.attempts)
+        else:
+            log.warning(
+                "EventOutboxDispatcher ack_event rejected (stale lease) event_id=%s handler=%s attempt=%s",
+                ev.event_id,
+                ev.handler_name,
+                rec.attempts,
+            )
+
+    def _maybe_purge_terminal_events(self) -> None:
+        if (
+            self._succeeded_retention_seconds is None
+            and self._dead_retention_seconds is None
+        ):
+            return
+        now_mono = time.monotonic()
+        if (
+            self._last_purge_at > 0.0
+            and (now_mono - self._last_purge_at) < self._purge_interval_seconds
+        ):
+            return
+        self._last_purge_at = now_mono
+        try:
+            self._store.purge_terminal_events(
+                succeeded_max_age_seconds=self._succeeded_retention_seconds,
+                dead_max_age_seconds=self._dead_retention_seconds,
+                min_idempotency_retention_seconds=self._min_idempotency_retention_seconds,
+            )
+        except Exception as exc:
+            log.warning(
+                "EventOutboxDispatcher purge_terminal_events transient error: %s",
+                redact_exception(exc),
+            )
 
     def _loop(self) -> None:
         while not self._stop_event.is_set():
             try:
                 processed = self.drain_once()
+                self._maybe_purge_terminal_events()
                 if processed >= self._batch_size:
                     continue
             except Exception as exc:
@@ -1542,7 +2207,13 @@ class EventOutboxDispatcher:
             except Exception:
                 break
             if due_n == 0 and leased_n == 0:
-                break
+                next_delay = self._store.next_pending_delay_seconds()
+                remaining = max(0.0, deadline - time.monotonic())
+                if next_delay is None or next_delay > remaining:
+                    break
+                time.sleep(min(0.02, max(0.002, next_delay + 0.002)))
+                self.wake()
+                continue
             if not thread_alive:
                 # Background thread was never started or exited; drain synchronously
                 if self.drain_once() == 0:

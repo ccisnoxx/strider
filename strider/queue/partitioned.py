@@ -19,6 +19,7 @@ from strider.queue.base import (
     Lease,
     QueueBackend,
     QueueCapabilities,
+    QueueConnectionError,
     QueueFullError,
     QueueGovernanceConfig,
     QueueLimitError,
@@ -192,7 +193,15 @@ class PartitionedQueueBackend(QueueBackend):
             request_state_inspection=all(c.request_state_inspection for c in caps),
             dead_letter_replay=all(c.dead_letter_replay for c in caps),
             distributed=any(c.distributed for c in caps),
+            coordinated_child_enqueue=True,
         )
+
+    def get_shared_redis_client(self) -> Optional[Any]:
+        for shard in self._all_shards:
+            client = shard.get_shared_redis_client()
+            if client is not None:
+                return client
+        return None
 
     @classmethod
     def in_memory(
@@ -442,23 +451,128 @@ class PartitionedQueueBackend(QueueBackend):
         for band, shard in ordered:
             if shard.get_task_result(request_id) is not None:
                 return band, shard
-            prog = shard.get_task_progress(request_id)
-            if prog.get("children") or prog.get("pipelines"):
+            if shard.has_task_progress(request_id):
                 return band, shard
         return ordered[0]
 
+    def reconcile_coordinator_state(self, *, limit: int = 64) -> int:
+        """
+        Actively reconcile coordinator active/reserved entries against physical shards:
+        1. Aged RESERVED ('R') entries older than `orphan_grace_seconds`: confirm if present
+           on shard, release if terminal, or evict if absent.
+        2. PUBLISHED ('P') entries whose shard write already succeeded in the past: if the
+           shard now reports None/SUCCEEDED (crash after shard ACK before coordinator release)
+           or DEAD/UNCERTAIN, release the leaked active slot with epoch fencing.
+        Returns the number of active slots reclaimed.
+        """
+        reclaimed = 0
+        comp_ttl = self._tombstone_ttl()
+        max_tomb = self._max_tombstones()
+
+        # 1. Reconcile aged unconfirmed reservations
+        for rid, route, _admitted_at, epoch in self.coordinator.list_expired_reservations(
+            min_age_seconds=self._orphan_grace_seconds, limit=limit
+        ):
+            shard = self._shard_for_route(route)
+            if shard is None:
+                if self.coordinator.evict_stale_route(
+                    rid,
+                    min_age_seconds=self._orphan_grace_seconds,
+                    expected_epoch=epoch,
+                ):
+                    reclaimed += 1
+                continue
+            st = shard.get_request_state(rid)
+            if st in (QueueState.READY, QueueState.DELAYED, QueueState.LEASED):
+                self.coordinator.confirm_published(rid, expected_epoch=epoch)
+            elif st in (QueueState.DEAD, QueueState.UNCERTAIN):
+                if self.coordinator.release_active(
+                    rid,
+                    mark_completed=False,
+                    remove_route=False,
+                    expected_epoch=epoch,
+                ):
+                    reclaimed += 1
+            elif st == QueueState.SUCCEEDED:
+                if self.coordinator.release_active(
+                    rid,
+                    mark_completed=True,
+                    remove_route=True,
+                    completed_ttl=comp_ttl,
+                    max_completed_tombstones=max_tomb,
+                    expected_epoch=epoch,
+                ):
+                    reclaimed += 1
+            else:
+                if self.coordinator.evict_stale_route(
+                    rid,
+                    min_age_seconds=self._orphan_grace_seconds,
+                    expected_epoch=epoch,
+                ):
+                    reclaimed += 1
+
+        # 2. Reconcile PUBLISHED ('P') active entries whose shard already ACKed/dead-lettered
+        for rid, route, _admitted_at, state, epoch in self.coordinator.sample_active_routes(
+            limit=limit
+        ):
+            if state == "R":
+                continue
+            shard = self._shard_for_route(route)
+            if shard is None:
+                if self.coordinator.release_active(
+                    rid,
+                    mark_completed=False,
+                    remove_route=True,
+                    expected_epoch=epoch,
+                ):
+                    reclaimed += 1
+                continue
+            st = shard.get_request_state(rid)
+            if st in (QueueState.READY, QueueState.DELAYED, QueueState.LEASED):
+                continue
+            if st in (QueueState.DEAD, QueueState.UNCERTAIN):
+                if self.coordinator.release_active(
+                    rid,
+                    mark_completed=False,
+                    remove_route=False,
+                    expected_epoch=epoch,
+                ):
+                    reclaimed += 1
+            else:
+                # Shard already ACKed (per-shard tombstones disabled -> None, or SUCCEEDED)
+                if self.coordinator.release_active(
+                    rid,
+                    mark_completed=True,
+                    remove_route=True,
+                    completed_ttl=comp_ttl,
+                    max_completed_tombstones=max_tomb,
+                    expected_epoch=epoch,
+                ):
+                    reclaimed += 1
+        return reclaimed
+
     def _admit_for_enqueue(
-        self, request_id: str, target_partition: int, target_band: str
-    ) -> str:
+        self,
+        request_id: str,
+        target_partition: int,
+        target_band: str,
+        *,
+        require_confirmed_duplicate: bool = False,
+    ) -> Tuple[str, int]:
         """
         Atomically check uniqueness and capacity via PartitionCoordinator.
-        Returns "admitted" or "duplicate"; raises QueueFullError on capacity exhaustion.
+        Returns ("admitted", epoch) or ("duplicate", 0); raises QueueFullError on capacity
+        exhaustion, or QueueConnectionError when `require_confirmed_duplicate=True` and
+        another shard holds an unconfirmed reservation whose shard state is still absent.
         """
         strict_global = self.capacity_mode == "strict_global"
         max_q = self.governance.max_queue_size
         comp_ttl = self._tombstone_ttl()
+        max_tomb = self._max_tombstones()
+        target_route = (target_partition, target_band)
+        reconciled_on_full = False
 
-        for _attempt in range(2):
+        for _attempt in range(3):
             res = self.coordinator.admit_and_register(
                 request_id,
                 target_partition,
@@ -468,8 +582,12 @@ class PartitionedQueueBackend(QueueBackend):
                 completed_ttl=comp_ttl,
             )
             if res.status == "admitted":
-                return "admitted"
+                return "admitted", res.epoch
             if res.status == "full":
+                if not reconciled_on_full:
+                    reconciled_on_full = True
+                    if self.reconcile_coordinator_state(limit=64) > 0:
+                        continue
                 raise QueueFullError(
                     f"Partitioned queue active backlog reached global max_queue_size={max_q}"
                 )
@@ -479,45 +597,135 @@ class PartitionedQueueBackend(QueueBackend):
                 if existing_shard is not None and (
                     existing_shard.get_request_state(request_id) is not None
                 ):
-                    return "duplicate"
-                if self.coordinator.evict_stale_route(request_id, min_age_seconds=0.0):
-                    continue
-                return "duplicate"
-            if res.status == "duplicate":
-                # Only attempt orphan self-healing if reservation is older than grace window
-                if (
-                    self._orphan_grace_seconds > 0
-                    and res.route is not None
-                    and res.admitted_at > 0
-                    and (self.coordinator.now() - res.admitted_at) >= self._orphan_grace_seconds
+                    return "duplicate", 0
+                if self.coordinator.evict_stale_route(
+                    request_id, min_age_seconds=0.0, expected_epoch=res.epoch
                 ):
-                    existing_shard = self._shard_for_route(res.route)
-                    if (
-                        existing_shard is not None
-                        and existing_shard.get_request_state(request_id) is None
+                    continue
+                return "duplicate", 0
+            if res.status == "reserved":
+                # Unconfirmed reservation ('R'): NEVER assume shard contains request_id!
+                existing_shard = self._shard_for_route(res.route) if res.route else None
+                st = (
+                    existing_shard.get_request_state(request_id)
+                    if existing_shard is not None
+                    else None
+                )
+                if st in (QueueState.READY, QueueState.DELAYED, QueueState.LEASED):
+                    self.coordinator.confirm_published(
+                        request_id, expected_epoch=res.epoch
+                    )
+                    return "duplicate", 0
+                if st in (QueueState.DEAD, QueueState.UNCERTAIN):
+                    self.coordinator.release_active(
+                        request_id,
+                        mark_completed=False,
+                        remove_route=False,
+                        expected_epoch=res.epoch,
+                    )
+                    return "duplicate", 0
+                if st == QueueState.SUCCEEDED:
+                    self.coordinator.release_active(
+                        request_id,
+                        mark_completed=True,
+                        remove_route=True,
+                        completed_ttl=comp_ttl,
+                        max_completed_tombstones=max_tomb,
+                        expected_epoch=res.epoch,
+                    )
+                    return "duplicate", 0
+                # Shard does NOT contain request_id (st is None).
+                # Same-shard retry: atomically bump epoch in-place WITHOUT deleting route/active
+                # so no cross-band writer can slip in between eviction and re-admission!
+                if res.route == target_route:
+                    new_epoch = self.coordinator.takeover_reservation(
+                        request_id,
+                        expected_route=target_route,
+                        expected_epoch=res.epoch,
+                    )
+                    if new_epoch > 0:
+                        return "admitted", new_epoch
+                    continue
+                # Different-shard reservation: only evict after orphan_grace_seconds expires.
+                can_evict_cross = self._orphan_grace_seconds <= 0 or (
+                    res.admitted_at > 0
+                    and (self.coordinator.now() - res.admitted_at)
+                    >= self._orphan_grace_seconds
+                )
+                if can_evict_cross:
+                    if self.coordinator.evict_stale_route(
+                        request_id,
+                        min_age_seconds=0.0,
+                        expected_epoch=res.epoch,
+                        allow_unconfirmed_evict=True,
                     ):
-                        if self.coordinator.evict_stale_route(
-                            request_id, min_age_seconds=self._orphan_grace_seconds
-                        ):
-                            continue
-                return "duplicate"
-        return "duplicate"
+                        continue
+                if require_confirmed_duplicate:
+                    raise QueueConnectionError(
+                        f"Unconfirmed reservation in progress for request_id={request_id!r} "
+                        f"on route={res.route}; retry to confirm shard state"
+                    )
+                return "duplicate", 0
+            if res.status == "duplicate":
+                # Confirmed completed tombstone (route is None) or PUBLISHED ('P') active entry
+                if res.route is None:
+                    return "duplicate", 0
+                existing_shard = self._shard_for_route(res.route)
+                if existing_shard is not None:
+                    st = existing_shard.get_request_state(request_id)
+                    if st is None:
+                        # PUBLISHED entry whose shard already ACKed before coordinator release
+                        self.coordinator.release_active(
+                            request_id,
+                            mark_completed=True,
+                            remove_route=True,
+                            completed_ttl=comp_ttl,
+                            max_completed_tombstones=max_tomb,
+                            expected_epoch=res.epoch,
+                        )
+                        if comp_ttl > 0:
+                            return "duplicate", 0
+                        continue
+                    if st in (QueueState.DEAD, QueueState.UNCERTAIN):
+                        self.coordinator.release_active(
+                            request_id,
+                            mark_completed=False,
+                            remove_route=False,
+                            expected_epoch=res.epoch,
+                        )
+                return "duplicate", 0
+        return "duplicate", 0
 
     def _reconcile_shard_reject(
-        self, request_id: str, shard: QueueBackend, route: Tuple[int, str]
+        self,
+        request_id: str,
+        shard: QueueBackend,
+        route: Tuple[int, str],
+        *,
+        expected_epoch: int = 0,
     ) -> None:
         """Reconcile coordinator state if shard rejected an admitted request_id."""
         st = shard.get_request_state(request_id)
         if st in (QueueState.READY, QueueState.DELAYED, QueueState.LEASED):
+            self.coordinator.confirm_published(
+                request_id, expected_epoch=expected_epoch
+            )
             return
         if st in (QueueState.DEAD, QueueState.UNCERTAIN):
             self.coordinator.release_active(
-                request_id, mark_completed=False, remove_route=False
+                request_id,
+                mark_completed=False,
+                remove_route=False,
+                expected_epoch=expected_epoch,
             )
         else:
             # For None or shard-local SUCCEEDED tombstone, rollback admission without
             # re-inserting stale tombstones into the global coordinator window.
-            self.coordinator.rollback_admission(request_id, expected_route=route)
+            self.coordinator.rollback_admission(
+                request_id,
+                expected_route=route,
+                expected_epoch=expected_epoch,
+            )
 
     def _handle_shard_write_error(
         self,
@@ -525,27 +733,48 @@ class PartitionedQueueBackend(QueueBackend):
         shard: QueueBackend,
         route: Tuple[int, str],
         exc: Exception,
+        *,
+        expected_epoch: int = 0,
     ) -> None:
         """
         Roll back coordinator admission ONLY on deterministic rejections (QueueFullError,
         QueueLimitError, ValueError, TypeError) or when shard state is confirmed absent.
         On uncertain connection/timeout errors where shard write may have succeeded,
-        keep coordinator route & active membership intact so cross-band dedup and
-        parent_shard routing remain safe (orphan grace self-heals if shard never wrote).
+        confirm PUBLISHED if present on shard or keep RESERVED intact if shard unreachable.
         """
         if isinstance(exc, (QueueFullError, QueueLimitError, ValueError, TypeError)):
-            self.coordinator.rollback_admission(request_id, expected_route=route)
+            self.coordinator.rollback_admission(
+                request_id, expected_route=route, expected_epoch=expected_epoch
+            )
             return
         try:
             st = shard.get_request_state(request_id)
         except Exception:
-            # Shard unreachable; preserve reservation instead of risking duplicate/orphaned route
+            # Shard unreachable; preserve RESERVED entry instead of risking duplicate/orphaned route
             return
         if st is None:
-            self.coordinator.rollback_admission(request_id, expected_route=route)
+            self.coordinator.rollback_admission(
+                request_id, expected_route=route, expected_epoch=expected_epoch
+            )
+        elif st in (QueueState.READY, QueueState.DELAYED, QueueState.LEASED):
+            self.coordinator.confirm_published(
+                request_id, expected_epoch=expected_epoch
+            )
         elif st in (QueueState.DEAD, QueueState.UNCERTAIN):
             self.coordinator.release_active(
-                request_id, mark_completed=False, remove_route=False
+                request_id,
+                mark_completed=False,
+                remove_route=False,
+                expected_epoch=expected_epoch,
+            )
+        elif st == QueueState.SUCCEEDED:
+            self.coordinator.release_active(
+                request_id,
+                mark_completed=True,
+                remove_route=True,
+                completed_ttl=self._tombstone_ttl(),
+                max_completed_tombstones=self._max_tombstones(),
+                expected_epoch=expected_epoch,
             )
 
     def _safe_release_failed_replay(
@@ -593,6 +822,15 @@ class PartitionedQueueBackend(QueueBackend):
             strict_global=strict_global,
             allow_resync=False,
         )
+        if res == "full" and self.reconcile_coordinator_state(limit=64) > 0:
+            res = self.coordinator.re_admit_active(
+                request_id,
+                partition=partition,
+                band=band,
+                max_queue_size=self.governance.max_queue_size,
+                strict_global=strict_global,
+                allow_resync=False,
+            )
         if res != "already_active":
             return res
         # Check whether any shard actually has this request_id active
@@ -632,7 +870,9 @@ class PartitionedQueueBackend(QueueBackend):
         target_band = self._band_for_priority(validated_priority)
         target_shard = self._partitions[target_partition][target_band]
 
-        admit = self._admit_for_enqueue(request_id, target_partition, target_band)
+        admit, admit_epoch = self._admit_for_enqueue(
+            request_id, target_partition, target_band
+        )
         if admit != "admitted":
             return False
 
@@ -646,11 +886,23 @@ class PartitionedQueueBackend(QueueBackend):
                 max_retries=validated_retries,
             )
         except Exception as exc:
-            self._handle_shard_write_error(request_id, target_shard, route, exc)
+            self._handle_shard_write_error(
+                request_id,
+                target_shard,
+                route,
+                exc,
+                expected_epoch=admit_epoch,
+            )
             raise
 
         if not inserted:
-            self._reconcile_shard_reject(request_id, target_shard, route)
+            self._reconcile_shard_reject(
+                request_id, target_shard, route, expected_epoch=admit_epoch
+            )
+        else:
+            self.coordinator.confirm_published(
+                request_id, expected_epoch=admit_epoch
+            )
         return inserted
 
     def claim(
@@ -825,6 +1077,7 @@ class PartitionedQueueBackend(QueueBackend):
             total_requeued += req_n
             total_dead += dead_n
             remaining -= req_n + dead_n
+        self.reconcile_coordinator_state(limit=min(64, validated_limit))
         return total_requeued, total_dead
 
     def stats(self) -> QueueStats:
@@ -915,6 +1168,68 @@ class PartitionedQueueBackend(QueueBackend):
                     seen_p.add(p)
                     pipelines.append(p)
         return {"children": children, "pipelines": pipelines}
+
+    def has_child_progress(self, parent_request_id: str, child_request_id: str) -> bool:
+        self._validate_identifier(parent_request_id, "parent_request_id")
+        self._validate_identifier(child_request_id, "child_request_id")
+        route = self.coordinator.lookup_route(parent_request_id)
+        if route is not None:
+            routed_shard = self._shard_for_route(route)
+            if routed_shard is not None:
+                return routed_shard.has_child_progress(
+                    parent_request_id, child_request_id
+                )
+        for _, shard in self._ordered_shards_for(parent_request_id):
+            if shard.has_child_progress(parent_request_id, child_request_id):
+                return True
+        return False
+
+    def count_child_progress(self, parent_request_id: str) -> int:
+        self._validate_identifier(parent_request_id, "parent_request_id")
+        route = self.coordinator.lookup_route(parent_request_id)
+        if route is not None:
+            routed_shard = self._shard_for_route(route)
+            if routed_shard is not None:
+                return routed_shard.count_child_progress(parent_request_id)
+        total = 0
+        for _, shard in self._ordered_shards_for(parent_request_id):
+            total += shard.count_child_progress(parent_request_id)
+        return total
+
+    def check_child_progress(
+        self, parent_request_id: str, child_request_id: str
+    ) -> Tuple[bool, int]:
+        self._validate_identifier(parent_request_id, "parent_request_id")
+        self._validate_identifier(child_request_id, "child_request_id")
+        route = self.coordinator.lookup_route(parent_request_id)
+        if route is not None:
+            routed_shard = self._shard_for_route(route)
+            if routed_shard is not None:
+                return routed_shard.check_child_progress(
+                    parent_request_id, child_request_id
+                )
+        found = False
+        total = 0
+        for _, shard in self._ordered_shards_for(parent_request_id):
+            has_c, cnt = shard.check_child_progress(
+                parent_request_id, child_request_id
+            )
+            if has_c:
+                found = True
+            total += cnt
+        return found, total
+
+    def has_task_progress(self, request_id: str) -> bool:
+        self._validate_identifier(request_id, "request_id")
+        route = self.coordinator.lookup_route(request_id)
+        if route is not None:
+            routed_shard = self._shard_for_route(route)
+            if routed_shard is not None:
+                return routed_shard.has_task_progress(request_id)
+        for _, shard in self._ordered_shards_for(request_id):
+            if shard.has_task_progress(request_id):
+                return True
+        return False
 
     def record_child_enqueued(
         self,
@@ -1021,13 +1336,14 @@ class PartitionedQueueBackend(QueueBackend):
         assert owning_parent_partition is not None
         assert owning_parent_band is not None
 
-        parent_prog = owning_parent_shard.get_task_progress(parent_request_id)
-        existing_children = parent_prog.get("children", ())
-        if child_request_id in existing_children:
+        already_recorded, existing_child_count = owning_parent_shard.check_child_progress(
+            parent_request_id, child_request_id
+        )
+        if already_recorded:
             return 2
 
         max_children = self.governance.max_children_per_task
-        if max_children and max_children > 0 and len(existing_children) >= max_children:
+        if max_children and max_children > 0 and existing_child_count >= max_children:
             raise QueueLimitError(
                 f"Parent task {parent_request_id!r} exceeded max_children_per_task={max_children}"
             )
@@ -1043,7 +1359,12 @@ class PartitionedQueueBackend(QueueBackend):
 
         # Atomic coordinator admission enforces global uniqueness across all bands/partitions
         # and exact O(1) global capacity BEFORE touching child shard.
-        admit = self._admit_for_enqueue(child_request_id, child_partition, child_band)
+        admit, admit_epoch = self._admit_for_enqueue(
+            child_request_id,
+            child_partition,
+            child_band,
+            require_confirmed_duplicate=True,
+        )
         if admit != "admitted":
             ok = owning_parent_shard.record_child_enqueued(
                 parent_request_id, child_request_id, lease_token=lease_token
@@ -1066,16 +1387,31 @@ class PartitionedQueueBackend(QueueBackend):
                 )
             except Exception as exc:
                 self._handle_shard_write_error(
-                    child_request_id, child_shard, child_route, exc
+                    child_request_id,
+                    child_shard,
+                    child_route,
+                    exc,
+                    expected_epoch=admit_epoch,
                 )
                 raise
             if res == 0:
                 self.coordinator.rollback_admission(
-                    child_request_id, expected_route=child_route
+                    child_request_id,
+                    expected_route=child_route,
+                    expected_epoch=admit_epoch,
                 )
                 return 0
             if res == 2:
-                self._reconcile_shard_reject(child_request_id, child_shard, child_route)
+                self._reconcile_shard_reject(
+                    child_request_id,
+                    child_shard,
+                    child_route,
+                    expected_epoch=admit_epoch,
+                )
+            else:
+                self.coordinator.confirm_published(
+                    child_request_id, expected_epoch=admit_epoch
+                )
             return res
 
         # Cross-shard path (`child_affinity="hash"`): re-verify parent lease before child write
@@ -1083,7 +1419,9 @@ class PartitionedQueueBackend(QueueBackend):
             parent_request_id, lease_token
         ):
             self.coordinator.rollback_admission(
-                child_request_id, expected_route=child_route
+                child_request_id,
+                expected_route=child_route,
+                expected_epoch=admit_epoch,
             )
             return 0
         try:
@@ -1096,11 +1434,24 @@ class PartitionedQueueBackend(QueueBackend):
             )
         except Exception as exc:
             self._handle_shard_write_error(
-                child_request_id, child_shard, child_route, exc
+                child_request_id,
+                child_shard,
+                child_route,
+                exc,
+                expected_epoch=admit_epoch,
             )
             raise
         if not inserted:
-            self._reconcile_shard_reject(child_request_id, child_shard, child_route)
+            self._reconcile_shard_reject(
+                child_request_id,
+                child_shard,
+                child_route,
+                expected_epoch=admit_epoch,
+            )
+        else:
+            self.coordinator.confirm_published(
+                child_request_id, expected_epoch=admit_epoch
+            )
 
         ok = owning_parent_shard.record_child_enqueued(
             parent_request_id, child_request_id, lease_token=lease_token
@@ -1258,6 +1609,8 @@ class PartitionedQueueBackend(QueueBackend):
                 raise
             if not ok:
                 self._safe_release_failed_replay(request_id, shard)
+            else:
+                self.coordinator.confirm_published(request_id)
             return ok
 
         ok = shard.resolve_uncertainty(
@@ -1316,6 +1669,8 @@ class PartitionedQueueBackend(QueueBackend):
             raise
         if not ok:
             self._safe_release_failed_replay(request_id, shard)
+        else:
+            self.coordinator.confirm_published(request_id)
         return ok
 
     def delete_dead_letter(self, request_id: str) -> bool:
