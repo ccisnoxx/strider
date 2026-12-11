@@ -68,6 +68,7 @@ class QueueCapabilities:
     request_state_inspection: bool = False
     dead_letter_replay: bool = False
     distributed: bool = False
+    coordinated_child_enqueue: bool = False
 
     def missing_for(self, required: Sequence[str]) -> Tuple[str, ...]:
         missing: List[str] = []
@@ -122,6 +123,7 @@ class TaskResult:
     children_digest: str = ""
     children_replayable: bool = False
     post_commit_events: Tuple[Dict[str, Any], ...] = ()
+    digest_version: int = 2
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -135,6 +137,7 @@ class TaskResult:
             "children_digest": self.children_digest,
             "children_replayable": bool(self.children_replayable),
             "post_commit_events": list(self.post_commit_events),
+            "digest_version": int(self.digest_version),
         }
 
     @classmethod
@@ -146,6 +149,8 @@ class TaskResult:
             children_replayable = bool(replayable or children)
         else:
             children_replayable = bool(raw_children_replayable)
+        raw_dv = data.get("digest_version")
+        digest_version = int(raw_dv) if raw_dv is not None else 1
         return cls(
             result_id=str(data["result_id"]),
             request_id=str(data["request_id"]),
@@ -157,6 +162,7 @@ class TaskResult:
             children_digest=str(data.get("children_digest") or ""),
             children_replayable=children_replayable,
             post_commit_events=tuple(data.get("post_commit_events") or ()),
+            digest_version=digest_version,
         )
 
 
@@ -277,6 +283,15 @@ class QueueBackend(ABC):
         Defaults to all-False so incomplete third-party backends fail fast.
         """
         return QueueCapabilities()
+
+    @property
+    def allow_degraded_fallback(self) -> bool:
+        """Whether this queue instance explicitly allows degraded capability fallbacks."""
+        return bool(self._allow_degraded_fallback)
+
+    def get_shared_redis_client(self) -> Optional[Any]:
+        """Return an underlying Redis client when available for co-located helpers."""
+        return None
 
     def _require_capability_or_degraded(self, cap_name: str, method_name: str) -> None:
         if bool(getattr(self.capabilities, cap_name, False)):
@@ -502,6 +517,29 @@ class QueueBackend(ABC):
         """Return persisted per-task commit progress (`children` and `pipelines`)."""
         self._require_capability_or_degraded("durable_progress", "get_task_progress")
         return {"children": [], "pipelines": []}
+
+    def has_child_progress(self, parent_request_id: str, child_request_id: str) -> bool:
+        """Return True iff `child_request_id` is recorded in `parent_request_id`'s progress."""
+        prog = self.get_task_progress(parent_request_id)
+        return child_request_id in prog.get("children", ())
+
+    def count_child_progress(self, parent_request_id: str) -> int:
+        """Return the number of recorded children in `parent_request_id`'s progress."""
+        prog = self.get_task_progress(parent_request_id)
+        return len(prog.get("children", ()))
+
+    def check_child_progress(
+        self, parent_request_id: str, child_request_id: str
+    ) -> Tuple[bool, int]:
+        """Return `(already_recorded, child_count)` for `parent_request_id`."""
+        prog = self.get_task_progress(parent_request_id)
+        children = prog.get("children", ())
+        return (child_request_id in children), len(children)
+
+    def has_task_progress(self, request_id: str) -> bool:
+        """Return True iff `request_id` has any recorded child or pipeline progress."""
+        prog = self.get_task_progress(request_id)
+        return bool(prog.get("children") or prog.get("pipelines"))
 
     def record_child_enqueued(
         self,
@@ -740,6 +778,7 @@ class QueueBackend(ABC):
         delay_seconds: float = 0.0,
         max_retries: int = 3,
         raise_on_duplicate: bool = False,
+        log_duplicate: bool = True,
     ) -> str:
         req_id = request_id or getattr(request, "request_id", None) or f"req_{uuid.uuid4().hex}"
         if getattr(request, "request_id", None) != req_id:
@@ -764,7 +803,8 @@ class QueueBackend(ABC):
             msg = f"Duplicate active request_id skipped on enqueue: {req_id!r}"
             if raise_on_duplicate:
                 raise QueueDuplicateError(msg)
-            log.warning(msg)
+            if log_duplicate:
+                log.warning(msg)
         return req_id
 
     def claim_requests(
@@ -1333,6 +1373,38 @@ class InMemoryLeaseQueue(QueueBackend):
                 "children": sorted(self._progress_children.get(request_id, ())),
                 "pipelines": sorted(self._progress_sinks.get(request_id, ())),
             }
+
+    def has_child_progress(self, parent_request_id: str, child_request_id: str) -> bool:
+        self._validate_identifier(parent_request_id, "parent_request_id")
+        self._validate_identifier(child_request_id, "child_request_id")
+        with self._lock:
+            children = self._progress_children.get(parent_request_id)
+            return bool(children and child_request_id in children)
+
+    def count_child_progress(self, parent_request_id: str) -> int:
+        self._validate_identifier(parent_request_id, "parent_request_id")
+        with self._lock:
+            children = self._progress_children.get(parent_request_id)
+            return len(children) if children else 0
+
+    def check_child_progress(
+        self, parent_request_id: str, child_request_id: str
+    ) -> Tuple[bool, int]:
+        self._validate_identifier(parent_request_id, "parent_request_id")
+        self._validate_identifier(child_request_id, "child_request_id")
+        with self._lock:
+            children = self._progress_children.get(parent_request_id)
+            if not children:
+                return False, 0
+            return (child_request_id in children), len(children)
+
+    def has_task_progress(self, request_id: str) -> bool:
+        self._validate_identifier(request_id, "request_id")
+        with self._lock:
+            return bool(
+                self._progress_children.get(request_id)
+                or self._progress_sinks.get(request_id)
+            )
 
     def _record_progress(
         self,

@@ -424,6 +424,9 @@ class RedisLeaseQueue(QueueBackend):
             _PURGE_DEAD_PROGRESS_LUA
         )
 
+    def get_shared_redis_client(self) -> Optional[Any]:
+        return self._redis
+
     def _key_progress_children(self, request_id: str) -> str:
         return f"{self._prefix}:progress:children:{request_id}"
 
@@ -871,6 +874,55 @@ class RedisLeaseQueue(QueueBackend):
             "children": sorted(_to_str(v) for v in (raw_children or ())),
             "pipelines": sorted(_to_str(v) for v in (raw_sinks or ())),
         }
+
+    def has_child_progress(self, parent_request_id: str, child_request_id: str) -> bool:
+        self._validate_identifier(parent_request_id, "parent_request_id")
+        self._validate_identifier(child_request_id, "child_request_id")
+        return bool(
+            self._call_redis(
+                self._redis.sismember,
+                self._key_progress_children(parent_request_id),
+                child_request_id,
+            )
+        )
+
+    def count_child_progress(self, parent_request_id: str) -> int:
+        self._validate_identifier(parent_request_id, "parent_request_id")
+        return int(
+            self._call_redis(
+                self._redis.scard,
+                self._key_progress_children(parent_request_id),
+            )
+            or 0
+        )
+
+    def check_child_progress(
+        self, parent_request_id: str, child_request_id: str
+    ) -> Tuple[bool, int]:
+        self._validate_identifier(parent_request_id, "parent_request_id")
+        self._validate_identifier(child_request_id, "child_request_id")
+        key = self._key_progress_children(parent_request_id)
+
+        def _fetch():
+            pipe = self._redis.pipeline(transaction=False)
+            pipe.sismember(key, child_request_id)
+            pipe.scard(key)
+            return pipe.execute()
+
+        is_member, count = self._call_redis(_fetch)
+        return bool(is_member), int(count or 0)
+
+    def has_task_progress(self, request_id: str) -> bool:
+        self._validate_identifier(request_id, "request_id")
+
+        def _fetch():
+            pipe = self._redis.pipeline(transaction=False)
+            pipe.scard(self._key_progress_children(request_id))
+            pipe.scard(self._key_progress_sinks(request_id))
+            return pipe.execute()
+
+        child_cnt, sink_cnt = self._call_redis(_fetch)
+        return (int(child_cnt or 0) + int(sink_cnt or 0)) > 0
 
     def record_child_enqueued(
         self,

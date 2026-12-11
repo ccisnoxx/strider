@@ -48,46 +48,86 @@ def _to_str(val: Any) -> str:
     return str(val)
 
 
-def _parse_route_value(raw: Optional[str]) -> Tuple[Optional[Tuple[int, str]], float]:
-    """Parse '<partition>:<band>[:<admitted_at>]' into ((partition, band), admitted_at)."""
+def _parse_route_value(
+    raw: Optional[str],
+) -> Tuple[Optional[Tuple[int, str]], float, str, int]:
+    """
+    Parse '<partition>:<band>[:<admitted_at>[:<state>[:<epoch>]]]' into
+    ((partition, band), admitted_at, state, epoch).
+
+    Legacy 3-part values without explicit state/epoch default to state='P', epoch=0.
+    """
     if not raw:
-        return None, 0.0
-    parts = raw.split(":", 2)
+        return None, 0.0, "", 0
+    parts = raw.split(":")
     if len(parts) < 2:
-        return None, 0.0
+        return None, 0.0, "", 0
     try:
         partition = int(parts[0])
     except (TypeError, ValueError):
-        return None, 0.0
+        return None, 0.0, "", 0
     band = parts[1]
     admitted_at = 0.0
-    if len(parts) == 3 and parts[2]:
+    if len(parts) >= 3 and parts[2]:
         try:
             admitted_at = float(parts[2])
         except (TypeError, ValueError):
             admitted_at = 0.0
-    return (partition, band), admitted_at
+    state = parts[3] if len(parts) >= 4 and parts[3] else "P"
+    epoch = 0
+    if len(parts) >= 5 and parts[4]:
+        try:
+            epoch = int(parts[4])
+        except (TypeError, ValueError):
+            epoch = 0
+    return (partition, band), admitted_at, state, epoch
 
 
 @dataclass(frozen=True)
 class AdmissionResult:
     """Result of an atomic admission + routing registration attempt."""
 
-    status: str  # "admitted" | "duplicate" | "full" | "route_inactive"
+    status: str  # "admitted" | "duplicate" | "reserved" | "full" | "route_inactive"
     route: Optional[Tuple[int, str]] = None
     admitted_at: float = 0.0
+    state: str = ""  # "R" | "P" | ""
+    epoch: int = 0
 
 
-# KEYS: [1] key_route, [2] key_active, [3] key_completed
+_LUA_PARSE_ROUTE_HELPER = """
+local function parse_route(raw)
+    if not raw then
+        return nil, nil, 0, "", 0
+    end
+    local parts = {}
+    for tok in string.gmatch(raw, "([^:]+)") do
+        parts[#parts + 1] = tok
+    end
+    local p = parts[1]
+    local b = parts[2]
+    local ts = tonumber(parts[3]) or 0
+    local st = parts[4] or "P"
+    local ep = tonumber(parts[5]) or 0
+    return p, b, ts, st, ep
+end
+"""
+
+# KEYS: [1] key_route, [2] key_active, [3] key_completed, [4] key_epoch, [5] key_reserved
 # ARGV: [1] req_id, [2] target_partition, [3] target_band, [4] max_queue_size,
 #       [5] strict_global ("1"|"0"), [6] comp_ttl_seconds
-_COORD_ADMIT_LUA = """
+_COORD_ADMIT_LUA = (
+    """
 if redis.replicate_commands then
     pcall(redis.replicate_commands)
 end
+"""
+    + _LUA_PARSE_ROUTE_HELPER
+    + """
 local route_key = KEYS[1]
 local active_key = KEYS[2]
 local completed_key = KEYS[3]
+local epoch_key = KEYS[4]
+local reserved_key = KEYS[5]
 
 local req_id = ARGV[1]
 local target_p = ARGV[2]
@@ -112,6 +152,10 @@ end
 local existing_route = redis.call("HGET", route_key, req_id)
 if existing_route then
     if redis.call("SISMEMBER", active_key, req_id) == 1 then
+        local _, _, _, st, _ = parse_route(existing_route)
+        if st == "R" then
+            return {"reserved", existing_route}
+        end
         return {"duplicate", existing_route}
     end
     return {"route_inactive", existing_route}
@@ -124,95 +168,225 @@ if strict_global and max_q > 0 then
     end
 end
 
-local route_val = target_p .. ":" .. target_band .. ":" .. string.format("%.6f", now)
+local epoch = redis.call("INCR", epoch_key)
+local route_val = target_p .. ":" .. target_band .. ":" .. string.format("%.6f", now) .. ":R:" .. tostring(epoch)
 redis.call("HSET", route_key, req_id, route_val)
 redis.call("SADD", active_key, req_id)
+redis.call("ZADD", reserved_key, now, req_id)
 return {"admitted", route_val}
 """
+)
 
-# KEYS: [1] key_route, [2] key_active
-# ARGV: [1] req_id, [2] expected_prefix (optional "<p>:<band>:")
-_COORD_ROLLBACK_LUA = """
+# KEYS: [1] key_route, [2] key_active, [3] key_reserved
+# ARGV: [1] req_id, [2] expected_epoch (0 = any)
+_COORD_CONFIRM_PUBLISHED_LUA = (
+    _LUA_PARSE_ROUTE_HELPER
+    + """
 local route_key = KEYS[1]
 local active_key = KEYS[2]
+local reserved_key = KEYS[3]
+local req_id = ARGV[1]
+local expected_epoch = tonumber(ARGV[2]) or 0
+
+if redis.call("SISMEMBER", active_key, req_id) ~= 1 then
+    return 0
+end
+local cur = redis.call("HGET", route_key, req_id)
+if not cur then
+    return 0
+end
+local p, b, ts, _, ep = parse_route(cur)
+if (not p) or (not b) then
+    return 0
+end
+if expected_epoch > 0 and ep ~= expected_epoch then
+    return 0
+end
+local updated = p .. ":" .. b .. ":" .. string.format("%.6f", ts) .. ":P:" .. tostring(ep)
+redis.call("HSET", route_key, req_id, updated)
+redis.call("ZREM", reserved_key, req_id)
+return 1
+"""
+)
+
+# KEYS: [1] key_route, [2] key_active, [3] key_epoch, [4] key_reserved
+# ARGV: [1] req_id, [2] expected_partition, [3] expected_band, [4] expected_epoch
+# Atomically bumps epoch in-place for a same-shard RESERVED entry without ever
+# removing req_id from route/active (prevents cross-band races during takeover).
+_COORD_TAKEOVER_RESERVATION_LUA = (
+    """
+if redis.replicate_commands then
+    pcall(redis.replicate_commands)
+end
+"""
+    + _LUA_PARSE_ROUTE_HELPER
+    + """
+local route_key = KEYS[1]
+local active_key = KEYS[2]
+local epoch_key = KEYS[3]
+local reserved_key = KEYS[4]
+
+local req_id = ARGV[1]
+local exp_p = ARGV[2]
+local exp_b = ARGV[3]
+local exp_epoch = tonumber(ARGV[4]) or 0
+
+if redis.call("SISMEMBER", active_key, req_id) ~= 1 then
+    return 0
+end
+local cur = redis.call("HGET", route_key, req_id)
+if not cur then
+    return 0
+end
+local p, b, _, st, ep = parse_route(cur)
+if p ~= exp_p or b ~= exp_b or st ~= "R" then
+    return 0
+end
+if exp_epoch > 0 and ep ~= exp_epoch then
+    return 0
+end
+
+local t = redis.call("TIME")
+local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
+local new_epoch = redis.call("INCR", epoch_key)
+local updated = p .. ":" .. b .. ":" .. string.format("%.6f", now) .. ":R:" .. tostring(new_epoch)
+redis.call("HSET", route_key, req_id, updated)
+redis.call("ZADD", reserved_key, now, req_id)
+return new_epoch
+"""
+)
+
+# KEYS: [1] key_route, [2] key_active, [3] key_reserved
+# ARGV: [1] req_id, [2] expected_prefix (optional "<p>:<band>:"), [3] expected_epoch (0 = any)
+_COORD_ROLLBACK_LUA = (
+    _LUA_PARSE_ROUTE_HELPER
+    + """
+local route_key = KEYS[1]
+local active_key = KEYS[2]
+local reserved_key = KEYS[3]
 local req_id = ARGV[1]
 local expected_prefix = ARGV[2] or ""
+local expected_epoch = tonumber(ARGV[3]) or 0
 
+local cur = redis.call("HGET", route_key, req_id)
 if expected_prefix ~= "" then
-    local cur = redis.call("HGET", route_key, req_id)
     if (not cur) or (string.sub(cur, 1, #expected_prefix) ~= expected_prefix) then
+        return 0
+    end
+end
+if expected_epoch > 0 then
+    if not cur then
+        return 0
+    end
+    local _, _, _, _, ep = parse_route(cur)
+    if ep ~= expected_epoch then
         return 0
     end
 end
 redis.call("SREM", active_key, req_id)
 redis.call("HDEL", route_key, req_id)
+redis.call("ZREM", reserved_key, req_id)
 return 1
 """
+)
 
-# KEYS: [1] key_route, [2] key_active
-# ARGV: [1] req_id, [2] min_age_seconds (0 = only evict if inactive)
-_COORD_EVICT_STALE_ROUTE_LUA = """
+# KEYS: [1] key_route, [2] key_active, [3] key_reserved
+# ARGV: [1] req_id, [2] min_age_seconds (0 = only evict if inactive or unconfirmed_evict),
+#       [3] expected_epoch (0 = any), [4] allow_unconfirmed_evict ("1"|"0")
+_COORD_EVICT_STALE_ROUTE_LUA = (
+    """
 if redis.replicate_commands then
     pcall(redis.replicate_commands)
 end
+"""
+    + _LUA_PARSE_ROUTE_HELPER
+    + """
 local route_key = KEYS[1]
 local active_key = KEYS[2]
+local reserved_key = KEYS[3]
 local req_id = ARGV[1]
 local min_age = tonumber(ARGV[2]) or 0
+local expected_epoch = tonumber(ARGV[3]) or 0
+local allow_unconfirmed = ARGV[4] == "1"
 
 local cur = redis.call("HGET", route_key, req_id)
 if not cur then
+    redis.call("ZREM", reserved_key, req_id)
+    return 0
+end
+
+local _, _, admitted_at, st, ep = parse_route(cur)
+if expected_epoch > 0 and ep ~= expected_epoch then
     return 0
 end
 
 local is_active = redis.call("SISMEMBER", active_key, req_id) == 1
 if not is_active then
     redis.call("HDEL", route_key, req_id)
+    redis.call("ZREM", reserved_key, req_id)
     return 1
 end
 
-if min_age <= 0 then
+if allow_unconfirmed and st == "R" then
+    redis.call("SREM", active_key, req_id)
+    redis.call("HDEL", route_key, req_id)
+    redis.call("ZREM", reserved_key, req_id)
+    return 1
+end
+
+if min_age <= 0 or admitted_at <= 0 then
     return 0
 end
 
-local p1 = string.find(cur, ":", 1, true)
-local p2 = p1 and string.find(cur, ":", p1 + 1, true) or nil
-if not p2 then
-    return 0
-end
-local admitted_at = tonumber(string.sub(cur, p2 + 1)) or 0
-if admitted_at <= 0 then
-    return 0
-end
 local t = redis.call("TIME")
 local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
 if (now - admitted_at) >= min_age then
     redis.call("SREM", active_key, req_id)
     redis.call("HDEL", route_key, req_id)
+    redis.call("ZREM", reserved_key, req_id)
     return 1
 end
 return 0
 """
+)
 
-# KEYS: [1] key_route, [2] key_active, [3] key_completed, [4] key_evictions
+# KEYS: [1] key_route, [2] key_active, [3] key_completed, [4] key_evictions, [5] key_reserved
 # ARGV: [1] req_id, [2] mark_completed ("1"|"0"), [3] remove_route ("1"|"0"),
-#       [4] comp_ttl_seconds, [5] max_completed_tombstones
-_COORD_RELEASE_LUA = """
+#       [4] comp_ttl_seconds, [5] max_completed_tombstones, [6] expected_epoch (0 = unconditional)
+_COORD_RELEASE_LUA = (
+    """
 if redis.replicate_commands then
     pcall(redis.replicate_commands)
 end
+"""
+    + _LUA_PARSE_ROUTE_HELPER
+    + """
 local route_key = KEYS[1]
 local active_key = KEYS[2]
 local completed_key = KEYS[3]
 local evictions_key = KEYS[4]
+local reserved_key = KEYS[5]
 
 local req_id = ARGV[1]
 local mark_completed = ARGV[2] == "1"
 local remove_route = ARGV[3] == "1"
 local comp_ttl = tonumber(ARGV[4]) or 0
 local max_tombstones = tonumber(ARGV[5]) or 0
+local expected_epoch = tonumber(ARGV[6]) or 0
+
+if expected_epoch > 0 then
+    local cur = redis.call("HGET", route_key, req_id)
+    if not cur then
+        return 0
+    end
+    local _, _, _, _, ep = parse_route(cur)
+    if ep ~= expected_epoch then
+        return 0
+    end
+end
 
 redis.call("SREM", active_key, req_id)
+redis.call("ZREM", reserved_key, req_id)
 if remove_route then
     redis.call("HDEL", route_key, req_id)
 end
@@ -235,12 +409,14 @@ if mark_completed and comp_ttl > 0 then
 end
 return 1
 """
+)
 
-# KEYS: [1] key_route, [2] key_active
+# KEYS: [1] key_route, [2] key_active, [3] key_reserved
 # ARGV: [1] remove_route ("1"|"0"), [2..] req_ids
 _COORD_RELEASE_MANY_LUA = """
 local route_key = KEYS[1]
 local active_key = KEYS[2]
+local reserved_key = KEYS[3]
 local remove_route = ARGV[1] == "1"
 local released = 0
 
@@ -249,11 +425,13 @@ for i = 2, #ARGV do
     if remove_route then
         -- Only drop route if task is not currently active (never clobber re-admitted task)
         if redis.call("SISMEMBER", active_key, req_id) == 0 then
+            redis.call("ZREM", reserved_key, req_id)
             if redis.call("HDEL", route_key, req_id) == 1 then
                 released = released + 1
             end
         end
     else
+        redis.call("ZREM", reserved_key, req_id)
         if redis.call("SREM", active_key, req_id) == 1 then
             released = released + 1
         end
@@ -262,7 +440,7 @@ end
 return released
 """
 
-# KEYS: [1] key_route, [2] key_active
+# KEYS: [1] key_route, [2] key_active, [3] key_epoch, [4] key_reserved
 # ARGV: [1] req_id, [2] partition, [3] band, [4] max_queue_size,
 #       [5] strict_global ("1"|"0"), [6] allow_resync ("1"|"0")
 _COORD_READMIT_LUA = """
@@ -271,6 +449,8 @@ if redis.replicate_commands then
 end
 local route_key = KEYS[1]
 local active_key = KEYS[2]
+local epoch_key = KEYS[3]
+local reserved_key = KEYS[4]
 
 local req_id = ARGV[1]
 local target_p = ARGV[2]
@@ -293,9 +473,11 @@ end
 
 local t = redis.call("TIME")
 local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
-local route_val = target_p .. ":" .. target_band .. ":" .. string.format("%.6f", now)
+local epoch = redis.call("INCR", epoch_key)
+local route_val = target_p .. ":" .. target_band .. ":" .. string.format("%.6f", now) .. ":R:" .. tostring(epoch)
 redis.call("HSET", route_key, req_id, route_val)
 redis.call("SADD", active_key, req_id)
+redis.call("ZADD", reserved_key, now, req_id)
 return "admitted"
 """
 
@@ -352,11 +534,34 @@ class PartitionCoordinator(ABC):
         """Atomically check uniqueness/capacity and register route + active membership."""
 
     @abstractmethod
+    def confirm_published(
+        self,
+        request_id: str,
+        *,
+        expected_epoch: int = 0,
+    ) -> bool:
+        """Transition a RESERVED admission to PUBLISHED once the shard write succeeds."""
+
+    @abstractmethod
+    def takeover_reservation(
+        self,
+        request_id: str,
+        *,
+        expected_route: Tuple[int, str],
+        expected_epoch: int,
+    ) -> int:
+        """
+        Atomically bump epoch in-place on a same-shard RESERVED entry without releasing
+        route/active membership (returns new epoch > 0 on success, 0 on mismatch).
+        """
+
+    @abstractmethod
     def rollback_admission(
         self,
         request_id: str,
         *,
         expected_route: Optional[Tuple[int, str]] = None,
+        expected_epoch: int = 0,
     ) -> bool:
         """Undo a fresh admission if downstream shard enqueue fails."""
 
@@ -366,8 +571,10 @@ class PartitionCoordinator(ABC):
         request_id: str,
         *,
         min_age_seconds: float = 0.0,
+        expected_epoch: int = 0,
+        allow_unconfirmed_evict: bool = False,
     ) -> bool:
-        """Remove an inactive (or aged crashed-orphan) route entry atomically."""
+        """Remove an inactive (or aged/unconfirmed crashed-orphan) route entry atomically."""
 
     @abstractmethod
     def release_active(
@@ -378,6 +585,7 @@ class PartitionCoordinator(ABC):
         remove_route: bool = False,
         completed_ttl: float = 0.0,
         max_completed_tombstones: int = 0,
+        expected_epoch: int = 0,
     ) -> bool:
         """Idempotently remove request_id from active set and optionally update route/completed."""
 
@@ -430,6 +638,18 @@ class PartitionCoordinator(ABC):
     def record_claim_band(self, partition: int, band: str) -> int:
         """Atomically increment streak on 'high' claim or reset to 0 on 'normal' claim."""
 
+    def list_expired_reservations(
+        self, *, min_age_seconds: float, limit: int = 64
+    ) -> List[Tuple[str, Tuple[int, str], float, int]]:
+        """List aged RESERVED admissions as (request_id, route, admitted_at, epoch)."""
+        return []
+
+    def sample_active_routes(
+        self, *, limit: int = 64
+    ) -> List[Tuple[str, Tuple[int, str], float, str, int]]:
+        """Return bounded active entries as (request_id, route, admitted_at, state, epoch)."""
+        return []
+
     def now(self) -> float:
         return time.time()
 
@@ -449,8 +669,12 @@ class InMemoryPartitionCoordinator(PartitionCoordinator):
         self._clock = clock
         self.governance = governance or QueueGovernanceConfig()
         self._lock = threading.Lock()
-        self._routes: Dict[str, Tuple[int, str, float]] = {}
+        # request_id -> (partition, band, admitted_at, state, epoch)
+        self._routes: Dict[str, Tuple[int, str, float, str, int]] = {}
         self._active: Set[str] = set()
+        self._reserved: Dict[str, float] = {}
+        self._epoch: int = 0
+        self._active_scan_offset: int = 0
         self._completed: OrderedDict[str, float] = OrderedDict()
         self._tombstone_evictions: int = 0
         self._high_streaks: Dict[int, int] = {}
@@ -487,34 +711,109 @@ class InMemoryPartitionCoordinator(PartitionCoordinator):
             if existing is not None:
                 route = (existing[0], existing[1])
                 if request_id in self._active:
+                    st_label = "reserved" if existing[3] == "R" else "duplicate"
                     return AdmissionResult(
-                        status="duplicate", route=route, admitted_at=existing[2]
+                        status=st_label,
+                        route=route,
+                        admitted_at=existing[2],
+                        state=existing[3],
+                        epoch=existing[4],
                     )
                 return AdmissionResult(
-                    status="route_inactive", route=route, admitted_at=existing[2]
+                    status="route_inactive",
+                    route=route,
+                    admitted_at=existing[2],
+                    state=existing[3],
+                    epoch=existing[4],
                 )
             if strict_global and max_queue_size is not None and max_queue_size > 0:
                 if len(self._active) >= max_queue_size:
                     return AdmissionResult(status="full")
-            self._routes[request_id] = (partition, band, now_ts)
+            self._epoch += 1
+            epoch = self._epoch
+            self._routes[request_id] = (partition, band, now_ts, "R", epoch)
             self._active.add(request_id)
+            self._reserved[request_id] = now_ts
             return AdmissionResult(
-                status="admitted", route=(partition, band), admitted_at=now_ts
+                status="admitted",
+                route=(partition, band),
+                admitted_at=now_ts,
+                state="R",
+                epoch=epoch,
             )
+
+    def confirm_published(
+        self,
+        request_id: str,
+        *,
+        expected_epoch: int = 0,
+    ) -> bool:
+        with self._lock:
+            if request_id not in self._active:
+                return False
+            existing = self._routes.get(request_id)
+            if existing is None:
+                return False
+            if expected_epoch > 0 and existing[4] != expected_epoch:
+                return False
+            self._routes[request_id] = (
+                existing[0],
+                existing[1],
+                existing[2],
+                "P",
+                existing[4],
+            )
+            self._reserved.pop(request_id, None)
+            return True
+
+    def takeover_reservation(
+        self,
+        request_id: str,
+        *,
+        expected_route: Tuple[int, str],
+        expected_epoch: int,
+    ) -> int:
+        now_ts = self.now()
+        with self._lock:
+            if request_id not in self._active:
+                return 0
+            existing = self._routes.get(request_id)
+            if existing is None:
+                return 0
+            if (existing[0], existing[1]) != expected_route or existing[3] != "R":
+                return 0
+            if expected_epoch > 0 and existing[4] != expected_epoch:
+                return 0
+            self._epoch += 1
+            new_epoch = self._epoch
+            self._routes[request_id] = (
+                existing[0],
+                existing[1],
+                now_ts,
+                "R",
+                new_epoch,
+            )
+            self._reserved[request_id] = now_ts
+            return new_epoch
 
     def rollback_admission(
         self,
         request_id: str,
         *,
         expected_route: Optional[Tuple[int, str]] = None,
+        expected_epoch: int = 0,
     ) -> bool:
         with self._lock:
             existing = self._routes.get(request_id)
             if expected_route is not None:
                 if existing is None or (existing[0], existing[1]) != expected_route:
                     return False
+            if expected_epoch > 0:
+                if existing is None or existing[4] != expected_epoch:
+                    return False
             self._active.discard(request_id)
             self._routes.pop(request_id, None)
+            self._reserved.pop(request_id, None)
             return True
 
     def evict_stale_route(
@@ -522,18 +821,30 @@ class InMemoryPartitionCoordinator(PartitionCoordinator):
         request_id: str,
         *,
         min_age_seconds: float = 0.0,
+        expected_epoch: int = 0,
+        allow_unconfirmed_evict: bool = False,
     ) -> bool:
         now_ts = self.now()
         with self._lock:
             existing = self._routes.get(request_id)
             if existing is None:
+                self._reserved.pop(request_id, None)
+                return False
+            if expected_epoch > 0 and existing[4] != expected_epoch:
                 return False
             if request_id not in self._active:
                 self._routes.pop(request_id, None)
+                self._reserved.pop(request_id, None)
+                return True
+            if allow_unconfirmed_evict and existing[3] == "R":
+                self._active.discard(request_id)
+                self._routes.pop(request_id, None)
+                self._reserved.pop(request_id, None)
                 return True
             if min_age_seconds > 0 and (now_ts - existing[2]) >= min_age_seconds:
                 self._active.discard(request_id)
                 self._routes.pop(request_id, None)
+                self._reserved.pop(request_id, None)
                 return True
             return False
 
@@ -545,10 +856,16 @@ class InMemoryPartitionCoordinator(PartitionCoordinator):
         remove_route: bool = False,
         completed_ttl: float = 0.0,
         max_completed_tombstones: int = 0,
+        expected_epoch: int = 0,
     ) -> bool:
         now_ts = self.now()
         with self._lock:
+            if expected_epoch > 0:
+                existing = self._routes.get(request_id)
+                if existing is None or existing[4] != expected_epoch:
+                    return False
             self._active.discard(request_id)
+            self._reserved.pop(request_id, None)
             if remove_route:
                 self._routes.pop(request_id, None)
             if mark_completed and completed_ttl > 0:
@@ -579,10 +896,13 @@ class InMemoryPartitionCoordinator(PartitionCoordinator):
         with self._lock:
             for rid in request_ids:
                 if remove_route:
-                    if rid not in self._active and rid in self._routes:
-                        self._routes.pop(rid, None)
-                        released += 1
+                    if rid not in self._active:
+                        self._reserved.pop(rid, None)
+                        if rid in self._routes:
+                            self._routes.pop(rid, None)
+                            released += 1
                 else:
+                    self._reserved.pop(rid, None)
                     if rid in self._active:
                         self._active.discard(rid)
                         released += 1
@@ -611,9 +931,56 @@ class InMemoryPartitionCoordinator(PartitionCoordinator):
             ):
                 if len(self._active) >= max_queue_size:
                     return "full"
-            self._routes[request_id] = (partition, band, now_ts)
+            self._epoch += 1
+            epoch = self._epoch
+            self._routes[request_id] = (partition, band, now_ts, "R", epoch)
             self._active.add(request_id)
+            self._reserved[request_id] = now_ts
             return "admitted"
+
+    def list_expired_reservations(
+        self, *, min_age_seconds: float, limit: int = 64
+    ) -> List[Tuple[str, Tuple[int, str], float, int]]:
+        cap = max(1, int(limit))
+        cutoff = self.now() - max(0.0, float(min_age_seconds))
+        out: List[Tuple[str, Tuple[int, str], float, int]] = []
+        with self._lock:
+            for rid, ts in list(self._reserved.items()):
+                if ts > cutoff:
+                    continue
+                entry = self._routes.get(rid)
+                if entry is None or rid not in self._active or entry[3] != "R":
+                    self._reserved.pop(rid, None)
+                    continue
+                out.append((rid, (entry[0], entry[1]), entry[2], entry[4]))
+                if len(out) >= cap:
+                    break
+        return out
+
+    def sample_active_routes(
+        self, *, limit: int = 64
+    ) -> List[Tuple[str, Tuple[int, str], float, str, int]]:
+        cap = max(1, int(limit))
+        with self._lock:
+            active_list = list(self._active)
+            if not active_list:
+                self._active_scan_offset = 0
+                return []
+            start = self._active_scan_offset % len(active_list)
+            picked = active_list[start : start + cap]
+            if len(picked) < cap and start > 0:
+                picked.extend(active_list[: min(start, cap - len(picked))])
+            self._active_scan_offset = (start + len(picked)) % len(active_list)
+            out: List[Tuple[str, Tuple[int, str], float, str, int]] = []
+            for rid in picked:
+                entry = self._routes.get(rid)
+                if entry is None:
+                    out.append((rid, (-1, ""), 0.0, "P", 0))
+                else:
+                    out.append(
+                        (rid, (entry[0], entry[1]), entry[2], entry[3], entry[4])
+                    )
+            return out
 
     def lookup_route(self, request_id: str) -> Optional[Tuple[int, str]]:
         with self._lock:
@@ -679,8 +1046,17 @@ class RedisPartitionCoordinator(PartitionCoordinator):
         self.key_completed = f"{prefix}:completed"
         self.key_tombstone_evictions = f"{prefix}:tombstone_evictions"
         self.key_fairness = f"{prefix}:fairness"
+        self.key_epoch = f"{prefix}:epoch"
+        self.key_reserved = f"{prefix}:reserved"
+        self._active_scan_cursor: int = 0
 
         self._script_admit = self._redis.register_script(_COORD_ADMIT_LUA)
+        self._script_confirm_published = self._redis.register_script(
+            _COORD_CONFIRM_PUBLISHED_LUA
+        )
+        self._script_takeover_reservation = self._redis.register_script(
+            _COORD_TAKEOVER_RESERVATION_LUA
+        )
         self._script_rollback = self._redis.register_script(_COORD_ROLLBACK_LUA)
         self._script_evict_stale = self._redis.register_script(
             _COORD_EVICT_STALE_ROUTE_LUA
@@ -700,6 +1076,8 @@ class RedisPartitionCoordinator(PartitionCoordinator):
             self.key_completed,
             self.key_tombstone_evictions,
             self.key_fairness,
+            self.key_epoch,
+            self.key_reserved,
         ]
 
     def _call_redis(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
@@ -729,7 +1107,13 @@ class RedisPartitionCoordinator(PartitionCoordinator):
     ) -> AdmissionResult:
         res = self._call_redis(
             self._script_admit,
-            keys=[self.key_route, self.key_active, self.key_completed],
+            keys=[
+                self.key_route,
+                self.key_active,
+                self.key_completed,
+                self.key_epoch,
+                self.key_reserved,
+            ],
             args=[
                 request_id,
                 str(partition),
@@ -741,22 +1125,61 @@ class RedisPartitionCoordinator(PartitionCoordinator):
         )
         status = _to_str(res[0]) if res else "full"
         raw_route = _to_str(res[1]) if (res and len(res) > 1 and res[1]) else ""
-        route, admitted_at = _parse_route_value(raw_route)
-        return AdmissionResult(status=status, route=route, admitted_at=admitted_at)
+        route, admitted_at, state, epoch = _parse_route_value(raw_route)
+        return AdmissionResult(
+            status=status,
+            route=route,
+            admitted_at=admitted_at,
+            state=state,
+            epoch=epoch,
+        )
+
+    def confirm_published(
+        self,
+        request_id: str,
+        *,
+        expected_epoch: int = 0,
+    ) -> bool:
+        res = self._call_redis(
+            self._script_confirm_published,
+            keys=[self.key_route, self.key_active, self.key_reserved],
+            args=[request_id, int(expected_epoch or 0)],
+        )
+        return int(res or 0) == 1
+
+    def takeover_reservation(
+        self,
+        request_id: str,
+        *,
+        expected_route: Tuple[int, str],
+        expected_epoch: int,
+    ) -> int:
+        res = self._call_redis(
+            self._script_takeover_reservation,
+            keys=[self.key_route, self.key_active, self.key_epoch, self.key_reserved],
+            args=[
+                request_id,
+                str(expected_route[0]),
+                expected_route[1],
+                int(expected_epoch or 0),
+            ],
+        )
+        return int(res or 0)
 
     def rollback_admission(
         self,
         request_id: str,
         *,
         expected_route: Optional[Tuple[int, str]] = None,
+        expected_epoch: int = 0,
     ) -> bool:
         expected_prefix = (
             f"{expected_route[0]}:{expected_route[1]}:" if expected_route is not None else ""
         )
         res = self._call_redis(
             self._script_rollback,
-            keys=[self.key_route, self.key_active],
-            args=[request_id, expected_prefix],
+            keys=[self.key_route, self.key_active, self.key_reserved],
+            args=[request_id, expected_prefix, int(expected_epoch or 0)],
         )
         return int(res or 0) == 1
 
@@ -765,11 +1188,18 @@ class RedisPartitionCoordinator(PartitionCoordinator):
         request_id: str,
         *,
         min_age_seconds: float = 0.0,
+        expected_epoch: int = 0,
+        allow_unconfirmed_evict: bool = False,
     ) -> bool:
         res = self._call_redis(
             self._script_evict_stale,
-            keys=[self.key_route, self.key_active],
-            args=[request_id, float(min_age_seconds or 0.0)],
+            keys=[self.key_route, self.key_active, self.key_reserved],
+            args=[
+                request_id,
+                float(min_age_seconds or 0.0),
+                int(expected_epoch or 0),
+                "1" if allow_unconfirmed_evict else "0",
+            ],
         )
         return int(res or 0) == 1
 
@@ -781,6 +1211,7 @@ class RedisPartitionCoordinator(PartitionCoordinator):
         remove_route: bool = False,
         completed_ttl: float = 0.0,
         max_completed_tombstones: int = 0,
+        expected_epoch: int = 0,
     ) -> bool:
         res = self._call_redis(
             self._script_release,
@@ -789,6 +1220,7 @@ class RedisPartitionCoordinator(PartitionCoordinator):
                 self.key_active,
                 self.key_completed,
                 self.key_tombstone_evictions,
+                self.key_reserved,
             ],
             args=[
                 request_id,
@@ -796,6 +1228,7 @@ class RedisPartitionCoordinator(PartitionCoordinator):
                 "1" if remove_route else "0",
                 float(completed_ttl or 0.0),
                 int(max_completed_tombstones or 0),
+                int(expected_epoch or 0),
             ],
         )
         return int(res or 0) == 1
@@ -816,7 +1249,7 @@ class RedisPartitionCoordinator(PartitionCoordinator):
             batch = ids_list[idx : idx + chunk_size]
             res = self._call_redis(
                 self._script_release_many,
-                keys=[self.key_route, self.key_active],
+                keys=[self.key_route, self.key_active, self.key_reserved],
                 args=[flag, *batch],
             )
             total += int(res or 0)
@@ -834,7 +1267,7 @@ class RedisPartitionCoordinator(PartitionCoordinator):
     ) -> str:
         res = self._call_redis(
             self._script_readmit,
-            keys=[self.key_route, self.key_active],
+            keys=[self.key_route, self.key_active, self.key_epoch, self.key_reserved],
             args=[
                 request_id,
                 str(partition),
@@ -846,11 +1279,83 @@ class RedisPartitionCoordinator(PartitionCoordinator):
         )
         return _to_str(res) if res else "full"
 
+    def list_expired_reservations(
+        self, *, min_age_seconds: float, limit: int = 64
+    ) -> List[Tuple[str, Tuple[int, str], float, int]]:
+        cap = max(1, int(limit))
+        cutoff = self.now() - max(0.0, float(min_age_seconds))
+        raw_ids = (
+            self._call_redis(
+                self._redis.zrangebyscore,
+                self.key_reserved,
+                "-inf",
+                cutoff,
+                start=0,
+                num=cap,
+            )
+            or ()
+        )
+        ids = [_to_str(r) for r in raw_ids]
+        if not ids:
+            return []
+        raw_routes = self._call_redis(self._redis.hmget, self.key_route, ids) or []
+        out: List[Tuple[str, Tuple[int, str], float, int]] = []
+        stale_zrem: List[str] = []
+        for rid, raw_r in zip(ids, raw_routes):
+            if not raw_r:
+                stale_zrem.append(rid)
+                continue
+            route, admitted_at, state, epoch = _parse_route_value(_to_str(raw_r))
+            if route is None or state != "R":
+                stale_zrem.append(rid)
+                continue
+            out.append((rid, route, admitted_at, epoch))
+        if stale_zrem:
+            self._call_redis(self._redis.zrem, self.key_reserved, *stale_zrem)
+        return out
+
+    def sample_active_routes(
+        self, *, limit: int = 64
+    ) -> List[Tuple[str, Tuple[int, str], float, str, int]]:
+        cap = max(1, int(limit))
+        collected: List[str] = []
+        seen: Set[str] = set()
+        cursor = self._active_scan_cursor
+        for _ in range(8):
+            next_cursor, batch = self._call_redis(
+                self._redis.sscan, self.key_active, cursor, count=cap
+            )
+            cursor = int(next_cursor or 0)
+            for raw_id in batch or ():
+                rid = _to_str(raw_id)
+                if rid not in seen:
+                    seen.add(rid)
+                    collected.append(rid)
+                    if len(collected) >= cap:
+                        break
+            if cursor == 0 or len(collected) >= cap:
+                break
+        self._active_scan_cursor = cursor
+        if not collected:
+            return []
+        raw_routes = self._call_redis(self._redis.hmget, self.key_route, collected) or []
+        out: List[Tuple[str, Tuple[int, str], float, str, int]] = []
+        for rid, raw_r in zip(collected, raw_routes):
+            if not raw_r:
+                out.append((rid, (-1, ""), 0.0, "P", 0))
+                continue
+            route, admitted_at, state, epoch = _parse_route_value(_to_str(raw_r))
+            if route is not None:
+                out.append((rid, route, admitted_at, state, epoch))
+            else:
+                out.append((rid, (-1, ""), admitted_at, state or "P", epoch))
+        return out
+
     def lookup_route(self, request_id: str) -> Optional[Tuple[int, str]]:
         raw = self._call_redis(self._redis.hget, self.key_route, request_id)
         if not raw:
             return None
-        route, _ = _parse_route_value(_to_str(raw))
+        route, _, _, _ = _parse_route_value(_to_str(raw))
         return route
 
     def is_completed(self, request_id: str, *, completed_ttl: float) -> bool:
