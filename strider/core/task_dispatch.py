@@ -105,6 +105,17 @@ class TaskExecutionContext:
     user_task_id: Optional[str] = None
 
 
+@dataclass(frozen=True)
+class DispatchLeaseRef:
+    """Lightweight scalar dispatch view used by lease renewal without loading JSON payloads."""
+
+    dispatch_id: str
+    task_id: str
+    claim_token: str
+    status: TaskDispatchStatus
+    source_settled: bool = False
+
+
 @contextmanager
 def task_execution_context(
     *,
@@ -443,6 +454,19 @@ class TaskDispatchStore(ABC):
     ) -> Optional[Tuple[str, str, str]]:
         """Return (dispatch_id, task_id, node_status) for (run_id, request_id), if tracked."""
 
+    def get_node_parent(self, run_id: str, request_id: str) -> Optional[str]:
+        """Return parent_request_id ('' for root nodes) or None if node is not tracked."""
+        return None
+
+    def force_abort_pending_child(
+        self, run_id: str, child_request_id: str
+    ) -> TreeCompletionDecision:
+        """
+        Prune an un-enqueued PENDING child reservation (`parent_request_id != ''`) during
+        orphan reconciliation once its parent has SUCCEEDED without recording it in progress.
+        """
+        return TreeCompletionDecision()
+
     @abstractmethod
     def get_dispatch(self, dispatch_id: str) -> Optional[TaskDispatchRecord]:
         """Fetch a dispatch record by dispatch_id."""
@@ -464,6 +488,34 @@ class TaskDispatchStore(ABC):
             self.list_unsettled_dispatches(run_id)
         )
 
+    def count_unsettled_dispatches(self, run_id: str) -> int:
+        return len(self.list_unsettled_dispatches(run_id))
+
+    def list_dispatches_for_lease_renewal(self, run_id: str) -> List[DispatchLeaseRef]:
+        """Return lightweight scalar lease metadata for active and unsettled dispatches."""
+        refs: List[DispatchLeaseRef] = []
+        for disp in self.list_active_dispatches(run_id):
+            refs.append(
+                DispatchLeaseRef(
+                    dispatch_id=disp.dispatch_id,
+                    task_id=disp.task_id,
+                    claim_token=disp.claim_token,
+                    status=disp.status,
+                    source_settled=disp.source_settled,
+                )
+            )
+        for disp in self.list_unsettled_dispatches(run_id):
+            refs.append(
+                DispatchLeaseRef(
+                    dispatch_id=disp.dispatch_id,
+                    task_id=disp.task_id,
+                    claim_token=disp.claim_token,
+                    status=disp.status,
+                    source_settled=disp.source_settled,
+                )
+            )
+        return refs
+
     def get_requeue_epoch(self, run_id: str, batch_id: str, task_stable_key: str) -> int:
         """Return the explicit user-requeue epoch for a task (0 across crash/lease recovery)."""
         return 0
@@ -478,6 +530,25 @@ class TaskDispatchStore(ABC):
         if disp is None:
             return 0
         return self.bump_requeue_epoch(disp.run_id, disp.batch_id, disp.task_stable_key)
+
+    def purge_settled_dispatches(
+        self,
+        *,
+        max_age_seconds: float,
+        run_id: Optional[str] = None,
+        limit: int = 500,
+    ) -> int:
+        """Delete aged settled/aborted dispatches and their orphaned tree nodes."""
+        return 0
+
+    def retention_stats(self, run_id: Optional[str] = None) -> Dict[str, Any]:
+        """Return active, unsettled, and retained settled dispatch counts/ages."""
+        return {
+            "active": self.count_active_dispatches(run_id) if run_id else 0,
+            "unsettled": self.count_unsettled_dispatches(run_id) if run_id else 0,
+            "settled_retained": 0,
+            "oldest_settled_age_seconds": None,
+        }
 
     def close(self) -> None:
         pass
@@ -970,6 +1041,33 @@ class InMemoryTaskDispatchStore(TaskDispatchStore):
                 return None
             return node["dispatch_id"], node["task_id"], node["status"].value
 
+    def get_node_parent(self, run_id: str, request_id: str) -> Optional[str]:
+        with self._lock:
+            node = self._nodes.get((run_id, request_id))
+            if node is None:
+                return None
+            return str(node.get("parent_request_id") or "")
+
+    def force_abort_pending_child(
+        self, run_id: str, child_request_id: str
+    ) -> TreeCompletionDecision:
+        with self._lock:
+            node = self._nodes.get((run_id, child_request_id))
+            if (
+                node is None
+                or node["status"] != TreeNodeStatus.PENDING
+                or not node.get("parent_request_id")
+            ):
+                return TreeCompletionDecision()
+            parent_id = str(node["parent_request_id"])
+            dispatch_id = node["dispatch_id"]
+            self._pre_enqueued.discard((run_id, parent_id, child_request_id))
+            self._nodes.pop((run_id, child_request_id), None)
+            node_set = self._dispatch_nodes.get(dispatch_id)
+            if node_set is not None:
+                node_set.discard(child_request_id)
+            return self._evaluate_convergence_locked(dispatch_id)
+
     def get_dispatch(self, dispatch_id: str) -> Optional[TaskDispatchRecord]:
         with self._lock:
             d = self._dispatches.get(dispatch_id)
@@ -1009,6 +1107,131 @@ class InMemoryTaskDispatchStore(TaskDispatchStore):
                 if d is not None and d["status"] == TaskDispatchStatus.PUBLISHED:
                     out.append((req_id, node["dispatch_id"]))
             return out
+
+    def count_active_dispatches(self, run_id: str) -> int:
+        with self._lock:
+            count = 0
+            for d in self._dispatches.values():
+                if d["run_id"] != run_id:
+                    continue
+                st = d["status"]
+                if st.is_active or (
+                    st in (TaskDispatchStatus.COMPLETED, TaskDispatchStatus.FAILED)
+                    and not d["source_settled"]
+                ):
+                    count += 1
+            return count
+
+    def count_unsettled_dispatches(self, run_id: str) -> int:
+        with self._lock:
+            count = 0
+            for d in self._dispatches.values():
+                if (
+                    d["run_id"] == run_id
+                    and d["status"]
+                    in (TaskDispatchStatus.COMPLETED, TaskDispatchStatus.FAILED)
+                    and not d["source_settled"]
+                ):
+                    count += 1
+            return count
+
+    def list_dispatches_for_lease_renewal(self, run_id: str) -> List[DispatchLeaseRef]:
+        with self._lock:
+            rows: List[Tuple[float, DispatchLeaseRef]] = []
+            for d in self._dispatches.values():
+                if d["run_id"] != run_id:
+                    continue
+                st = d["status"]
+                if st.is_active or (
+                    st in (TaskDispatchStatus.COMPLETED, TaskDispatchStatus.FAILED)
+                    and not d["source_settled"]
+                ):
+                    rows.append(
+                        (
+                            float(d["updated_at"]),
+                            DispatchLeaseRef(
+                                dispatch_id=d["dispatch_id"],
+                                task_id=d["task_id"],
+                                claim_token=d["claim_token"],
+                                status=st,
+                                source_settled=bool(d["source_settled"]),
+                            ),
+                        )
+                    )
+        rows.sort(key=lambda item: item[0])
+        return [ref for _, ref in rows]
+
+    def purge_settled_dispatches(
+        self,
+        *,
+        max_age_seconds: float,
+        run_id: Optional[str] = None,
+        limit: int = 500,
+    ) -> int:
+        if float(max_age_seconds) < 0 or int(limit) <= 0:
+            return 0
+        cutoff = float(self._clock()) - float(max_age_seconds)
+        with self._lock:
+            candidates = [
+                (float(d["updated_at"]), did)
+                for did, d in self._dispatches.items()
+                if (run_id is None or d["run_id"] == run_id)
+                and (
+                    d["status"] == TaskDispatchStatus.ABORTED
+                    or (
+                        d["status"]
+                        in (TaskDispatchStatus.COMPLETED, TaskDispatchStatus.FAILED)
+                        and bool(d["source_settled"])
+                    )
+                )
+                and float(d["updated_at"]) <= cutoff
+            ]
+            candidates.sort(key=lambda item: (item[0], item[1]))
+            purged = 0
+            for _, did in candidates[: int(limit)]:
+                d = self._dispatches.pop(did, None)
+                if d is None:
+                    continue
+                d_run = str(d["run_id"])
+                req_ids = self._dispatch_nodes.pop(did, set())
+                for req_id in req_ids:
+                    node = self._nodes.get((d_run, req_id))
+                    if node is not None and node.get("dispatch_id") == did:
+                        self._nodes.pop((d_run, req_id), None)
+                purged += 1
+            return purged
+
+    def retention_stats(self, run_id: Optional[str] = None) -> Dict[str, Any]:
+        now = float(self._clock())
+        active = 0
+        unsettled = 0
+        settled = 0
+        oldest_settled: Optional[float] = None
+        with self._lock:
+            for d in self._dispatches.values():
+                if run_id is not None and d["run_id"] != run_id:
+                    continue
+                st = d["status"]
+                if st.is_active:
+                    active += 1
+                elif (
+                    st in (TaskDispatchStatus.COMPLETED, TaskDispatchStatus.FAILED)
+                    and not d["source_settled"]
+                ):
+                    unsettled += 1
+                else:
+                    settled += 1
+                    ts = float(d["updated_at"])
+                    if oldest_settled is None or ts < oldest_settled:
+                        oldest_settled = ts
+        return {
+            "active": active,
+            "unsettled": unsettled,
+            "settled_retained": settled,
+            "oldest_settled_age_seconds": (
+                max(0.0, now - oldest_settled) if oldest_settled is not None else None
+            ),
+        }
 
 
 class MysqlTaskDispatchStore(TaskDispatchStore):
@@ -1093,6 +1316,7 @@ class MysqlTaskDispatchStore(TaskDispatchStore):
                     `status` VARCHAR(24) NOT NULL,
                     `request_events_json` MEDIUMTEXT NOT NULL,
                     `item_events_json` MEDIUMTEXT NOT NULL,
+                    `event_events_json` MEDIUMTEXT NULL DEFAULT NULL,
                     `seed_items_committed` TINYINT NOT NULL DEFAULT 0,
                     `explicit_updated` TINYINT NOT NULL DEFAULT 0,
                     `batch_explicit_updated` TINYINT NOT NULL DEFAULT 0,
@@ -1136,7 +1360,40 @@ class MysqlTaskDispatchStore(TaskDispatchStore):
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
                 """
             )
+            self._ensure_event_events_column()
             self._schema_ensured = True
+
+    def _ensure_event_events_column(self) -> None:
+        """Idempotently migrate legacy dispatch tables created before `event_events_json`."""
+        conn, cursor = self._db.get_connection()
+        try:
+            try:
+                cursor.execute(
+                    f"SELECT `event_events_json` FROM `{self._dispatch_table}` WHERE 1 = 0"
+                )
+                cursor.fetchall()
+            except Exception as exc:
+                errno = exc.args[0] if getattr(exc, "args", None) else None
+                msg = str(exc).lower()
+                if errno != 1054 and "no such column" not in msg:
+                    raise
+                try:
+                    cursor.execute(
+                        f"ALTER TABLE `{self._dispatch_table}` "
+                        "ADD COLUMN `event_events_json` MEDIUMTEXT NULL DEFAULT NULL"
+                    )
+                    conn.commit()
+                except Exception as alter_exc:
+                    alter_errno = (
+                        alter_exc.args[0] if getattr(alter_exc, "args", None) else None
+                    )
+                    if (
+                        alter_errno != 1060
+                        and "duplicate column" not in str(alter_exc).lower()
+                    ):
+                        raise
+        finally:
+            self._db.close_connection(conn, cursor)
 
     @staticmethod
     def _row_to_dispatch(row: Tuple[Any, ...]) -> TaskDispatchRecord:
@@ -1151,6 +1408,7 @@ class MysqlTaskDispatchStore(TaskDispatchStore):
             status,
             req_json,
             item_json,
+            event_json,
             seed_committed,
             explicit_upd,
             batch_explicit_upd,
@@ -1170,6 +1428,11 @@ class MysqlTaskDispatchStore(TaskDispatchStore):
             if item_json
             else []
         )
+        event_events = (
+            safe_loads(event_json, allow_legacy_literal=False, restore_bytes=True)
+            if event_json
+            else []
+        )
         return TaskDispatchRecord(
             dispatch_id=str(dispatch_id),
             run_id=str(run_id),
@@ -1181,6 +1444,7 @@ class MysqlTaskDispatchStore(TaskDispatchStore):
             status=TaskDispatchStatus(str(status)),
             request_events=tuple(req_events or ()),
             item_events=tuple(item_events or ()),
+            event_events=tuple(event_events or ()),
             seed_items_committed=bool(seed_committed),
             explicit_updated=bool(explicit_upd),
             batch_explicit_updated=bool(batch_explicit_upd),
@@ -1193,7 +1457,7 @@ class MysqlTaskDispatchStore(TaskDispatchStore):
 
     _DISPATCH_SELECT_COLS = (
         "`dispatch_id`, `run_id`, `batch_id`, `task_id`, `task_stable_key`, `user_task_id`, "
-        "`claim_token`, `status`, `request_events_json`, `item_events_json`, "
+        "`claim_token`, `status`, `request_events_json`, `item_events_json`, `event_events_json`, "
         "`seed_items_committed`, `explicit_updated`, `batch_explicit_updated`, "
         "`source_settled`, `superseded_prior`, `last_error`, `created_at`, `updated_at`"
     )
@@ -1208,18 +1472,22 @@ class MysqlTaskDispatchStore(TaskDispatchStore):
         if str(status_str) != TaskDispatchStatus.PUBLISHED.value:
             return TreeCompletionDecision()
 
+        # Locking current reads (FOR UPDATE) prevent InnoDB REPEATABLE READ stale
+        # snapshots when two sibling nodes finish concurrently after an earlier
+        # non-locking SELECT established the transaction's ReadView.
+        # Strict lock order is preserved because `dispatch_table` is already locked.
         cursor.execute(
-            f"SELECT COUNT(1) FROM `{self._tree_table}` "
-            "WHERE `dispatch_id` = %s AND `status` = 'PENDING'",
+            f"SELECT 1 FROM `{self._tree_table}` "
+            "WHERE `dispatch_id` = %s AND `status` = 'PENDING' LIMIT 1 FOR UPDATE",
             (dispatch_id,),
         )
-        cnt_row = _fetch_one_drained(cursor)
-        if cnt_row and int(cnt_row[0] or 0) > 0:
+        pending_row = _fetch_one_drained(cursor)
+        if pending_row is not None:
             return TreeCompletionDecision()
 
         cursor.execute(
             f"SELECT `last_error` FROM `{self._tree_table}` "
-            "WHERE `dispatch_id` = %s AND `status` = 'DEAD' LIMIT 1",
+            "WHERE `dispatch_id` = %s AND `status` = 'DEAD' LIMIT 1 FOR UPDATE",
             (dispatch_id,),
         )
         dead_row = _fetch_one_drained(cursor)
@@ -1320,6 +1588,7 @@ class MysqlTaskDispatchStore(TaskDispatchStore):
 
         req_json = safe_dumps(list(record.request_events), allow_bytes_envelope=True)
         item_json = safe_dumps(list(record.item_events), allow_bytes_envelope=True)
+        event_json = safe_dumps(list(record.event_events), allow_bytes_envelope=True)
         now = time.time()
 
         def _op(conn: Any, cursor: Any) -> Tuple[str, TaskDispatchRecord]:
@@ -1394,9 +1663,9 @@ class MysqlTaskDispatchStore(TaskDispatchStore):
                 f"INSERT INTO `{self._dispatch_table}` "
                 "(`dispatch_id`, `run_id`, `batch_id`, `task_table`, `task_id`, `task_stable_key`, "
                 "`user_task_id`, `claim_token`, `status`, `request_events_json`, `item_events_json`, "
-                "`seed_items_committed`, `explicit_updated`, `batch_explicit_updated`, "
+                "`event_events_json`, `seed_items_committed`, `explicit_updated`, `batch_explicit_updated`, "
                 "`source_settled`, `superseded_prior`, `last_error`, `created_at`, `updated_at`) "
-                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'STAGED', %s, %s, %s, 0, 0, 0, %s, NULL, %s, %s)",
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'STAGED', %s, %s, %s, %s, 0, 0, 0, %s, NULL, %s, %s)",
                 (
                     record.dispatch_id,
                     record.run_id,
@@ -1408,6 +1677,7 @@ class MysqlTaskDispatchStore(TaskDispatchStore):
                     record.claim_token,
                     req_json,
                     item_json,
+                    event_json,
                     1 if inherited_seed else 0,
                     1 if superseded_prior else 0,
                     record.created_at or now,
@@ -1474,6 +1744,7 @@ class MysqlTaskDispatchStore(TaskDispatchStore):
                 status=TaskDispatchStatus.STAGED,
                 request_events=record.request_events,
                 item_events=record.item_events,
+                event_events=record.event_events,
                 seed_items_committed=inherited_seed,
                 superseded_prior=superseded_prior,
                 created_at=record.created_at or now,
@@ -1878,6 +2149,61 @@ class MysqlTaskDispatchStore(TaskDispatchStore):
 
         return self._run_tx(_op)
 
+    def get_node_parent(self, run_id: str, request_id: str) -> Optional[str]:
+        self.ensure_schema()
+
+        def _op(conn: Any, cursor: Any) -> Optional[str]:
+            cursor.execute(
+                f"SELECT `parent_request_id` FROM `{self._tree_table}` "
+                "WHERE `run_id` = %s AND `request_id` = %s",
+                (run_id, request_id),
+            )
+            row = _fetch_one_drained(cursor)
+            if row is None:
+                return None
+            return str(row[0] or "")
+
+        return self._run_tx(_op)
+
+    def force_abort_pending_child(
+        self, run_id: str, child_request_id: str
+    ) -> TreeCompletionDecision:
+        self.ensure_schema()
+
+        def _op(conn: Any, cursor: Any) -> TreeCompletionDecision:
+            cursor.execute(
+                f"SELECT `dispatch_id`, `parent_request_id` FROM `{self._tree_table}` "
+                "WHERE `run_id` = %s AND `request_id` = %s",
+                (run_id, child_request_id),
+            )
+            nrow = _fetch_one_drained(cursor)
+            if nrow is None or not str(nrow[1] or ""):
+                return TreeCompletionDecision()
+            dispatch_id = str(nrow[0])
+            parent_id = str(nrow[1])
+            with self._pre_lock:
+                self._pre_enqueued.discard((run_id, parent_id, child_request_id))
+            # Strict lock order: dispatch_table FIRST, then tree_table
+            cursor.execute(
+                f"SELECT `status`, `task_id`, `claim_token`, `explicit_updated`, `batch_explicit_updated` "
+                f"FROM `{self._dispatch_table}` WHERE `dispatch_id` = %s FOR UPDATE",
+                (dispatch_id,),
+            )
+            drow = _fetch_one_drained(cursor)
+            if drow is None:
+                return TreeCompletionDecision()
+            affected = cursor.execute(
+                f"DELETE FROM `{self._tree_table}` "
+                "WHERE `run_id` = %s AND `request_id` = %s AND `dispatch_id` = %s "
+                "AND `status` = 'PENDING' AND `parent_request_id` != ''",
+                (run_id, child_request_id, dispatch_id),
+            )
+            if not affected:
+                return TreeCompletionDecision()
+            return self._evaluate_convergence_on_locked_dispatch(cursor, dispatch_id, drow)
+
+        return self._run_tx(_op)
+
     def get_dispatch(self, dispatch_id: str) -> Optional[TaskDispatchRecord]:
         self.ensure_schema()
 
@@ -1939,6 +2265,152 @@ class MysqlTaskDispatchStore(TaskDispatchStore):
 
         return self._run_tx(_op)
 
+    def count_active_dispatches(self, run_id: str) -> int:
+        self.ensure_schema()
+
+        def _op(conn: Any, cursor: Any) -> int:
+            cursor.execute(
+                f"SELECT COUNT(*) FROM `{self._dispatch_table}` "
+                "WHERE `run_id` = %s AND ("
+                "`status` IN ('STAGED', 'PUBLISHING', 'PUBLISHED') "
+                "OR (`status` IN ('COMPLETED', 'FAILED') AND `source_settled` = 0)"
+                ")",
+                (run_id,),
+            )
+            row = _fetch_one_drained(cursor)
+            return int(row[0]) if row is not None and row[0] is not None else 0
+
+        return int(self._run_tx(_op) or 0)
+
+    def count_unsettled_dispatches(self, run_id: str) -> int:
+        self.ensure_schema()
+
+        def _op(conn: Any, cursor: Any) -> int:
+            cursor.execute(
+                f"SELECT COUNT(*) FROM `{self._dispatch_table}` "
+                "WHERE `run_id` = %s AND `status` IN ('COMPLETED', 'FAILED') "
+                "AND `source_settled` = 0",
+                (run_id,),
+            )
+            row = _fetch_one_drained(cursor)
+            return int(row[0]) if row is not None and row[0] is not None else 0
+
+        return int(self._run_tx(_op) or 0)
+
+    def list_dispatches_for_lease_renewal(self, run_id: str) -> List[DispatchLeaseRef]:
+        self.ensure_schema()
+
+        def _op(conn: Any, cursor: Any) -> List[DispatchLeaseRef]:
+            cursor.execute(
+                f"SELECT `dispatch_id`, `task_id`, `claim_token`, `status`, `source_settled` "
+                f"FROM `{self._dispatch_table}` "
+                "WHERE `run_id` = %s AND ("
+                "`status` IN ('STAGED', 'PUBLISHING', 'PUBLISHED') "
+                "OR (`status` IN ('COMPLETED', 'FAILED') AND `source_settled` = 0)"
+                ") ORDER BY `updated_at` ASC",
+                (run_id,),
+            )
+            rows = cursor.fetchall() or ()
+            return [
+                DispatchLeaseRef(
+                    dispatch_id=str(r[0]),
+                    task_id=str(r[1]),
+                    claim_token=str(r[2] or ""),
+                    status=TaskDispatchStatus(str(r[3])),
+                    source_settled=bool(r[4]),
+                )
+                for r in rows
+            ]
+
+        return self._run_tx(_op)
+
+    def purge_settled_dispatches(
+        self,
+        *,
+        max_age_seconds: float,
+        run_id: Optional[str] = None,
+        limit: int = 500,
+    ) -> int:
+        if float(max_age_seconds) < 0 or int(limit) <= 0:
+            return 0
+        self.ensure_schema()
+        cutoff = time.time() - float(max_age_seconds)
+        cap = int(limit)
+
+        def _op(conn: Any, cursor: Any) -> int:
+            if run_id is not None:
+                cursor.execute(
+                    f"SELECT `dispatch_id` FROM `{self._dispatch_table}` "
+                    "WHERE `run_id` = %s AND ("
+                    "`status` = 'ABORTED' "
+                    "OR (`status` IN ('COMPLETED', 'FAILED') AND `source_settled` = 1)"
+                    ") AND `updated_at` <= %s "
+                    "ORDER BY `updated_at` ASC LIMIT %s",
+                    (run_id, cutoff, cap),
+                )
+            else:
+                cursor.execute(
+                    f"SELECT `dispatch_id` FROM `{self._dispatch_table}` "
+                    "WHERE ("
+                    "`status` = 'ABORTED' "
+                    "OR (`status` IN ('COMPLETED', 'FAILED') AND `source_settled` = 1)"
+                    ") AND `updated_at` <= %s "
+                    "ORDER BY `updated_at` ASC LIMIT %s",
+                    (cutoff, cap),
+                )
+            rows = cursor.fetchall() or ()
+            dids = [str(r[0]) for r in rows if r and r[0]]
+            if not dids:
+                return 0
+            placeholders = ", ".join(["%s"] * len(dids))
+            cursor.execute(
+                f"DELETE FROM `{self._tree_table}` WHERE `dispatch_id` IN ({placeholders})",
+                tuple(dids),
+            )
+            cursor.execute(
+                f"DELETE FROM `{self._dispatch_table}` WHERE `dispatch_id` IN ({placeholders})",
+                tuple(dids),
+            )
+            return len(dids)
+
+        return int(self._run_tx(_op) or 0)
+
+    def retention_stats(self, run_id: Optional[str] = None) -> Dict[str, Any]:
+        self.ensure_schema()
+        now = time.time()
+
+        def _op(conn: Any, cursor: Any) -> Dict[str, Any]:
+            where_run = "WHERE `run_id` = %s" if run_id is not None else ""
+            params: Tuple[Any, ...] = (run_id,) if run_id is not None else ()
+            cursor.execute(
+                f"SELECT "
+                "SUM(CASE WHEN `status` IN ('STAGED','PUBLISHING','PUBLISHED') THEN 1 ELSE 0 END), "
+                "SUM(CASE WHEN `status` IN ('COMPLETED','FAILED') AND `source_settled` = 0 THEN 1 ELSE 0 END), "
+                "SUM(CASE WHEN `status` = 'ABORTED' OR (`status` IN ('COMPLETED','FAILED') AND `source_settled` = 1) THEN 1 ELSE 0 END), "
+                "MIN(CASE WHEN `status` = 'ABORTED' OR (`status` IN ('COMPLETED','FAILED') AND `source_settled` = 1) THEN `updated_at` ELSE NULL END) "
+                f"FROM `{self._dispatch_table}` {where_run}",
+                params,
+            )
+            row = _fetch_one_drained(cursor)
+            if not row:
+                return {
+                    "active": 0,
+                    "unsettled": 0,
+                    "settled_retained": 0,
+                    "oldest_settled_age_seconds": None,
+                }
+            oldest_ts = float(row[3]) if row[3] is not None else None
+            return {
+                "active": int(row[0] or 0),
+                "unsettled": int(row[1] or 0),
+                "settled_retained": int(row[2] or 0),
+                "oldest_settled_age_seconds": (
+                    max(0.0, now - oldest_ts) if oldest_ts is not None else None
+                ),
+            }
+
+        return self._run_tx(_op)
+
 
 # Immutable payloads are stored untouched in `payloads_key` (never cjson-decoded in Lua),
 # while `dispatches_key` stores only scalar metadata.
@@ -1955,6 +2427,7 @@ local stable_idx_key = KEYS[6]
 local tree_nodes_key = KEYS[7]
 local task_leased_key = KEYS[8]
 local task_meta_key = KEYS[9]
+local settled_key = KEYS[10] or ''
 
 local dispatch_id = ARGV[1]
 local meta_json = ARGV[2]
@@ -2036,6 +2509,9 @@ if prior_id and prior_id ~= dispatch_id then
             redis.call('HSET', dispatches_key, prior_id, cjson.encode(prior))
             redis.call('SREM', active_set_key, prior_id)
             redis.call('SREM', unsettled_set_key, prior_id)
+            if settled_key ~= '' then
+                redis.call('ZADD', settled_key, now, prior_id)
+            end
         end
         local old_tmap_raw = redis.call('HGET', tree_nodes_key, prior_id)
         if old_tmap_raw then
@@ -2110,6 +2586,7 @@ local active_set_key = KEYS[2]
 local unsettled_set_key = KEYS[3]
 local req_nodes_key = KEYS[4]
 local tree_nodes_key = KEYS[5]
+local settled_key = KEYS[6] or ''
 
 local mode = ARGV[1]
 local dispatch_id = ARGV[2]
@@ -2203,6 +2680,9 @@ elseif mode == 'source_settled' then
     rec.updated_at = now
     redis.call('HSET', dispatches_key, dispatch_id, cjson.encode(rec))
     redis.call('SREM', unsettled_set_key, dispatch_id)
+    if settled_key ~= '' then
+        redis.call('ZADD', settled_key, now, dispatch_id)
+    end
     return {'1'}
 elseif mode == 'mark_explicit' then
     if not is_active(rec.status) then
@@ -2232,6 +2712,9 @@ elseif mode == 'failed' or mode == 'aborted' then
     redis.call('HSET', dispatches_key, dispatch_id, cjson.encode(rec))
     redis.call('SREM', active_set_key, dispatch_id)
     redis.call('SREM', unsettled_set_key, dispatch_id)
+    if settled_key ~= '' then
+        redis.call('ZADD', settled_key, now, dispatch_id)
+    end
     local tmap_raw = redis.call('HGET', tree_nodes_key, dispatch_id)
     if tmap_raw then
         local tmap = cjson.decode(tmap_raw)
@@ -2364,7 +2847,7 @@ if mode == 'add_child' then
     tmap[child_id] = 'PENDING'
     redis.call('HSET', tree_nodes_key, rec.dispatch_id, cjson.encode(tmap))
     return {'1'}
-elseif mode == 'abort_child' then
+elseif mode == 'abort_child' or mode == 'abort_pending_child' then
     local child_id = arg1
     local c_raw = redis.call('HGET', req_nodes_key, child_id)
     if not c_raw then
@@ -2372,6 +2855,9 @@ elseif mode == 'abort_child' then
     end
     local c_node = cjson.decode(c_raw)
     if c_node.status ~= 'PENDING' then
+        return {'none', '', '', '', '', '0', '0'}
+    end
+    if mode == 'abort_pending_child' and (not c_node.parent_request_id or c_node.parent_request_id == '') then
         return {'none', '', '', '', '', '0', '0'}
     end
     local dispatch_id = c_node.dispatch_id
@@ -2422,6 +2908,63 @@ elseif mode == 'finish' then
     return eval_convergence(dispatch_id, cjson.decode(d_raw))
 end
 return {'0'}
+"""
+
+_REDIS_DISPATCH_PURGE_LUA = """
+if redis.replicate_commands then
+    pcall(redis.replicate_commands)
+end
+local dispatches_key = KEYS[1]
+local payloads_key = KEYS[2]
+local tree_nodes_key = KEYS[3]
+local stable_idx_key = KEYS[4]
+local settled_key = KEYS[5]
+local req_nodes_key = KEYS[6]
+
+local cutoff = tonumber(ARGV[1]) or 0
+local purged = 0
+for i = 2, #ARGV do
+    local did = ARGV[i]
+    local raw = redis.call('HGET', dispatches_key, did)
+    if not raw then
+        redis.call('ZREM', settled_key, did)
+    else
+        local rec = cjson.decode(raw)
+        local is_settled = (rec.status == 'ABORTED') or (
+            (rec.status == 'COMPLETED' or rec.status == 'FAILED') and rec.source_settled
+        )
+        local upd = tonumber(rec.updated_at) or 0
+        if is_settled and upd <= cutoff then
+            redis.call('ZREM', settled_key, did)
+            redis.call('HDEL', dispatches_key, did)
+            redis.call('HDEL', payloads_key, did)
+            local tmap_raw = redis.call('HGET', tree_nodes_key, did)
+            redis.call('HDEL', tree_nodes_key, did)
+            if tmap_raw and req_nodes_key ~= '' then
+                local ok, tmap = pcall(cjson.decode, tmap_raw)
+                if ok and type(tmap) == 'table' then
+                    for rid, _ in pairs(tmap) do
+                        if type(rid) == 'string' then
+                            local nraw = redis.call('HGET', req_nodes_key, rid)
+                            if nraw then
+                                local nok, nobj = pcall(cjson.decode, nraw)
+                                if nok and type(nobj) == 'table' and nobj.dispatch_id == did then
+                                    redis.call('HDEL', req_nodes_key, rid)
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+            local scope = tostring(rec.run_id or '') .. '|' .. tostring(rec.batch_id or '') .. '|' .. tostring(rec.task_stable_key or '')
+            if redis.call('HGET', stable_idx_key, scope) == did then
+                redis.call('HDEL', stable_idx_key, scope)
+            end
+            purged = purged + 1
+        end
+    end
+end
+return purged
 """
 
 
@@ -2491,6 +3034,7 @@ class RedisTaskDispatchStore(TaskDispatchStore):
         self._stable_idx_key = f"{slot_prefix}:{self._namespace}:stable_idx"
         self._tree_nodes_key = f"{slot_prefix}:{self._namespace}:tree_nodes"
         self._requeue_epoch_key = f"{slot_prefix}:{self._namespace}:requeue_epoch"
+        self._settled_key = f"{slot_prefix}:{self._namespace}:settled"
         # Optional co-located RedisTaskSource lease keys in the same hash-tag slot
         self._task_leased_key = task_leased_key or f"{slot_prefix}:{self._namespace}:_nolock_leased"
         self._task_meta_key = task_meta_key or f"{slot_prefix}:{self._namespace}:_nolock_meta"
@@ -2516,6 +3060,7 @@ class RedisTaskDispatchStore(TaskDispatchStore):
         self._script_stage = self._redis.register_script(_REDIS_DISPATCH_STAGE_LUA)
         self._script_transition = self._redis.register_script(_REDIS_DISPATCH_TRANSITION_LUA)
         self._script_node = self._redis.register_script(_REDIS_DISPATCH_NODE_LUA)
+        self._script_purge = self._redis.register_script(_REDIS_DISPATCH_PURGE_LUA)
         self._pre_lock = threading.Lock()
         self._pre_enqueued: Set[Tuple[str, str, str]] = set()
         self._dispatch_run_cache: OrderedDict[str, str] = OrderedDict()
@@ -2600,6 +3145,7 @@ class RedisTaskDispatchStore(TaskDispatchStore):
                 self._tree_nodes_key,
                 self._task_leased_key,
                 self._task_meta_key,
+                self._settled_key,
             ],
             args=[
                 record.dispatch_id,
@@ -2687,6 +3233,7 @@ class RedisTaskDispatchStore(TaskDispatchStore):
                 self._unsettled_key(run_id),
                 self._req_nodes_key(run_id),
                 self._tree_nodes_key,
+                self._settled_key,
             ],
             args=["source_settled", dispatch_id, "", ""],
         )
@@ -2709,6 +3256,7 @@ class RedisTaskDispatchStore(TaskDispatchStore):
                 self._unsettled_key(run_id),
                 self._req_nodes_key(run_id),
                 self._tree_nodes_key,
+                self._settled_key,
             ],
             args=["failed", dispatch_id, claim_token, cleaned],
         )
@@ -2731,6 +3279,7 @@ class RedisTaskDispatchStore(TaskDispatchStore):
                 self._unsettled_key(run_id),
                 self._req_nodes_key(run_id),
                 self._tree_nodes_key,
+                self._settled_key,
             ],
             args=["aborted", dispatch_id, claim_token or "", cleaned],
         )
@@ -2900,6 +3449,33 @@ class RedisTaskDispatchStore(TaskDispatchStore):
         node = json.loads(_decode_str(n_raw))
         return str(node["dispatch_id"]), str(node["task_id"]), str(node["status"])
 
+    def get_node_parent(self, run_id: str, request_id: str) -> Optional[str]:
+        n_raw = self._redis.hget(self._req_nodes_key(run_id), request_id)
+        if not n_raw:
+            return None
+        node = json.loads(_decode_str(n_raw))
+        return str(node.get("parent_request_id") or "")
+
+    def force_abort_pending_child(
+        self, run_id: str, child_request_id: str
+    ) -> TreeCompletionDecision:
+        parent_id = self.get_node_parent(run_id, child_request_id)
+        if not parent_id:
+            return TreeCompletionDecision()
+        with self._pre_lock:
+            self._pre_enqueued.discard((run_id, parent_id, child_request_id))
+        res = self._script_node(
+            keys=[
+                self._dispatches_key,
+                self._active_key(run_id),
+                self._unsettled_key(run_id),
+                self._req_nodes_key(run_id),
+                self._tree_nodes_key,
+            ],
+            args=["abort_pending_child", child_request_id, "", ""],
+        )
+        return _parse_redis_decision(res)
+
     def get_dispatch(self, dispatch_id: str) -> Optional[TaskDispatchRecord]:
         meta_raw = self._redis.hget(self._dispatches_key, dispatch_id)
         if not meta_raw:
@@ -2942,15 +3518,23 @@ class RedisTaskDispatchStore(TaskDispatchStore):
         return out
 
     def list_pending_nodes(self, run_id: str) -> List[Tuple[str, str]]:
-        # Strictly PUBLISHED dispatches only so concurrent workers never kill STAGED/PUBLISHING nodes
-        published = [
-            d
-            for d in self.list_active_dispatches(run_id)
-            if d.status == TaskDispatchStatus.PUBLISHED
+        # Strictly PUBLISHED dispatches only so concurrent workers never kill STAGED/PUBLISHING nodes.
+        # Reads scalar metadata only (`_dispatches_key`), never loading `_payloads_key`.
+        active_ids = [
+            _decode_str(i) for i in (self._redis.smembers(self._active_key(run_id)) or ())
         ]
-        if not published:
+        if not active_ids:
             return []
-        dids = [d.dispatch_id for d in published]
+        raw_metas = self._redis.hmget(self._dispatches_key, active_ids)
+        dids: List[str] = []
+        for did, meta_raw in zip(active_ids, raw_metas):
+            if not meta_raw:
+                continue
+            obj = json.loads(_decode_str(meta_raw))
+            if obj.get("status") == TaskDispatchStatus.PUBLISHED.value:
+                dids.append(str(obj.get("dispatch_id") or did))
+        if not dids:
+            return []
         raw_trees = self._redis.hmget(self._tree_nodes_key, dids)
         out: List[Tuple[str, str]] = []
         for did, raw_tree in zip(dids, raw_trees):
@@ -2963,6 +3547,154 @@ class RedisTaskDispatchStore(TaskDispatchStore):
                 if st == "PENDING":
                     out.append((str(rid), did))
         return out
+
+    def count_active_dispatches(self, run_id: str) -> int:
+        pipe = self._redis.pipeline(transaction=False)
+        pipe.scard(self._active_key(run_id))
+        pipe.scard(self._unsettled_key(run_id))
+        active_cnt, unsettled_cnt = pipe.execute()
+        return int(active_cnt or 0) + int(unsettled_cnt or 0)
+
+    def count_unsettled_dispatches(self, run_id: str) -> int:
+        return int(self._redis.scard(self._unsettled_key(run_id)) or 0)
+
+    def list_dispatches_for_lease_renewal(self, run_id: str) -> List[DispatchLeaseRef]:
+        pipe = self._redis.pipeline(transaction=False)
+        pipe.smembers(self._active_key(run_id))
+        pipe.smembers(self._unsettled_key(run_id))
+        raw_active, raw_unsettled = pipe.execute()
+        seen: Set[str] = set()
+        ids: List[str] = []
+        for raw_id in list(raw_active or ()) + list(raw_unsettled or ()):
+            did = _decode_str(raw_id)
+            if did and did not in seen:
+                seen.add(did)
+                ids.append(did)
+        if not ids:
+            return []
+        # Fetch scalar metadata only — never touches `_payloads_key`
+        raw_metas = self._redis.hmget(self._dispatches_key, ids)
+        rows: List[Tuple[float, DispatchLeaseRef]] = []
+        for meta_raw in raw_metas:
+            if not meta_raw:
+                continue
+            obj = json.loads(_decode_str(meta_raw))
+            st = TaskDispatchStatus(str(obj.get("status", "STAGED")))
+            settled = bool(obj.get("source_settled", False))
+            if st.is_active or (
+                st in (TaskDispatchStatus.COMPLETED, TaskDispatchStatus.FAILED)
+                and not settled
+            ):
+                did = str(obj["dispatch_id"])
+                self._cache_dispatch_run(did, str(obj.get("run_id") or run_id))
+                rows.append(
+                    (
+                        float(obj.get("updated_at") or 0.0),
+                        DispatchLeaseRef(
+                            dispatch_id=did,
+                            task_id=str(obj.get("task_id") or ""),
+                            claim_token=str(obj.get("claim_token") or ""),
+                            status=st,
+                            source_settled=settled,
+                        ),
+                    )
+                )
+        rows.sort(key=lambda item: item[0])
+        return [ref for _, ref in rows]
+
+    def _server_time(self) -> float:
+        try:
+            raw_t = self._redis.time()
+            if isinstance(raw_t, dict):
+                raw_t = next(iter(raw_t.values()))
+            return float(raw_t[0]) + float(raw_t[1]) / 1_000_000.0
+        except Exception:
+            return time.time()
+
+    def purge_settled_dispatches(
+        self,
+        *,
+        max_age_seconds: float,
+        run_id: Optional[str] = None,
+        limit: int = 500,
+    ) -> int:
+        if float(max_age_seconds) < 0 or int(limit) <= 0:
+            return 0
+        now = self._server_time()
+        cutoff = now - float(max_age_seconds)
+        cap = int(limit)
+        scan_cap = cap * 4 if run_id is not None else cap
+        raw_ids = (
+            self._redis.zrangebyscore(
+                self._settled_key, "-inf", cutoff, start=0, num=scan_cap
+            )
+            or ()
+        )
+        candidate_ids = [_decode_str(i) for i in raw_ids if i]
+        if not candidate_ids:
+            return 0
+        raw_metas = self._redis.hmget(self._dispatches_key, candidate_ids)
+        by_run: Dict[str, List[str]] = {}
+        orphan_ids: List[str] = []
+        selected = 0
+        for did, meta_raw in zip(candidate_ids, raw_metas):
+            if selected >= cap:
+                break
+            if not meta_raw:
+                orphan_ids.append(did)
+                continue
+            obj = json.loads(_decode_str(meta_raw))
+            d_run = str(obj.get("run_id") or "")
+            if run_id is not None and d_run != run_id:
+                continue
+            by_run.setdefault(d_run, []).append(did)
+            selected += 1
+        if orphan_ids:
+            self._redis.zrem(self._settled_key, *orphan_ids)
+        total_purged = 0
+        for d_run, dids in by_run.items():
+            req_nodes_k = self._req_nodes_key(d_run) if d_run else ""
+            for start in range(0, len(dids), 250):
+                chunk = dids[start : start + 250]
+                res = self._script_purge(
+                    keys=[
+                        self._dispatches_key,
+                        self._payloads_key,
+                        self._tree_nodes_key,
+                        self._stable_idx_key,
+                        self._settled_key,
+                        req_nodes_k,
+                    ],
+                    args=[cutoff, *chunk],
+                )
+                total_purged += int(res or 0)
+                for did in chunk:
+                    self._evict_dispatch_run(did)
+        return total_purged
+
+    def retention_stats(self, run_id: Optional[str] = None) -> Dict[str, Any]:
+        now = self._server_time()
+        pipe = self._redis.pipeline(transaction=False)
+        if run_id is not None:
+            pipe.scard(self._active_key(run_id))
+            pipe.scard(self._unsettled_key(run_id))
+        pipe.zcard(self._settled_key)
+        pipe.zrange(self._settled_key, 0, 0, withscores=True)
+        res = pipe.execute()
+        if run_id is not None:
+            active_cnt, unsettled_cnt, settled_cnt, oldest_rows = res
+        else:
+            active_cnt, unsettled_cnt = 0, 0
+            settled_cnt, oldest_rows = res
+        oldest_age = (
+            max(0.0, now - float(oldest_rows[0][1])) if oldest_rows else None
+        )
+        return {
+            "active": int(active_cnt or 0),
+            "unsettled": int(unsettled_cnt or 0),
+            "settled_retained": int(settled_cnt or 0),
+            "oldest_settled_age_seconds": oldest_age,
+        }
 
     def close(self) -> None:
         if self._owns_client:

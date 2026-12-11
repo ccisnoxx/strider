@@ -12,6 +12,7 @@ from collections.abc import Iterable, Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
 import datetime
+from enum import Enum
 import hashlib
 import inspect
 import json
@@ -151,6 +152,13 @@ def _fetch_one_drained(cursor: Any) -> Any:
     return row
 
 
+class BatchOpeningStage(str, Enum):
+    """Explicit opening lifecycle stage for cross-DB batch resets."""
+
+    OPENING = "opening"
+    READY = "ready"
+
+
 @dataclass(frozen=True)
 class TaskRecord:
     """Single task unit claimed from a TaskSource with durable lease metadata."""
@@ -165,6 +173,7 @@ class TaskRecord:
     claimed_at: float = 0.0
     lease_expires_at: float = 0.0
     batch_id: Optional[str] = None
+    batch_epoch: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -180,6 +189,8 @@ class BatchInfo:
     total_count: int = 0
     done_count: int = 0
     fail_count: int = 0
+    batch_epoch: int = 0
+    opening_stage: str = BatchOpeningStage.READY.value
 
 
 class TaskSource(ABC):
@@ -191,6 +202,7 @@ class TaskSource(ABC):
         limit: int = 100,
         *,
         batch_id: Optional[str] = None,
+        batch_epoch: Optional[int] = None,
         owner_id: str = "",
         lease_seconds: Optional[float] = None,
     ) -> List[TaskRecord]:
@@ -202,8 +214,9 @@ class TaskSource(ABC):
         *,
         lease_token: str,
         lease_seconds: Optional[float] = None,
+        batch_epoch: Optional[int] = None,
     ) -> bool:
-        """Extend an active task lease only if `lease_token` still owns `task_id`."""
+        """Extend an active task lease only if `lease_token` (and optional `batch_epoch`) still owns `task_id`."""
         return False
 
     @abstractmethod
@@ -213,8 +226,9 @@ class TaskSource(ABC):
         *,
         lease_token: str = "",
         allow_unguarded: bool = False,
+        batch_epoch: Optional[int] = None,
     ) -> bool:
-        """Mark `task_id` completed (state=1) fenced by `lease_token`."""
+        """Mark `task_id` completed (state=1) fenced by `lease_token` and optional `batch_epoch`."""
 
     @abstractmethod
     def nack_task(
@@ -225,8 +239,9 @@ class TaskSource(ABC):
         error: str = "",
         permanent: bool = False,
         allow_unguarded: bool = False,
+        batch_epoch: Optional[int] = None,
     ) -> bool:
-        """Release `task_id` back to pending (state=0) or mark dead (state=-1) fenced by `lease_token`."""
+        """Release `task_id` back to pending (state=0) or mark dead (state=-1) fenced by `lease_token` and optional `batch_epoch`."""
 
     def reap_expired_tasks(self, *, limit: int = 100) -> Tuple[int, int]:
         """Reclaim expired leased tasks back to pending or dead. Returns (requeued, dead)."""
@@ -240,19 +255,88 @@ class TaskSource(ABC):
         """Create a default TaskDispatchStore co-located with this TaskSource, if supported."""
         return None
 
+    def current_batch_epoch(self) -> int:
+        """Return the current batch epoch stored on this task source (0 if unbatched)."""
+        return 0
+
     def pending_count(self) -> int:
         return int(self.task_counts().get("todo", 0))
 
-    def reset_for_new_batch(self) -> int:
-        """Reset completed/in-progress/failed tasks to pending for a new batch."""
+    def reset_for_new_batch(self, *, batch_epoch: Optional[int] = None) -> int:
+        """Reset completed/in-progress/failed tasks to pending for a new batch and advance `batch_epoch`."""
         return 0
 
-    def task_counts(self) -> Dict[str, int]:
-        """Return counts keyed by total, done, failed, doing, todo."""
+    def task_counts(self, *, batch_epoch: Optional[int] = None) -> Dict[str, int]:
+        """Return counts keyed by total, done, failed, doing, todo (optionally filtered by `batch_epoch`)."""
         return {"total": 0, "done": 0, "failed": 0, "doing": 0, "todo": 0}
 
     def close(self) -> None:
         pass
+
+
+def _supports_kwarg(fn: Any, name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return name in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+
+
+def _invoke_on_new_batch(on_new_batch: Callable[..., Any], batch_epoch: int) -> Any:
+    """Invoke `on_new_batch` passing `batch_epoch` when accepted, else 0-arg for compatibility."""
+    try:
+        sig = inspect.signature(on_new_batch)
+    except (TypeError, ValueError):
+        return on_new_batch()
+    params = list(sig.parameters.values())
+    if "batch_epoch" in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params
+    ):
+        return on_new_batch(batch_epoch=batch_epoch)
+    positional = [
+        p
+        for p in params
+        if p.kind
+        in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.VAR_POSITIONAL,
+        )
+    ]
+    if positional:
+        return on_new_batch(batch_epoch)
+    return on_new_batch()
+
+
+def _call_task_source_reset(task_source: TaskSource, batch_epoch: int) -> int:
+    if _supports_kwarg(task_source.reset_for_new_batch, "batch_epoch"):
+        return int(task_source.reset_for_new_batch(batch_epoch=batch_epoch))
+    return int(task_source.reset_for_new_batch())
+
+
+def _db_endpoint_identity(db: Any) -> Optional[Tuple[str, int, str]]:
+    host = (
+        getattr(db, "_host", None)
+        or getattr(db, "host", None)
+        or getattr(db, "ip", None)
+    )
+    port = getattr(db, "_port", None)
+    if port is None:
+        port = getattr(db, "port", None)
+    dbname = (
+        getattr(db, "_db", None)
+        or getattr(db, "db", None)
+        or getattr(db, "database", None)
+    )
+    if host is None or dbname is None:
+        return None
+    try:
+        port_int = int(port) if port is not None else 3306
+    except (TypeError, ValueError):
+        return None
+    return (str(host).strip().lower(), port_int, str(dbname).strip())
 
 
 class BatchCoordinator(ABC):
@@ -263,12 +347,14 @@ class BatchCoordinator(ABC):
         self,
         *,
         now: Optional[float] = None,
-        on_new_batch: Optional[Callable[[], Any]] = None,
+        on_new_batch: Optional[Callable[..., Any]] = None,
+        task_source: Optional[TaskSource] = None,
     ) -> Optional[BatchInfo]:
         """
-        Return active unfinished batch, or under the coordinator lock run optional
-        `on_new_batch()` (e.g. `task_source.reset_for_new_batch()`) and open a new batch
-        if due, or return None if waiting.
+        Return active ready batch, or under the coordinator lock run optional
+        same-DB/cross-DB task reset (`task_source` or `on_new_batch`) and open a new
+        batch if due, or return None if waiting or if a cross-DB reset is still in
+        `opening` stage.
         """
 
     @abstractmethod
@@ -321,10 +407,15 @@ class InMemoryTaskSource(TaskSource):
             MAX_CLAIM_OWNER_LENGTH,
         )
         self._clock = clock
+        self._current_batch_epoch: int = 0
         self._order: List[str] = []
         self._tasks: Dict[str, Dict[str, Any]] = {}
         if initial_tasks:
             self.add_tasks(initial_tasks)
+
+    def current_batch_epoch(self) -> int:
+        with self._lock:
+            return int(self._current_batch_epoch)
 
     def add_task(
         self,
@@ -356,6 +447,7 @@ class InMemoryTaskSource(TaskSource):
                 "lease_expires_at": None,
                 "attempt": 0,
                 "last_error": None,
+                "batch_epoch": self._current_batch_epoch,
             }
         return tid
 
@@ -377,6 +469,7 @@ class InMemoryTaskSource(TaskSource):
         limit: int = 100,
         *,
         batch_id: Optional[str] = None,
+        batch_epoch: Optional[int] = None,
         owner_id: str = "",
         lease_seconds: Optional[float] = None,
     ) -> List[TaskRecord]:
@@ -399,6 +492,8 @@ class InMemoryTaskSource(TaskSource):
                 entry = self._tasks[tid]
                 if entry["state"] != 0:
                     continue
+                if batch_epoch is not None and int(entry.get("batch_epoch", 0)) != int(batch_epoch):
+                    continue
                 token = uuid.uuid4().hex
                 entry["state"] = 2
                 entry["lease_token"] = token
@@ -406,6 +501,7 @@ class InMemoryTaskSource(TaskSource):
                 entry["claimed_at"] = now
                 entry["lease_expires_at"] = expires_at
                 entry["attempt"] += 1
+                row_epoch = int(entry.get("batch_epoch", 0))
                 claimed.append(
                     TaskRecord(
                         task_id=tid,
@@ -418,6 +514,7 @@ class InMemoryTaskSource(TaskSource):
                         claimed_at=now,
                         lease_expires_at=expires_at,
                         batch_id=batch_id,
+                        batch_epoch=row_epoch if batch_epoch is not None else None,
                     )
                 )
         return claimed
@@ -428,6 +525,7 @@ class InMemoryTaskSource(TaskSource):
         *,
         lease_token: str,
         lease_seconds: Optional[float] = None,
+        batch_epoch: Optional[int] = None,
     ) -> bool:
         if not lease_token:
             return False
@@ -444,6 +542,8 @@ class InMemoryTaskSource(TaskSource):
                 or entry["lease_token"] != lease_token
             ):
                 return False
+            if batch_epoch is not None and int(entry.get("batch_epoch", 0)) != int(batch_epoch):
+                return False
             entry["lease_expires_at"] = now + eff_lease
             return True
 
@@ -453,6 +553,7 @@ class InMemoryTaskSource(TaskSource):
         *,
         lease_token: str = "",
         allow_unguarded: bool = False,
+        batch_epoch: Optional[int] = None,
     ) -> bool:
         tid = str(task_id)
         if not lease_token:
@@ -467,6 +568,8 @@ class InMemoryTaskSource(TaskSource):
         with self._lock:
             entry = self._tasks.get(tid)
             if entry is None:
+                return False
+            if batch_epoch is not None and int(entry.get("batch_epoch", 0)) != int(batch_epoch):
                 return False
             if not allow_unguarded:
                 if entry["state"] != 2 or entry["lease_token"] != lease_token:
@@ -486,6 +589,7 @@ class InMemoryTaskSource(TaskSource):
         error: str = "",
         permanent: bool = False,
         allow_unguarded: bool = False,
+        batch_epoch: Optional[int] = None,
     ) -> bool:
         tid = str(task_id)
         if not lease_token:
@@ -500,6 +604,8 @@ class InMemoryTaskSource(TaskSource):
         with self._lock:
             entry = self._tasks.get(tid)
             if entry is None:
+                return False
+            if batch_epoch is not None and int(entry.get("batch_epoch", 0)) != int(batch_epoch):
                 return False
             if not allow_unguarded:
                 if entry["state"] != 2 or entry["lease_token"] != lease_token:
@@ -545,15 +651,27 @@ class InMemoryTaskSource(TaskSource):
                     requeued += 1
         return requeued, dead
 
-    def reset_for_new_batch(self) -> int:
+    def reset_for_new_batch(self, *, batch_epoch: Optional[int] = None) -> int:
         count = 0
         with self._lock:
+            target_epoch = (
+                int(batch_epoch)
+                if batch_epoch is not None
+                else (self._current_batch_epoch + 1)
+            )
+            if target_epoch < self._current_batch_epoch:
+                return 0
+            self._current_batch_epoch = target_epoch
             for entry in self._tasks.values():
-                if (
+                row_epoch = int(entry.get("batch_epoch", 0))
+                if row_epoch > target_epoch:
+                    continue
+                needs_reset = (
                     entry["state"] != 0
-                    or entry["lease_token"]
+                    or bool(entry["lease_token"])
                     or entry["attempt"] != 0
-                ):
+                )
+                if needs_reset or (batch_epoch is not None and row_epoch != target_epoch):
                     entry["state"] = 0
                     entry["lease_token"] = ""
                     entry["claim_owner"] = ""
@@ -561,10 +679,13 @@ class InMemoryTaskSource(TaskSource):
                     entry["lease_expires_at"] = None
                     entry["attempt"] = 0
                     entry["last_error"] = None
+                    entry["batch_epoch"] = target_epoch
                     count += 1
+                else:
+                    entry["batch_epoch"] = target_epoch
         return count
 
-    def task_counts(self) -> Dict[str, int]:
+    def task_counts(self, *, batch_epoch: Optional[int] = None) -> Dict[str, int]:
         counts = {
             "total": 0,
             "done": 0,
@@ -574,8 +695,10 @@ class InMemoryTaskSource(TaskSource):
             "todo": 0,
         }
         with self._lock:
-            counts["total"] = len(self._tasks)
             for entry in self._tasks.values():
+                if batch_epoch is not None and int(entry.get("batch_epoch", 0)) != int(batch_epoch):
+                    continue
+                counts["total"] += 1
                 st = entry["state"]
                 if st == 0:
                     counts["todo"] += 1
@@ -610,6 +733,7 @@ class MysqlTaskSource(TaskSource):
         ("claim_expires_at", "DOUBLE NULL DEFAULT NULL"),
         ("last_error", f"VARCHAR({MAX_ERROR_MESSAGE_LENGTH}) NULL DEFAULT NULL"),
     )
+    BATCH_EPOCH_COLUMN_DEF: Tuple[str, str] = ("batch_epoch", "BIGINT NOT NULL DEFAULT 0")
     LEASE_COLUMNS: Tuple[str, ...] = tuple(col for col, _ in LEASE_COLUMN_DEFS)
 
     def __init__(
@@ -651,6 +775,7 @@ class MysqlTaskSource(TaskSource):
         self._schema_lock = threading.Lock()
         self._schema_verified = False
         self._use_leased_sql = not self._legacy_unleased_mode
+        self._has_batch_epoch_col = False
 
         self._owns_db = mysqldb is None
         if mysqldb is not None:
@@ -688,16 +813,26 @@ class MysqlTaskSource(TaskSource):
         return self._task_state
 
     def migration_sql(self, missing_columns: Optional[Sequence[str]] = None) -> str:
-        """Build exact ALTER TABLE SQL needed to add missing lease columns & index."""
-        target = set(missing_columns) if missing_columns is not None else set(self.LEASE_COLUMNS)
+        """Build exact ALTER TABLE SQL needed to add missing lease/batch_epoch columns & index."""
+        all_defs = (*self.LEASE_COLUMN_DEFS, self.BATCH_EPOCH_COLUMN_DEF)
+        target = (
+            set(missing_columns)
+            if missing_columns is not None
+            else {col for col, _ in all_defs}
+        )
         parts = [
             f"ADD COLUMN `{col}` {col_def}"
-            for col, col_def in self.LEASE_COLUMN_DEFS
+            for col, col_def in all_defs
             if col in target
         ]
-        parts.append(
-            f"ADD INDEX `idx_strider_claim_lease` (`{self._task_state}`, `claim_expires_at`)"
-        )
+        if any(col in target for col in self.LEASE_COLUMNS):
+            parts.append(
+                f"ADD INDEX `idx_strider_claim_lease` (`{self._task_state}`, `claim_expires_at`)"
+            )
+        if "batch_epoch" in target:
+            parts.append(
+                f"ADD INDEX `idx_strider_batch_epoch_state` (`batch_epoch`, `{self._task_state}`)"
+            )
         return f"ALTER TABLE `{self._task_table}` " + ", ".join(parts) + ";"
 
     def _inspect_columns(self, cursor: Any) -> Set[str]:
@@ -720,12 +855,12 @@ class MysqlTaskSource(TaskSource):
         return bool(rows)
 
     def ensure_schema(self) -> None:
-        """Idempotently add missing lease columns and lease-expiry index to the task table."""
+        """Idempotently add missing lease/batch_epoch columns and indexes to the task table."""
         with self._schema_lock:
             conn, cursor = self._db.get_connection()
             try:
                 existing = self._inspect_columns(cursor)
-                for col, col_def in self.LEASE_COLUMN_DEFS:
+                for col, col_def in (*self.LEASE_COLUMN_DEFS, self.BATCH_EPOCH_COLUMN_DEF):
                     if col.lower() not in existing:
                         try:
                             cursor.execute(
@@ -745,9 +880,19 @@ class MysqlTaskSource(TaskSource):
                         errno = exc.args[0] if getattr(exc, "args", None) else None
                         if errno != 1061:  # Duplicate key name
                             raise
+                try:
+                    cursor.execute(
+                        f"CREATE INDEX `idx_strider_batch_epoch_state` "
+                        f"ON `{self._task_table}` (`batch_epoch`, `{self._task_state}`)"
+                    )
+                except Exception as exc:
+                    errno = exc.args[0] if getattr(exc, "args", None) else None
+                    if errno != 1061:  # Duplicate key name
+                        raise
                 conn.commit()
                 self._schema_verified = True
                 self._use_leased_sql = True
+                self._has_batch_epoch_col = True
             except Exception:
                 try:
                     conn.rollback()
@@ -756,6 +901,24 @@ class MysqlTaskSource(TaskSource):
                 raise
             finally:
                 self._db.close_connection(conn, cursor)
+
+    def ensure_batch_epoch_ready(self) -> None:
+        """
+        Ensure `batch_epoch` column exists BEFORE starting a same-DB batch transaction
+        so DDL never triggers an implicit MySQL commit mid-transaction.
+        """
+        self._ensure_schema_validated()
+        if self._has_batch_epoch_col:
+            return
+        if self._auto_migrate_schema:
+            self.ensure_schema()
+            return
+        raise MigrationError(
+            f"MysqlTaskSource table `{self._task_table}` is missing required `batch_epoch` "
+            "column for cross-batch fencing. Apply schema migration:\n"
+            f"  {self.migration_sql(['batch_epoch'])}\n"
+            "Or pass auto_migrate_schema=True / call ensure_schema()."
+        )
 
     def _ensure_schema_validated(self) -> None:
         if self._schema_verified:
@@ -785,6 +948,7 @@ class MysqlTaskSource(TaskSource):
             missing = [c for c in self.LEASE_COLUMNS if c.lower() not in existing]
             if not missing:
                 self._use_leased_sql = True
+                self._has_batch_epoch_col = "batch_epoch" in existing
                 self._schema_verified = True
                 return
 
@@ -811,11 +975,28 @@ class MysqlTaskSource(TaskSource):
     def _order_clause(self) -> str:
         return f" ORDER BY {self._task_order_by}" if self._task_order_by else ""
 
+    def current_batch_epoch(self) -> int:
+        self._ensure_schema_validated()
+        if not self._has_batch_epoch_col:
+            return 0
+        conn, cursor = self._db.get_connection()
+        try:
+            cursor.execute(
+                f"SELECT COALESCE(MAX(`batch_epoch`), 0) FROM `{self._task_table}`"
+                f"{self._cond_where()}"
+            )
+            row = _fetch_one_drained(cursor)
+            conn.commit()
+            return int(row[0] or 0) if row else 0
+        finally:
+            self._db.close_connection(conn, cursor)
+
     def claim_tasks(
         self,
         limit: int = 100,
         *,
         batch_id: Optional[str] = None,
+        batch_epoch: Optional[int] = None,
         owner_id: str = "",
         lease_seconds: Optional[float] = None,
     ) -> List[TaskRecord]:
@@ -823,6 +1004,9 @@ class MysqlTaskSource(TaskSource):
         if cap == 0:
             return []
         self._ensure_schema_validated()
+        use_epoch = batch_epoch is not None
+        if use_epoch:
+            self.ensure_batch_epoch_ready()
         eff_lease = max(
             0.05, float(lease_seconds if lease_seconds is not None else self._lease_seconds)
         )
@@ -834,21 +1018,25 @@ class MysqlTaskSource(TaskSource):
         # so PyMySQL parameterized `query % args` never fails on user SQL wildcards.
         cond_sql = self._cond_and().replace("%", "%%")
         order_sql = self._order_clause().replace("%", "%%")
+        epoch_where = " AND `batch_epoch` = %s" if use_epoch else ""
 
         if not self._use_leased_sql:
             cols_sql = ", ".join(f"`{k}`" for k in self._select_keys)
             base_select = (
                 f"SELECT {cols_sql} FROM `{self._task_table}` "
-                f"WHERE `{self._task_state}` = 0{cond_sql}{order_sql} "
+                f"WHERE `{self._task_state}` = 0{epoch_where}{cond_sql}{order_sql} "
                 f"LIMIT %s"
+            )
+            sel_params: Tuple[Any, ...] = (
+                (int(batch_epoch), cap) if use_epoch else (cap,)
             )
             conn, cursor = self._db.get_connection()
             rows: Sequence[Tuple[Any, ...]] = ()
             try:
                 try:
-                    cursor.execute(base_select + " FOR UPDATE SKIP LOCKED", (cap,))
+                    cursor.execute(base_select + " FOR UPDATE SKIP LOCKED", sel_params)
                 except Exception:
-                    cursor.execute(base_select + " FOR UPDATE", (cap,))
+                    cursor.execute(base_select + " FOR UPDATE", sel_params)
                 rows = cursor.fetchall() or ()
                 if not rows:
                     conn.commit()
@@ -858,9 +1046,12 @@ class MysqlTaskSource(TaskSource):
                 placeholders = ", ".join(["%s"] * len(ids))
                 update_sql = (
                     f"UPDATE `{self._task_table}` SET `{self._task_state}` = 2 "
-                    f"WHERE `id` IN ({placeholders}) AND `{self._task_state}` = 0"
+                    f"WHERE `id` IN ({placeholders}) AND `{self._task_state}` = 0{epoch_where}"
                 )
-                cursor.execute(update_sql, tuple(ids))
+                upd_params: Tuple[Any, ...] = (
+                    (*ids, int(batch_epoch)) if use_epoch else tuple(ids)
+                )
+                cursor.execute(update_sql, upd_params)
                 conn.commit()
             except Exception:
                 try:
@@ -887,6 +1078,7 @@ class MysqlTaskSource(TaskSource):
                         stable_key=make_bounded_stable_key("mysql", self._task_table, tid),
                         claim_owner=eff_owner,
                         batch_id=batch_id,
+                        batch_epoch=int(batch_epoch) if use_epoch else None,
                     )
                 )
             return claimed_legacy
@@ -901,16 +1093,17 @@ class MysqlTaskSource(TaskSource):
         )
         base_select = (
             f"SELECT {cols_sql}{extra_sql} FROM `{self._task_table}` "
-            f"WHERE `{self._task_state}` = 0{cond_sql}{order_sql} "
+            f"WHERE `{self._task_state}` = 0{epoch_where}{cond_sql}{order_sql} "
             f"LIMIT %s"
         )
+        sel_params = (int(batch_epoch), cap) if use_epoch else (cap,)
         conn, cursor = self._db.get_connection()
         claimed: List[TaskRecord] = []
         try:
             try:
-                cursor.execute(base_select + " FOR UPDATE SKIP LOCKED", (cap,))
+                cursor.execute(base_select + " FOR UPDATE SKIP LOCKED", sel_params)
             except Exception:
-                cursor.execute(base_select + " FOR UPDATE", (cap,))
+                cursor.execute(base_select + " FOR UPDATE", sel_params)
             rows = cursor.fetchall() or ()
             if not rows:
                 conn.commit()
@@ -924,7 +1117,7 @@ class MysqlTaskSource(TaskSource):
                 "`claim_attempt` = COALESCE(`claim_attempt`, 0) + 1, "
                 "`claimed_at` = UNIX_TIMESTAMP(NOW(6)), "
                 "`claim_expires_at` = UNIX_TIMESTAMP(NOW(6)) + %s "
-                f"WHERE `id` = %s AND `{self._task_state}` = 0"
+                f"WHERE `id` = %s AND `{self._task_state}` = 0{epoch_where}"
             )
             num_select = len(select_cols)
             for row in rows:
@@ -939,9 +1132,12 @@ class MysqlTaskSource(TaskSource):
                 raw_id = row_dict["id"]
                 tid = str(raw_id)
                 token = uuid.uuid4().hex
-                affected = cursor.execute(
-                    update_sql, (token, eff_owner, eff_lease, raw_id)
+                upd_args: Tuple[Any, ...] = (
+                    (token, eff_owner, eff_lease, raw_id, int(batch_epoch))
+                    if use_epoch
+                    else (token, eff_owner, eff_lease, raw_id)
                 )
+                affected = cursor.execute(update_sql, upd_args)
                 if not affected:
                     continue
                 data = {k: row_dict[k] for k in self._task_keys}
@@ -959,6 +1155,7 @@ class MysqlTaskSource(TaskSource):
                         claimed_at=server_now,
                         lease_expires_at=server_now + eff_lease,
                         batch_id=batch_id,
+                        batch_epoch=int(batch_epoch) if use_epoch else None,
                     )
                 )
             conn.commit()
@@ -978,23 +1175,33 @@ class MysqlTaskSource(TaskSource):
         *,
         lease_token: str,
         lease_seconds: Optional[float] = None,
+        batch_epoch: Optional[int] = None,
     ) -> bool:
         if not lease_token:
             return False
         self._ensure_schema_validated()
+        use_epoch = batch_epoch is not None
+        if use_epoch:
+            self.ensure_batch_epoch_ready()
         if not self._use_leased_sql:
             return True
         eff_lease = max(
             0.05, float(lease_seconds if lease_seconds is not None else self._lease_seconds)
         )
+        epoch_where = " AND `batch_epoch` = %s" if use_epoch else ""
         sql = (
             f"UPDATE `{self._task_table}` "
             "SET `claim_expires_at` = UNIX_TIMESTAMP(NOW(6)) + %s "
-            f"WHERE `id` = %s AND `{self._task_state}` = 2 AND `claim_token` = %s"
+            f"WHERE `id` = %s AND `{self._task_state}` = 2 AND `claim_token` = %s{epoch_where}"
+        )
+        params: Tuple[Any, ...] = (
+            (eff_lease, task_id, lease_token, int(batch_epoch))
+            if use_epoch
+            else (eff_lease, task_id, lease_token)
         )
         conn, cursor = self._db.get_connection()
         try:
-            affected = cursor.execute(sql, (eff_lease, task_id, lease_token))
+            affected = cursor.execute(sql, params)
             conn.commit()
             return bool(affected)
         except Exception:
@@ -1007,22 +1214,37 @@ class MysqlTaskSource(TaskSource):
             self._db.close_connection(conn, cursor)
 
     def _update_state_unguarded(
-        self, task_id: str, new_state: int, error: Optional[str] = None
+        self,
+        task_id: str,
+        new_state: int,
+        error: Optional[str] = None,
+        *,
+        batch_epoch: Optional[int] = None,
     ) -> bool:
+        use_epoch = batch_epoch is not None
+        epoch_where = " AND `batch_epoch` = %s" if use_epoch else ""
         if self._use_leased_sql:
             sql = (
                 f"UPDATE `{self._task_table}` "
                 f"SET `{self._task_state}` = %s, `claim_token` = '', "
                 "`claim_expires_at` = NULL, `last_error` = COALESCE(%s, `last_error`) "
-                "WHERE `id` = %s"
+                f"WHERE `id` = %s{epoch_where}"
             )
-            params: Tuple[Any, ...] = (int(new_state), error, task_id)
+            params: Tuple[Any, ...] = (
+                (int(new_state), error, task_id, int(batch_epoch))
+                if use_epoch
+                else (int(new_state), error, task_id)
+            )
         else:
             sql = (
                 f"UPDATE `{self._task_table}` SET `{self._task_state}` = %s "
-                "WHERE `id` = %s"
+                f"WHERE `id` = %s{epoch_where}"
             )
-            params = (int(new_state), task_id)
+            params = (
+                (int(new_state), task_id, int(batch_epoch))
+                if use_epoch
+                else (int(new_state), task_id)
+            )
         conn, cursor = self._db.get_connection()
         try:
             affected = cursor.execute(sql, params)
@@ -1043,10 +1265,14 @@ class MysqlTaskSource(TaskSource):
         *,
         lease_token: str = "",
         allow_unguarded: bool = False,
+        batch_epoch: Optional[int] = None,
     ) -> bool:
         self._ensure_schema_validated()
+        use_epoch = batch_epoch is not None
+        if use_epoch:
+            self.ensure_batch_epoch_ready()
         if not self._use_leased_sql:
-            return self._update_state_unguarded(task_id, 1)
+            return self._update_state_unguarded(task_id, 1, batch_epoch=batch_epoch)
         if not lease_token:
             if not allow_unguarded:
                 return False
@@ -1056,16 +1282,22 @@ class MysqlTaskSource(TaskSource):
                 DeprecationWarning,
                 stacklevel=2,
             )
-            return self._update_state_unguarded(task_id, 1)
+            return self._update_state_unguarded(task_id, 1, batch_epoch=batch_epoch)
 
+        epoch_where = " AND `batch_epoch` = %s" if use_epoch else ""
         sql = (
             f"UPDATE `{self._task_table}` "
             f"SET `{self._task_state}` = 1, `claim_token` = '', `claim_expires_at` = NULL "
-            f"WHERE `id` = %s AND `{self._task_state}` = 2 AND `claim_token` = %s"
+            f"WHERE `id` = %s AND `{self._task_state}` = 2 AND `claim_token` = %s{epoch_where}"
+        )
+        params: Tuple[Any, ...] = (
+            (task_id, lease_token, int(batch_epoch))
+            if use_epoch
+            else (task_id, lease_token)
         )
         conn, cursor = self._db.get_connection()
         try:
-            affected = cursor.execute(sql, (task_id, lease_token))
+            affected = cursor.execute(sql, params)
             conn.commit()
             return bool(affected)
         except Exception:
@@ -1085,13 +1317,19 @@ class MysqlTaskSource(TaskSource):
         error: str = "",
         permanent: bool = False,
         allow_unguarded: bool = False,
+        batch_epoch: Optional[int] = None,
     ) -> bool:
         self._ensure_schema_validated()
+        use_epoch = batch_epoch is not None
+        if use_epoch:
+            self.ensure_batch_epoch_ready()
         cleaned_err = (
             redact_text(error, max_len=MAX_ERROR_MESSAGE_LENGTH) if error else None
         )
         if not self._use_leased_sql:
-            return self._update_state_unguarded(task_id, -1 if permanent else 0, cleaned_err)
+            return self._update_state_unguarded(
+                task_id, -1 if permanent else 0, cleaned_err, batch_epoch=batch_epoch
+            )
         if not lease_token:
             if not allow_unguarded:
                 return False
@@ -1101,8 +1339,11 @@ class MysqlTaskSource(TaskSource):
                 DeprecationWarning,
                 stacklevel=2,
             )
-            return self._update_state_unguarded(task_id, -1 if permanent else 0, cleaned_err)
+            return self._update_state_unguarded(
+                task_id, -1 if permanent else 0, cleaned_err, batch_epoch=batch_epoch
+            )
 
+        epoch_where = " AND `batch_epoch` = %s" if use_epoch else ""
         sql = (
             f"UPDATE `{self._task_table}` "
             f"SET `{self._task_state}` = CASE "
@@ -1110,14 +1351,16 @@ class MysqlTaskSource(TaskSource):
             "`claim_token` = '', "
             "`claim_expires_at` = NULL, "
             "`last_error` = COALESCE(%s, `last_error`) "
-            f"WHERE `id` = %s AND `{self._task_state}` = 2 AND `claim_token` = %s"
+            f"WHERE `id` = %s AND `{self._task_state}` = 2 AND `claim_token` = %s{epoch_where}"
+        )
+        params: Tuple[Any, ...] = (
+            (1 if permanent else 0, self._max_attempts, cleaned_err, task_id, lease_token, int(batch_epoch))
+            if use_epoch
+            else (1 if permanent else 0, self._max_attempts, cleaned_err, task_id, lease_token)
         )
         conn, cursor = self._db.get_connection()
         try:
-            affected = cursor.execute(
-                sql,
-                (1 if permanent else 0, self._max_attempts, cleaned_err, task_id, lease_token),
-            )
+            affected = cursor.execute(sql, params)
             conn.commit()
             return bool(affected)
         except Exception:
@@ -1205,25 +1448,67 @@ class MysqlTaskSource(TaskSource):
         finally:
             self._db.close_connection(conn, cursor)
 
-    def reset_for_new_batch(self) -> int:
-        self._ensure_schema_validated()
+    def reset_for_new_batch(
+        self,
+        *,
+        batch_epoch: Optional[int] = None,
+        cursor: Optional[Any] = None,
+    ) -> int:
+        if cursor is None:
+            self._ensure_schema_validated()
+        use_epoch = batch_epoch is not None
+        if use_epoch and cursor is None:
+            self.ensure_batch_epoch_ready()
+        cond_sql = self._cond_and().replace("%", "%%") if use_epoch else self._cond_and()
+        params: Optional[Tuple[Any, ...]] = None
         if self._use_leased_sql:
-            sql = (
-                f"UPDATE `{self._task_table}` "
-                f"SET `{self._task_state}` = 0, `claim_token` = '', `claim_owner` = '', "
-                "`claim_attempt` = 0, `claimed_at` = NULL, `claim_expires_at` = NULL, "
-                "`last_error` = NULL "
-                f"WHERE (`{self._task_state}` != 0 OR `claim_token` != '' OR `claim_attempt` != 0)"
-                f"{self._cond_and()}"
-            )
+            if use_epoch:
+                ep = int(batch_epoch)
+                sql = (
+                    f"UPDATE `{self._task_table}` "
+                    f"SET `{self._task_state}` = 0, `claim_token` = '', `claim_owner` = '', "
+                    "`claim_attempt` = 0, `claimed_at` = NULL, `claim_expires_at` = NULL, "
+                    "`last_error` = NULL, `batch_epoch` = %s "
+                    f"WHERE (`{self._task_state}` != 0 OR `claim_token` != '' "
+                    "OR `claim_attempt` != 0 OR `batch_epoch` != %s) "
+                    f"AND `batch_epoch` <= %s{cond_sql}"
+                )
+                params = (ep, ep, ep)
+            else:
+                sql = (
+                    f"UPDATE `{self._task_table}` "
+                    f"SET `{self._task_state}` = 0, `claim_token` = '', `claim_owner` = '', "
+                    "`claim_attempt` = 0, `claimed_at` = NULL, `claim_expires_at` = NULL, "
+                    "`last_error` = NULL "
+                    f"WHERE (`{self._task_state}` != 0 OR `claim_token` != '' OR `claim_attempt` != 0)"
+                    f"{self._cond_and()}"
+                )
         else:
-            sql = (
-                f"UPDATE `{self._task_table}` SET `{self._task_state}` = 0 "
-                f"WHERE `{self._task_state}` != 0{self._cond_and()}"
-            )
-        conn, cursor = self._db.get_connection()
+            if use_epoch:
+                ep = int(batch_epoch)
+                sql = (
+                    f"UPDATE `{self._task_table}` SET `{self._task_state}` = 0, `batch_epoch` = %s "
+                    f"WHERE (`{self._task_state}` != 0 OR `batch_epoch` != %s) "
+                    f"AND `batch_epoch` <= %s{cond_sql}"
+                )
+                params = (ep, ep, ep)
+            else:
+                sql = (
+                    f"UPDATE `{self._task_table}` SET `{self._task_state}` = 0 "
+                    f"WHERE `{self._task_state}` != 0{self._cond_and()}"
+                )
+
+        if cursor is not None:
+            affected = cursor.execute(sql, params) if params is not None else cursor.execute(sql)
+            return int(affected or 0)
+
+        conn, own_cursor = self._db.get_connection()
         try:
-            affected = cursor.execute(sql)
+            affected = (
+                own_cursor.execute(sql, params)
+                if params is not None
+                else own_cursor.execute(sql)
+            )
             conn.commit()
             return int(affected or 0)
         except Exception:
@@ -1233,14 +1518,9 @@ class MysqlTaskSource(TaskSource):
                 pass
             raise
         finally:
-            self._db.close_connection(conn, cursor)
+            self._db.close_connection(conn, own_cursor)
 
-    def task_counts(self) -> Dict[str, int]:
-        sql = (
-            f"SELECT `{self._task_state}`, COUNT(1) FROM `{self._task_table}`"
-            f"{self._cond_where()} GROUP BY `{self._task_state}`"
-        )
-        rows = self._db.find(sql) or ()
+    def task_counts(self, *, batch_epoch: Optional[int] = None) -> Dict[str, int]:
         counts = {
             "total": 0,
             "done": 0,
@@ -1249,6 +1529,26 @@ class MysqlTaskSource(TaskSource):
             "doing": 0,
             "todo": 0,
         }
+        if batch_epoch is not None:
+            self.ensure_batch_epoch_ready()
+            cond_sql = self._cond_and().replace("%", "%%")
+            sql = (
+                f"SELECT `{self._task_state}`, COUNT(1) FROM `{self._task_table}` "
+                f"WHERE `batch_epoch` = %s{cond_sql} GROUP BY `{self._task_state}`"
+            )
+            conn, cursor = self._db.get_connection()
+            try:
+                cursor.execute(sql, (int(batch_epoch),))
+                rows = cursor.fetchall() or ()
+                conn.commit()
+            finally:
+                self._db.close_connection(conn, cursor)
+        else:
+            sql = (
+                f"SELECT `{self._task_state}`, COUNT(1) FROM `{self._task_table}`"
+                f"{self._cond_where()} GROUP BY `{self._task_state}`"
+            )
+            rows = self._db.find(sql) or ()
         for state, cnt in rows:
             n = int(cnt or 0)
             counts["total"] += n
@@ -1313,13 +1613,26 @@ local payloads_key = KEYS[2]
 local leased_key = KEYS[3]
 local meta_key = KEYS[4]
 local attempt_key = KEYS[5]
+local epoch_key = KEYS[6] or ''
 
 local limit = tonumber(ARGV[1]) or 0
 local token_prefix = ARGV[2]
 local owner_id = ARGV[3]
 local lease_seconds = tonumber(ARGV[4]) or 300
+local expected_epoch = tonumber(ARGV[5])
+if expected_epoch == nil then
+    expected_epoch = -1
+end
 
 if limit <= 0 then
+    return {}
+end
+
+local cur_epoch = 0
+if epoch_key ~= '' then
+    cur_epoch = tonumber(redis.call('GET', epoch_key)) or 0
+end
+if expected_epoch >= 0 and cur_epoch ~= expected_epoch then
     return {}
 end
 
@@ -1352,6 +1665,7 @@ for i = 1, #popped, 2 do
         claimed_at = now,
         expires_at = expires_at,
         score = score,
+        batch_epoch = cur_epoch,
     }))
     table.insert(out, tid)
     table.insert(out, payload)
@@ -1369,13 +1683,24 @@ if redis.replicate_commands then
 end
 local leased_key = KEYS[1]
 local meta_key = KEYS[2]
+local epoch_key = KEYS[3] or ''
 
 local tid = ARGV[1]
 local claim_token = ARGV[2]
 local lease_seconds = tonumber(ARGV[3]) or 300
+local expected_epoch = tonumber(ARGV[4])
+if expected_epoch == nil then
+    expected_epoch = -1
+end
 
 if not claim_token or claim_token == '' then
     return 0
+end
+if expected_epoch >= 0 and epoch_key ~= '' then
+    local cur_epoch = tonumber(redis.call('GET', epoch_key)) or 0
+    if cur_epoch ~= expected_epoch then
+        return 0
+    end
 end
 if not redis.call('ZSCORE', leased_key, tid) then
     return 0
@@ -1386,6 +1711,9 @@ if not meta_raw then
 end
 local meta = cjson.decode(meta_raw)
 if meta.claim_token ~= claim_token then
+    return 0
+end
+if expected_epoch >= 0 and tonumber(meta.batch_epoch or expected_epoch) ~= expected_epoch then
     return 0
 end
 local t = redis.call('TIME')
@@ -1409,6 +1737,7 @@ local seed_key = KEYS[5]
 local dead_key = KEYS[6]
 local pending_key = KEYS[7]
 local attempt_key = KEYS[8]
+local epoch_key = KEYS[9] or ''
 
 local tid = ARGV[1]
 local claim_token = ARGV[2] or ''
@@ -1416,7 +1745,17 @@ local allow_unguarded = tonumber(ARGV[3]) or 0
 local retain_seed = tonumber(ARGV[4]) or 0
 local done_ttl = tonumber(ARGV[5]) or 0
 local max_done = tonumber(ARGV[6]) or 0
+local expected_epoch = tonumber(ARGV[7])
+if expected_epoch == nil then
+    expected_epoch = -1
+end
 
+if expected_epoch >= 0 and epoch_key ~= '' then
+    local cur_epoch = tonumber(redis.call('GET', epoch_key)) or 0
+    if cur_epoch ~= expected_epoch then
+        return 0
+    end
+end
 if not redis.call('ZSCORE', leased_key, tid) then
     return 0
 end
@@ -1429,9 +1768,15 @@ if allow_unguarded ~= 1 then
     if meta.claim_token ~= claim_token then
         return 0
     end
+    if expected_epoch >= 0 and tonumber(meta.batch_epoch or expected_epoch) ~= expected_epoch then
+        return 0
+    end
 elseif claim_token ~= '' and meta_raw then
     local meta = cjson.decode(meta_raw)
     if meta.claim_token ~= claim_token then
+        return 0
+    end
+    if expected_epoch >= 0 and tonumber(meta.batch_epoch or expected_epoch) ~= expected_epoch then
         return 0
     end
 end
@@ -1485,6 +1830,7 @@ local meta_key = KEYS[3]
 local dead_key = KEYS[4]
 local payloads_key = KEYS[5]
 local attempt_key = KEYS[6]
+local epoch_key = KEYS[7] or ''
 
 local tid = ARGV[1]
 local claim_token = ARGV[2] or ''
@@ -1492,7 +1838,17 @@ local permanent = tonumber(ARGV[3]) or 0
 local err_msg = ARGV[4] or ''
 local max_attempts = tonumber(ARGV[5]) or 0
 local allow_unguarded = tonumber(ARGV[6]) or 0
+local expected_epoch = tonumber(ARGV[7])
+if expected_epoch == nil then
+    expected_epoch = -1
+end
 
+if expected_epoch >= 0 and epoch_key ~= '' then
+    local cur_epoch = tonumber(redis.call('GET', epoch_key)) or 0
+    if cur_epoch ~= expected_epoch then
+        return 0
+    end
+end
 if not redis.call('ZSCORE', leased_key, tid) then
     return 0
 end
@@ -1503,6 +1859,9 @@ if meta_raw then
 end
 if allow_unguarded ~= 1 then
     if claim_token == '' or not meta or meta.claim_token ~= claim_token then
+        return 0
+    end
+    if expected_epoch >= 0 and tonumber(meta.batch_epoch or expected_epoch) ~= expected_epoch then
         return 0
     end
 elseif claim_token ~= '' and meta and meta.claim_token ~= claim_token then
@@ -1591,6 +1950,17 @@ local done_key = KEYS[5]
 local dead_key = KEYS[6]
 local attempt_key = KEYS[7]
 local seed_key = KEYS[8]
+local epoch_key = KEYS[9] or ''
+
+local requested_epoch = tonumber(ARGV[1])
+if epoch_key ~= '' then
+    local cur_epoch = tonumber(redis.call('GET', epoch_key)) or 0
+    local target_epoch = (requested_epoch and requested_epoch >= 0) and requested_epoch or (cur_epoch + 1)
+    if target_epoch < cur_epoch then
+        return -1
+    end
+    redis.call('SET', epoch_key, tostring(target_epoch))
+end
 
 redis.call('DEL', pending_key, payloads_key, leased_key, meta_key, done_key, dead_key, attempt_key)
 
@@ -1651,6 +2021,7 @@ class RedisTaskSource(TaskSource):
         self._dead_key = f"{slot_prefix}:{self._task_key}:dead"
         self._attempt_key = f"{slot_prefix}:{self._task_key}:attempt"
         self._seed_key = f"{slot_prefix}:{self._task_key}:seed"
+        self._epoch_key = f"{slot_prefix}:{self._task_key}:batch_epoch"
 
         self._lease_seconds = max(0.05, float(lease_seconds))
         self._max_attempts = max(1, int(max_attempts))
@@ -1692,6 +2063,10 @@ class RedisTaskSource(TaskSource):
     def retain_seed(self) -> bool:
         return self._retain_seed
 
+    def current_batch_epoch(self) -> int:
+        raw = self._redis.get(self._epoch_key)
+        return int(raw) if raw is not None else 0
+
     def add_tasks(self, tasks: Iterable[Mapping[str, Any]], *, score: float = 0.0) -> int:
         entries: List[Tuple[str, str]] = []
         for task in tasks:
@@ -1728,6 +2103,7 @@ class RedisTaskSource(TaskSource):
         limit: int = 100,
         *,
         batch_id: Optional[str] = None,
+        batch_epoch: Optional[int] = None,
         owner_id: str = "",
         lease_seconds: Optional[float] = None,
     ) -> List[TaskRecord]:
@@ -1741,6 +2117,7 @@ class RedisTaskSource(TaskSource):
             owner_id or self._owner_id, "claim_owner", MAX_CLAIM_OWNER_LENGTH
         )
         token_prefix = uuid.uuid4().hex[:16]
+        expected_epoch_arg = int(batch_epoch) if batch_epoch is not None else -1
         raw = self._script_claim(
             keys=[
                 self._zset_key,
@@ -1748,8 +2125,9 @@ class RedisTaskSource(TaskSource):
                 self._leased_key,
                 self._meta_key,
                 self._attempt_key,
+                self._epoch_key,
             ],
-            args=[cap, token_prefix, eff_owner, eff_lease],
+            args=[cap, token_prefix, eff_owner, eff_lease, expected_epoch_arg],
         )
         records: List[TaskRecord] = []
         for idx in range(0, len(raw), 6):
@@ -1780,6 +2158,7 @@ class RedisTaskSource(TaskSource):
                     lease_token=claim_token,
                     permanent=True,
                     error=redact_exception(exc),
+                    batch_epoch=batch_epoch,
                 )
                 continue
             data = dict(parsed) if isinstance(parsed, Mapping) else {"value": parsed}
@@ -1800,6 +2179,7 @@ class RedisTaskSource(TaskSource):
                     claimed_at=claimed_at,
                     lease_expires_at=expires_at,
                     batch_id=batch_id,
+                    batch_epoch=int(batch_epoch) if batch_epoch is not None else None,
                 )
             )
         return records
@@ -1810,15 +2190,17 @@ class RedisTaskSource(TaskSource):
         *,
         lease_token: str,
         lease_seconds: Optional[float] = None,
+        batch_epoch: Optional[int] = None,
     ) -> bool:
         if not lease_token:
             return False
         eff_lease = max(
             0.05, float(lease_seconds if lease_seconds is not None else self._lease_seconds)
         )
+        expected_epoch_arg = int(batch_epoch) if batch_epoch is not None else -1
         res = self._script_renew(
-            keys=[self._leased_key, self._meta_key],
-            args=[str(task_id), str(lease_token), eff_lease],
+            keys=[self._leased_key, self._meta_key, self._epoch_key],
+            args=[str(task_id), str(lease_token), eff_lease, expected_epoch_arg],
         )
         return int(res or 0) == 1
 
@@ -1828,6 +2210,7 @@ class RedisTaskSource(TaskSource):
         *,
         lease_token: str = "",
         allow_unguarded: bool = False,
+        batch_epoch: Optional[int] = None,
     ) -> bool:
         if not lease_token:
             if not allow_unguarded:
@@ -1838,6 +2221,7 @@ class RedisTaskSource(TaskSource):
                 DeprecationWarning,
                 stacklevel=2,
             )
+        expected_epoch_arg = int(batch_epoch) if batch_epoch is not None else -1
         res = self._script_ack(
             keys=[
                 self._leased_key,
@@ -1848,6 +2232,7 @@ class RedisTaskSource(TaskSource):
                 self._dead_key,
                 self._zset_key,
                 self._attempt_key,
+                self._epoch_key,
             ],
             args=[
                 str(task_id),
@@ -1856,6 +2241,7 @@ class RedisTaskSource(TaskSource):
                 1 if self._retain_seed else 0,
                 self._done_ttl_seconds,
                 self._max_done_entries,
+                expected_epoch_arg,
             ],
         )
         return int(res or 0) == 1
@@ -1868,6 +2254,7 @@ class RedisTaskSource(TaskSource):
         error: str = "",
         permanent: bool = False,
         allow_unguarded: bool = False,
+        batch_epoch: Optional[int] = None,
     ) -> bool:
         if not lease_token:
             if not allow_unguarded:
@@ -1879,6 +2266,7 @@ class RedisTaskSource(TaskSource):
                 stacklevel=2,
             )
         cleaned_err = redact_text(error, max_len=MAX_ERROR_MESSAGE_LENGTH) if error else ""
+        expected_epoch_arg = int(batch_epoch) if batch_epoch is not None else -1
         res = self._script_nack(
             keys=[
                 self._zset_key,
@@ -1887,6 +2275,7 @@ class RedisTaskSource(TaskSource):
                 self._dead_key,
                 self._payloads_key,
                 self._attempt_key,
+                self._epoch_key,
             ],
             args=[
                 str(task_id),
@@ -1895,6 +2284,7 @@ class RedisTaskSource(TaskSource):
                 cleaned_err,
                 self._max_attempts,
                 1 if allow_unguarded else 0,
+                expected_epoch_arg,
             ],
         )
         return int(res or 0) in (1, 2)
@@ -1918,12 +2308,13 @@ class RedisTaskSource(TaskSource):
             return 0, 0
         return int(res[0] or 0), int(res[1] or 0)
 
-    def reset_for_new_batch(self) -> int:
+    def reset_for_new_batch(self, *, batch_epoch: Optional[int] = None) -> int:
         if not self._retain_seed:
             raise RuntimeError(
                 "RedisTaskSource.reset_for_new_batch() requires retain_seed=True so seed tasks "
                 "are durably preserved across batches."
             )
+        req_epoch = int(batch_epoch) if batch_epoch is not None else -1
         res = self._script_reset_batch(
             keys=[
                 self._zset_key,
@@ -1934,12 +2325,23 @@ class RedisTaskSource(TaskSource):
                 self._dead_key,
                 self._attempt_key,
                 self._seed_key,
+                self._epoch_key,
             ],
-            args=[],
+            args=[req_epoch],
         )
-        return int(res or 0)
+        val = int(res or 0)
+        return 0 if val < 0 else val
 
-    def task_counts(self) -> Dict[str, int]:
+    def task_counts(self, *, batch_epoch: Optional[int] = None) -> Dict[str, int]:
+        if batch_epoch is not None and self.current_batch_epoch() != int(batch_epoch):
+            return {
+                "total": 0,
+                "done": 0,
+                "succeeded": 0,
+                "failed": 0,
+                "doing": 0,
+                "todo": 0,
+            }
         pipe = self._redis.pipeline(transaction=False)
         pipe.zcard(self._zset_key)
         pipe.zcard(self._leased_key)
@@ -1999,6 +2401,7 @@ class InMemoryBatchCoordinator(BatchCoordinator):
             self._interval_seconds = max(0.0, float(batch_interval_days) * 86400.0)
         self._clock = clock
         self._lock = threading.Lock()
+        self._epoch: int = 0
         self._batches: List[BatchInfo] = []
         self._active: Optional[BatchInfo] = None
 
@@ -2011,11 +2414,35 @@ class InMemoryBatchCoordinator(BatchCoordinator):
         self,
         *,
         now: Optional[float] = None,
-        on_new_batch: Optional[Callable[[], Any]] = None,
+        on_new_batch: Optional[Callable[..., Any]] = None,
+        task_source: Optional[TaskSource] = None,
     ) -> Optional[BatchInfo]:
         ts = self._clock() if now is None else float(now)
         with self._lock:
             if self._active is not None and not self._active.is_done:
+                if self._active.opening_stage == BatchOpeningStage.OPENING.value:
+                    if task_source is None and not callable(on_new_batch):
+                        return None
+                    if callable(on_new_batch):
+                        _invoke_on_new_batch(on_new_batch, self._active.batch_epoch)
+                    elif task_source is not None:
+                        _call_task_source_reset(task_source, self._active.batch_epoch)
+                    resumed = BatchInfo(
+                        batch_id=self._active.batch_id,
+                        batch_date=self._active.batch_date,
+                        started_at=self._active.started_at,
+                        interval_seconds=self._active.interval_seconds,
+                        is_done=False,
+                        is_new=False,
+                        total_count=self._active.total_count,
+                        done_count=self._active.done_count,
+                        fail_count=self._active.fail_count,
+                        batch_epoch=self._active.batch_epoch,
+                        opening_stage=BatchOpeningStage.READY.value,
+                    )
+                    self._active = resumed
+                    self._batches[-1] = resumed
+                    return resumed
                 return BatchInfo(
                     batch_id=self._active.batch_id,
                     batch_date=self._active.batch_date,
@@ -2026,21 +2453,59 @@ class InMemoryBatchCoordinator(BatchCoordinator):
                     total_count=self._active.total_count,
                     done_count=self._active.done_count,
                     fail_count=self._active.fail_count,
+                    batch_epoch=self._active.batch_epoch,
+                    opening_stage=self._active.opening_stage,
                 )
             if self._batches:
                 last = self._batches[-1]
                 if ts < last.started_at + self._interval_seconds:
                     return None
-            if callable(on_new_batch):
-                on_new_batch()
+            new_epoch = self._epoch + 1
             batch_date, _ = _format_batch_date(ts, self._interval_seconds)
+            batch_id = f"batch_{len(self._batches) + 1}_{uuid.uuid4().hex[:8]}"
+            if task_source is not None:
+                self._epoch = new_epoch
+                opening = BatchInfo(
+                    batch_id=batch_id,
+                    batch_date=batch_date,
+                    started_at=ts,
+                    interval_seconds=self._interval_seconds,
+                    is_done=False,
+                    is_new=True,
+                    batch_epoch=new_epoch,
+                    opening_stage=BatchOpeningStage.OPENING.value,
+                )
+                self._batches.append(opening)
+                self._active = opening
+                if callable(on_new_batch):
+                    _invoke_on_new_batch(on_new_batch, new_epoch)
+                else:
+                    _call_task_source_reset(task_source, new_epoch)
+                ready = BatchInfo(
+                    batch_id=batch_id,
+                    batch_date=batch_date,
+                    started_at=ts,
+                    interval_seconds=self._interval_seconds,
+                    is_done=False,
+                    is_new=True,
+                    batch_epoch=new_epoch,
+                    opening_stage=BatchOpeningStage.READY.value,
+                )
+                self._batches[-1] = ready
+                self._active = ready
+                return ready
+            if callable(on_new_batch):
+                _invoke_on_new_batch(on_new_batch, new_epoch)
+            self._epoch = new_epoch
             info = BatchInfo(
-                batch_id=f"batch_{len(self._batches) + 1}_{uuid.uuid4().hex[:8]}",
+                batch_id=batch_id,
                 batch_date=batch_date,
                 started_at=ts,
                 interval_seconds=self._interval_seconds,
                 is_done=False,
                 is_new=True,
+                batch_epoch=new_epoch,
+                opening_stage=BatchOpeningStage.READY.value,
             )
             self._batches.append(info)
             self._active = info
@@ -2055,7 +2520,11 @@ class InMemoryBatchCoordinator(BatchCoordinator):
         fail_count: int,
     ) -> None:
         with self._lock:
-            if self._active is not None and self._active.batch_id == batch_id:
+            if (
+                self._active is not None
+                and self._active.batch_id == batch_id
+                and not self._active.is_done
+            ):
                 updated = BatchInfo(
                     batch_id=self._active.batch_id,
                     batch_date=self._active.batch_date,
@@ -2066,6 +2535,8 @@ class InMemoryBatchCoordinator(BatchCoordinator):
                     total_count=int(total_count),
                     done_count=int(done_count),
                     fail_count=int(fail_count),
+                    batch_epoch=self._active.batch_epoch,
+                    opening_stage=self._active.opening_stage,
                 )
                 self._active = updated
                 self._batches[-1] = updated
@@ -2079,7 +2550,11 @@ class InMemoryBatchCoordinator(BatchCoordinator):
         fail_count: int = 0,
     ) -> bool:
         with self._lock:
-            if self._active is None or self._active.batch_id != batch_id:
+            if (
+                self._active is None
+                or self._active.batch_id != batch_id
+                or self._active.is_done
+            ):
                 return False
             closed = BatchInfo(
                 batch_id=self._active.batch_id,
@@ -2091,6 +2566,8 @@ class InMemoryBatchCoordinator(BatchCoordinator):
                 total_count=int(total_count),
                 done_count=int(done_count),
                 fail_count=int(fail_count),
+                batch_epoch=self._active.batch_epoch,
+                opening_stage=self._active.opening_stage,
             )
             self._batches[-1] = closed
             self._active = None
@@ -2136,6 +2613,8 @@ class MysqlBatchCoordinator(BatchCoordinator):
         self._table_ensured = False
         self._use_batch_name_col = not self._legacy_unscoped_batch_table
         self._has_finished_at_col = True
+        self._has_batch_epoch_col = True
+        self._has_opening_stage_col = True
 
         self._owns_db = mysqldb is None
         if mysqldb is not None:
@@ -2160,6 +2639,17 @@ class MysqlBatchCoordinator(BatchCoordinator):
                 max_retries=mysql_config.max_retries,
             )
 
+    def shares_database(self, task_source: Any) -> bool:
+        """Return True if `task_source` is a MysqlTaskSource targeting the same MySQL database."""
+        if not isinstance(task_source, MysqlTaskSource):
+            return False
+        other_db = task_source.db
+        if other_db is self._db:
+            return True
+        my_id = _db_endpoint_identity(self._db)
+        other_id = _db_endpoint_identity(other_db)
+        return my_id is not None and my_id == other_id
+
     def _advisory_lock_name(self) -> str:
         digest = hashlib.sha256(
             f"{self._table}:{self.batch_name}".encode("utf-8")
@@ -2171,6 +2661,8 @@ class MysqlBatchCoordinator(BatchCoordinator):
             f"ALTER TABLE `{self._table}` "
             f"ADD COLUMN `batch_name` VARCHAR({MAX_BATCH_NAME_LENGTH}) NOT NULL DEFAULT '', "
             "ADD COLUMN `finished_at` DATETIME(6) NULL DEFAULT NULL, "
+            "ADD COLUMN `batch_epoch` BIGINT UNSIGNED NOT NULL DEFAULT 0, "
+            "ADD COLUMN `opening_stage` VARCHAR(16) NOT NULL DEFAULT 'ready', "
             "ADD UNIQUE KEY `uniq_batch_name_date` (`batch_name`, `batch_date`), "
             "ADD INDEX `idx_batch_name_id` (`batch_name`, `id`);"
         )
@@ -2184,52 +2676,63 @@ class MysqlBatchCoordinator(BatchCoordinator):
         rows = cursor.fetchall() or ()
         return {str(r[0]).lower() for r in rows if r}
 
+    def _create_table_ddl(self) -> str:
+        return (
+            f"CREATE TABLE IF NOT EXISTS `{self._table}` ("
+            "`id` INT UNSIGNED NOT NULL AUTO_INCREMENT,"
+            f"`batch_name` VARCHAR({MAX_BATCH_NAME_LENGTH}) NOT NULL DEFAULT '',"
+            "`batch_date` VARCHAR(32) NOT NULL,"
+            "`batch_epoch` BIGINT UNSIGNED NOT NULL DEFAULT 0,"
+            "`opening_stage` VARCHAR(16) NOT NULL DEFAULT 'ready',"
+            "`total_count` INT NOT NULL DEFAULT 0,"
+            "`done_count` INT NOT NULL DEFAULT 0,"
+            "`fail_count` INT NOT NULL DEFAULT 0,"
+            "`interval` DOUBLE NOT NULL DEFAULT 1,"
+            "`interval_unit` VARCHAR(20) NOT NULL DEFAULT 'day',"
+            "`create_time` DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),"
+            "`update_time` DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),"
+            "`finished_at` DATETIME(6) NULL DEFAULT NULL,"
+            "`is_done` TINYINT NOT NULL DEFAULT 0,"
+            "PRIMARY KEY (`id`),"
+            "UNIQUE KEY `uniq_batch_name_date` (`batch_name`, `batch_date`),"
+            "INDEX `idx_batch_name_id` (`batch_name`, `id`)"
+            ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"
+        )
+
     def ensure_schema(self) -> None:
-        """Create batch record table or idempotently add `batch_name` / `finished_at` / indexes."""
+        """Create batch record table or idempotently add `batch_name` / `finished_at` / `batch_epoch` / `opening_stage` / indexes."""
         with self._schema_lock:
-            ddl = (
-                f"CREATE TABLE IF NOT EXISTS `{self._table}` ("
-                "`id` INT UNSIGNED NOT NULL AUTO_INCREMENT,"
-                f"`batch_name` VARCHAR({MAX_BATCH_NAME_LENGTH}) NOT NULL DEFAULT '',"
-                "`batch_date` VARCHAR(32) NOT NULL,"
-                "`total_count` INT NOT NULL DEFAULT 0,"
-                "`done_count` INT NOT NULL DEFAULT 0,"
-                "`fail_count` INT NOT NULL DEFAULT 0,"
-                "`interval` DOUBLE NOT NULL DEFAULT 1,"
-                "`interval_unit` VARCHAR(20) NOT NULL DEFAULT 'day',"
-                "`create_time` DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),"
-                "`update_time` DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),"
-                "`finished_at` DATETIME(6) NULL DEFAULT NULL,"
-                "`is_done` TINYINT NOT NULL DEFAULT 0,"
-                "PRIMARY KEY (`id`),"
-                "UNIQUE KEY `uniq_batch_name_date` (`batch_name`, `batch_date`),"
-                "INDEX `idx_batch_name_id` (`batch_name`, `id`)"
-                ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"
-            )
-            self._db.execute(ddl)
+            self._db.execute(self._create_table_ddl())
             conn, cursor = self._db.get_connection()
             try:
                 existing = self._inspect_columns(cursor)
-                if "batch_name" not in existing:
-                    try:
-                        cursor.execute(
-                            f"ALTER TABLE `{self._table}` "
-                            f"ADD COLUMN `batch_name` VARCHAR({MAX_BATCH_NAME_LENGTH}) NOT NULL DEFAULT ''"
-                        )
-                    except Exception as exc:
-                        errno = exc.args[0] if getattr(exc, "args", None) else None
-                        if errno != 1060:
-                            raise
-                if "finished_at" not in existing:
-                    try:
-                        cursor.execute(
-                            f"ALTER TABLE `{self._table}` "
-                            "ADD COLUMN `finished_at` DATETIME(6) NULL DEFAULT NULL"
-                        )
-                    except Exception as exc:
-                        errno = exc.args[0] if getattr(exc, "args", None) else None
-                        if errno != 1060:
-                            raise
+                alter_cols = (
+                    (
+                        "batch_name",
+                        f"VARCHAR({MAX_BATCH_NAME_LENGTH}) NOT NULL DEFAULT ''",
+                    ),
+                    ("finished_at", "DATETIME(6) NULL DEFAULT NULL"),
+                    ("batch_epoch", "BIGINT UNSIGNED NOT NULL DEFAULT 0"),
+                    ("opening_stage", "VARCHAR(16) NOT NULL DEFAULT 'ready'"),
+                )
+                added_epoch = False
+                for col_name, col_def in alter_cols:
+                    if col_name not in existing:
+                        try:
+                            cursor.execute(
+                                f"ALTER TABLE `{self._table}` "
+                                f"ADD COLUMN `{col_name}` {col_def}"
+                            )
+                            if col_name == "batch_epoch":
+                                added_epoch = True
+                        except Exception as exc:
+                            errno = exc.args[0] if getattr(exc, "args", None) else None
+                            if errno != 1060:
+                                raise
+                if added_epoch:
+                    cursor.execute(
+                        f"UPDATE `{self._table}` SET `batch_epoch` = `id` WHERE `batch_epoch` = 0"
+                    )
                 for idx_sql in (
                     f"CREATE INDEX `idx_batch_name_id` ON `{self._table}` (`batch_name`, `id`)",
                     f"CREATE UNIQUE INDEX `uniq_batch_name_date` ON `{self._table}` (`batch_name`, `batch_date`)",
@@ -2243,6 +2746,8 @@ class MysqlBatchCoordinator(BatchCoordinator):
                 conn.commit()
                 self._use_batch_name_col = True
                 self._has_finished_at_col = True
+                self._has_batch_epoch_col = True
+                self._has_opening_stage_col = True
                 self._table_ensured = True
             except Exception:
                 try:
@@ -2259,26 +2764,7 @@ class MysqlBatchCoordinator(BatchCoordinator):
         with self._schema_lock:
             if self._table_ensured:
                 return
-            ddl = (
-                f"CREATE TABLE IF NOT EXISTS `{self._table}` ("
-                "`id` INT UNSIGNED NOT NULL AUTO_INCREMENT,"
-                f"`batch_name` VARCHAR({MAX_BATCH_NAME_LENGTH}) NOT NULL DEFAULT '',"
-                "`batch_date` VARCHAR(32) NOT NULL,"
-                "`total_count` INT NOT NULL DEFAULT 0,"
-                "`done_count` INT NOT NULL DEFAULT 0,"
-                "`fail_count` INT NOT NULL DEFAULT 0,"
-                "`interval` DOUBLE NOT NULL DEFAULT 1,"
-                "`interval_unit` VARCHAR(20) NOT NULL DEFAULT 'day',"
-                "`create_time` DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),"
-                "`update_time` DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),"
-                "`finished_at` DATETIME(6) NULL DEFAULT NULL,"
-                "`is_done` TINYINT NOT NULL DEFAULT 0,"
-                "PRIMARY KEY (`id`),"
-                "UNIQUE KEY `uniq_batch_name_date` (`batch_name`, `batch_date`),"
-                "INDEX `idx_batch_name_id` (`batch_name`, `id`)"
-                ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"
-            )
-            self._db.execute(ddl)
+            self._db.execute(self._create_table_ddl())
             if self._legacy_unscoped_batch_table:
                 warnings.warn(
                     f"MysqlBatchCoordinator({self._table!r}, {self.batch_name!r}) is running in "
@@ -2289,6 +2775,8 @@ class MysqlBatchCoordinator(BatchCoordinator):
                 )
                 self._use_batch_name_col = False
                 self._has_finished_at_col = False
+                self._has_batch_epoch_col = False
+                self._has_opening_stage_col = False
                 self._table_ensured = True
                 return
 
@@ -2300,12 +2788,17 @@ class MysqlBatchCoordinator(BatchCoordinator):
                 self._db.close_connection(conn, cursor)
 
             if "batch_name" in existing:
-                self._use_batch_name_col = True
-                self._has_finished_at_col = "finished_at" in existing
-                self._table_ensured = True
-                return
-
-            if not self._auto_migrate_schema:
+                needs_epoch_migration = (
+                    "batch_epoch" not in existing or "opening_stage" not in existing
+                )
+                if not (self._auto_migrate_schema and needs_epoch_migration):
+                    self._use_batch_name_col = True
+                    self._has_finished_at_col = "finished_at" in existing
+                    self._has_batch_epoch_col = "batch_epoch" in existing
+                    self._has_opening_stage_col = "opening_stage" in existing
+                    self._table_ensured = True
+                    return
+            elif not self._auto_migrate_schema:
                 raise MigrationError(
                     f"MysqlBatchCoordinator table `{self._table}` is missing required `batch_name` "
                     f"column for multi-spider batch isolation. Apply schema migration:\n"
@@ -2326,28 +2819,145 @@ class MysqlBatchCoordinator(BatchCoordinator):
         return time.time()
 
     def _latest_row_on_cursor(self, cursor: Any) -> Optional[Tuple[Any, ...]]:
+        extra_cols = ""
+        if self._has_batch_epoch_col:
+            extra_cols += ", `batch_epoch`"
+        if self._has_opening_stage_col:
+            extra_cols += ", `opening_stage`"
         if self._use_batch_name_col:
             cursor.execute(
                 f"SELECT `id`, `batch_date`, `is_done`, `total_count`, `done_count`, "
-                "`fail_count`, UNIX_TIMESTAMP(`create_time`) "
+                f"`fail_count`, UNIX_TIMESTAMP(`create_time`){extra_cols} "
                 f"FROM `{self._table}` WHERE `batch_name` = %s ORDER BY `id` DESC LIMIT 1",
                 (self.batch_name,),
             )
         else:
             cursor.execute(
                 f"SELECT `id`, `batch_date`, `is_done`, `total_count`, `done_count`, "
-                "`fail_count`, UNIX_TIMESTAMP(`create_time`) "
+                f"`fail_count`, UNIX_TIMESTAMP(`create_time`){extra_cols} "
                 f"FROM `{self._table}` ORDER BY `id` DESC LIMIT 1"
             )
         return _fetch_one_drained(cursor)
+
+    def _unpack_latest_row(
+        self, row: Tuple[Any, ...]
+    ) -> Tuple[Any, Any, Any, Any, Any, Any, Any, int, str]:
+        bid, bdate, is_done, total_c, done_c, fail_c, created_ts = row[:7]
+        idx = 7
+        if self._has_batch_epoch_col and len(row) > idx:
+            raw_epoch = row[idx]
+            idx += 1
+        elif not self._has_batch_epoch_col and len(row) > 7:
+            raw_epoch = row[7]
+            idx = 8
+        else:
+            raw_epoch = None
+        if self._has_opening_stage_col and len(row) > idx:
+            raw_stage = row[idx]
+        elif not self._has_opening_stage_col and len(row) > 8:
+            raw_stage = row[8]
+        else:
+            raw_stage = None
+        bepoch = int(raw_epoch) if raw_epoch is not None and int(raw_epoch) > 0 else int(bid or 0)
+        bstage = str(raw_stage) if raw_stage else BatchOpeningStage.READY.value
+        return (
+            bid,
+            bdate,
+            is_done,
+            total_c,
+            done_c,
+            fail_c,
+            created_ts,
+            bepoch,
+            bstage,
+        )
+
+    def _insert_batch_row(
+        self,
+        cursor: Any,
+        sql_datetime: str,
+        interval_val: float,
+        unit: str,
+        *,
+        batch_epoch: int,
+        opening_stage: str,
+    ) -> str:
+        cols: List[str] = []
+        placeholders: List[str] = []
+        params: List[Any] = []
+        if self._use_batch_name_col:
+            cols.append("`batch_name`")
+            placeholders.append("%s")
+            params.append(self.batch_name)
+        cols.append("`batch_date`")
+        placeholders.append("%s")
+        params.append(sql_datetime)
+        if self._has_batch_epoch_col:
+            cols.append("`batch_epoch`")
+            placeholders.append("%s")
+            params.append(int(batch_epoch))
+        if self._has_opening_stage_col:
+            cols.append("`opening_stage`")
+            placeholders.append("%s")
+            params.append(str(opening_stage))
+        cols.extend(
+            [
+                "`total_count`",
+                "`done_count`",
+                "`fail_count`",
+                "`interval`",
+                "`interval_unit`",
+                "`is_done`",
+            ]
+        )
+        placeholders.extend(["0", "0", "0", "%s", "%s", "0"])
+        params.extend([interval_val, unit])
+        cursor.execute(
+            f"INSERT INTO `{self._table}` ({', '.join(cols)}) "
+            f"VALUES ({', '.join(placeholders)})",
+            tuple(params),
+        )
+        return str(cursor.lastrowid)
+
+    def _mark_opening_stage_ready(self, cursor: Any, batch_id_int: int) -> None:
+        if not self._has_opening_stage_col:
+            return
+        if self._use_batch_name_col:
+            cursor.execute(
+                f"UPDATE `{self._table}` SET `opening_stage` = %s "
+                "WHERE `id` = %s AND `batch_name` = %s",
+                (BatchOpeningStage.READY.value, int(batch_id_int), self.batch_name),
+            )
+        else:
+            cursor.execute(
+                f"UPDATE `{self._table}` SET `opening_stage` = %s WHERE `id` = %s",
+                (BatchOpeningStage.READY.value, int(batch_id_int)),
+            )
 
     def open_batch(
         self,
         *,
         now: Optional[float] = None,
-        on_new_batch: Optional[Callable[[], Any]] = None,
+        on_new_batch: Optional[Callable[..., Any]] = None,
+        task_source: Optional[TaskSource] = None,
     ) -> Optional[BatchInfo]:
         self._ensure_table()
+        same_db = self.shares_database(task_source)
+        # Ensure DDL migrations complete BEFORE opening a transaction so MySQL never
+        # triggers an implicit commit inside our atomic same-DB batch opening tx.
+        if isinstance(task_source, MysqlTaskSource):
+            task_source.ensure_batch_epoch_ready()
+        if task_source is not None and not same_db and not self._has_opening_stage_col:
+            if self._auto_migrate_schema:
+                self.ensure_schema()
+            else:
+                raise MigrationError(
+                    f"MysqlBatchCoordinator table `{self._table}` is missing required "
+                    "`opening_stage` column for cross-DB batch opening protection. "
+                    f"Apply schema migration:\n  {self.migration_sql()}\n"
+                    "Or pass auto_migrate_schema=True / call ensure_schema()."
+                )
+
         lock_name = (
             self._advisory_lock_name()
             if self._use_batch_name_col
@@ -2367,10 +2977,60 @@ class MysqlBatchCoordinator(BatchCoordinator):
 
             ts = self._server_timestamp(cursor, now)
             latest = self._latest_row_on_cursor(cursor)
+            prev_epoch = 0
             if latest is not None:
-                bid, bdate, is_done, total_c, done_c, fail_c, created_ts = latest
+                (
+                    bid,
+                    bdate,
+                    is_done,
+                    total_c,
+                    done_c,
+                    fail_c,
+                    created_ts,
+                    bepoch,
+                    bstage,
+                ) = self._unpack_latest_row(latest)
+                prev_epoch = max(int(bepoch or 0), int(bid or 0))
                 started = float(created_ts or ts)
                 if not int(is_done or 0):
+                    if bstage == BatchOpeningStage.OPENING.value:
+                        if task_source is None and not callable(on_new_batch):
+                            # Forbid passive dispatch while cross-DB reset has not completed.
+                            conn.commit()
+                            return None
+                        if same_db:
+                            assert isinstance(task_source, MysqlTaskSource)
+                            task_source.reset_for_new_batch(
+                                batch_epoch=prev_epoch, cursor=cursor
+                            )
+                            if callable(on_new_batch):
+                                _invoke_on_new_batch(on_new_batch, prev_epoch)
+                            self._mark_opening_stage_ready(cursor, int(bid))
+                            conn.commit()
+                        else:
+                            # Release read snapshot before external reset while keeping GET_LOCK.
+                            conn.commit()
+                            if callable(on_new_batch):
+                                _invoke_on_new_batch(on_new_batch, prev_epoch)
+                            elif task_source is not None:
+                                _call_task_source_reset(task_source, prev_epoch)
+                            self._mark_opening_stage_ready(cursor, int(bid))
+                            conn.commit()
+                        return BatchInfo(
+                            batch_id=str(bid),
+                            batch_date=_format_batch_date_value(
+                                bdate, self._interval_seconds
+                            ),
+                            started_at=started,
+                            interval_seconds=self._interval_seconds,
+                            is_done=False,
+                            is_new=False,
+                            total_count=int(total_c or 0),
+                            done_count=int(done_c or 0),
+                            fail_count=int(fail_c or 0),
+                            batch_epoch=prev_epoch,
+                            opening_stage=BatchOpeningStage.READY.value,
+                        )
                     conn.commit()
                     return BatchInfo(
                         batch_id=str(bid),
@@ -2384,16 +3044,14 @@ class MysqlBatchCoordinator(BatchCoordinator):
                         total_count=int(total_c or 0),
                         done_count=int(done_c or 0),
                         fail_count=int(fail_c or 0),
+                        batch_epoch=prev_epoch,
+                        opening_stage=bstage,
                     )
                 if ts < started + self._interval_seconds:
                     conn.commit()
                     return None
 
-            # Reset TaskSource atomically WHILE holding the batch advisory lock and BEFORE
-            # committing the new batch row so crash/concurrency never produces an empty closed batch!
-            if callable(on_new_batch):
-                on_new_batch()
-
+            new_epoch = prev_epoch + 1
             display_date, sql_datetime = _format_batch_datetime(
                 ts, self._interval_seconds
             )
@@ -2403,22 +3061,74 @@ class MysqlBatchCoordinator(BatchCoordinator):
                 if unit == "day"
                 else round(self._interval_days * 24, 4)
             )
-            if self._use_batch_name_col:
-                cursor.execute(
-                    f"INSERT INTO `{self._table}` "
-                    "(`batch_name`, `batch_date`, `total_count`, `done_count`, `fail_count`, "
-                    "`interval`, `interval_unit`, `is_done`) "
-                    "VALUES (%s, %s, 0, 0, 0, %s, %s, 0)",
-                    (self.batch_name, sql_datetime, interval_val, unit),
+
+            if same_db:
+                # Same-DB MySQL: unify batch creation and task reset into ONE atomic transaction.
+                assert isinstance(task_source, MysqlTaskSource)
+                bid = self._insert_batch_row(
+                    cursor,
+                    sql_datetime,
+                    interval_val,
+                    unit,
+                    batch_epoch=new_epoch,
+                    opening_stage=BatchOpeningStage.READY.value,
                 )
-            else:
-                cursor.execute(
-                    f"INSERT INTO `{self._table}` "
-                    "(`batch_date`, `total_count`, `done_count`, `fail_count`, `interval`, `interval_unit`, `is_done`) "
-                    "VALUES (%s, 0, 0, 0, %s, %s, 0)",
-                    (sql_datetime, interval_val, unit),
+                task_source.reset_for_new_batch(batch_epoch=new_epoch, cursor=cursor)
+                if callable(on_new_batch):
+                    _invoke_on_new_batch(on_new_batch, new_epoch)
+                conn.commit()
+                return BatchInfo(
+                    batch_id=bid,
+                    batch_date=display_date,
+                    started_at=ts,
+                    interval_seconds=self._interval_seconds,
+                    is_done=False,
+                    is_new=True,
+                    batch_epoch=new_epoch,
+                    opening_stage=BatchOpeningStage.READY.value,
                 )
-            bid = str(cursor.lastrowid)
+
+            if task_source is not None:
+                # Cross-DB: durably record `opening` stage BEFORE resetting external TaskSource;
+                # dispatch remains forbidden until reset completes and stage transitions to `ready`.
+                bid = self._insert_batch_row(
+                    cursor,
+                    sql_datetime,
+                    interval_val,
+                    unit,
+                    batch_epoch=new_epoch,
+                    opening_stage=BatchOpeningStage.OPENING.value,
+                )
+                conn.commit()
+                if callable(on_new_batch):
+                    _invoke_on_new_batch(on_new_batch, new_epoch)
+                else:
+                    _call_task_source_reset(task_source, new_epoch)
+                self._mark_opening_stage_ready(cursor, int(bid))
+                conn.commit()
+                return BatchInfo(
+                    batch_id=bid,
+                    batch_date=display_date,
+                    started_at=ts,
+                    interval_seconds=self._interval_seconds,
+                    is_done=False,
+                    is_new=True,
+                    batch_epoch=new_epoch,
+                    opening_stage=BatchOpeningStage.READY.value,
+                )
+
+            # Direct / legacy open_batch(on_new_batch=...) without task_source:
+            # run hook under advisory lock before committing batch row.
+            if callable(on_new_batch):
+                _invoke_on_new_batch(on_new_batch, new_epoch)
+            bid = self._insert_batch_row(
+                cursor,
+                sql_datetime,
+                interval_val,
+                unit,
+                batch_epoch=new_epoch,
+                opening_stage=BatchOpeningStage.READY.value,
+            )
             conn.commit()
             return BatchInfo(
                 batch_id=bid,
@@ -2427,6 +3137,8 @@ class MysqlBatchCoordinator(BatchCoordinator):
                 interval_seconds=self._interval_seconds,
                 is_done=False,
                 is_new=True,
+                batch_epoch=new_epoch,
+                opening_stage=BatchOpeningStage.READY.value,
             )
         except Exception:
             try:
@@ -2458,7 +3170,7 @@ class MysqlBatchCoordinator(BatchCoordinator):
                 cursor.execute(
                     f"UPDATE `{self._table}` "
                     "SET `total_count` = %s, `done_count` = %s, `fail_count` = %s "
-                    "WHERE `id` = %s AND `batch_name` = %s",
+                    "WHERE `id` = %s AND `batch_name` = %s AND `is_done` = 0",
                     (
                         int(total_count),
                         int(done_count),
@@ -2471,7 +3183,7 @@ class MysqlBatchCoordinator(BatchCoordinator):
                 cursor.execute(
                     f"UPDATE `{self._table}` "
                     "SET `total_count` = %s, `done_count` = %s, `fail_count` = %s "
-                    "WHERE `id` = %s",
+                    "WHERE `id` = %s AND `is_done` = 0",
                     (int(total_count), int(done_count), int(fail_count), int(batch_id)),
                 )
             conn.commit()
@@ -2500,7 +3212,7 @@ class MysqlBatchCoordinator(BatchCoordinator):
                 affected = cursor.execute(
                     f"UPDATE `{self._table}` "
                     f"SET `total_count` = %s, `done_count` = %s, `fail_count` = %s, `is_done` = 1{finished_sql} "
-                    "WHERE `id` = %s AND `batch_name` = %s",
+                    "WHERE `id` = %s AND `batch_name` = %s AND `is_done` = 0",
                     (
                         int(total_count),
                         int(done_count),
@@ -2513,7 +3225,7 @@ class MysqlBatchCoordinator(BatchCoordinator):
                 affected = cursor.execute(
                     f"UPDATE `{self._table}` "
                     f"SET `total_count` = %s, `done_count` = %s, `fail_count` = %s, `is_done` = 1{finished_sql} "
-                    "WHERE `id` = %s",
+                    "WHERE `id` = %s AND `is_done` = 0",
                     (int(total_count), int(done_count), int(fail_count), int(batch_id)),
                 )
             conn.commit()
@@ -2538,7 +3250,8 @@ class MysqlBatchCoordinator(BatchCoordinator):
             self._db.close_connection(conn, cursor)
         if latest is None:
             return None
-        _, _, is_done, _, _, _, created_ts = latest
+        is_done = latest[2]
+        created_ts = latest[6]
         if not int(is_done or 0):
             return None
         due = float(created_ts or ts) + self._interval_seconds
@@ -2579,8 +3292,10 @@ class TaskBatchRunner:
         task_lease_seconds: float = 300.0,
         task_renew_interval_seconds: Optional[float] = None,
         task_reap_interval_seconds: float = 2.0,
+        dispatch_retention_seconds: Optional[float] = None,
         allow_non_durable_callbacks: bool = False,
         allow_unguarded_task_state_update: bool = False,
+        allow_in_memory_dispatch_fallback: bool = False,
         queue: Optional[QueueBackend] = None,
         queue_factory: Optional[Callable[[RuntimeConfig], QueueBackend]] = None,
         pipelines: Optional[List[BasePipeline]] = None,
@@ -2615,6 +3330,11 @@ class TaskBatchRunner:
             else max(0.05, min(60.0, self._task_lease_seconds / 3.0))
         )
         self._task_reap_interval_seconds = max(0.05, float(task_reap_interval_seconds))
+        self._dispatch_retention_seconds: Optional[float] = (
+            float(dispatch_retention_seconds)
+            if dispatch_retention_seconds is not None and float(dispatch_retention_seconds) >= 0
+            else None
+        )
         self._allow_non_durable_callbacks = bool(
             allow_non_durable_callbacks or runtime_config.allow_non_durable_callbacks
         )
@@ -2627,13 +3347,22 @@ class TaskBatchRunner:
         if dispatch_store is not None:
             self.dispatch_store: TaskDispatchStore = dispatch_store
             self._owns_dispatch_store = False
+            self.dispatch_store_degraded = False
         else:
             default_store = None
             try:
                 default_store = task_source.create_default_dispatch_store()
             except Exception as exc:
+                if not allow_in_memory_dispatch_fallback:
+                    raise RuntimeError(
+                        f"Failed to initialize durable default TaskDispatchStore for "
+                        f"{type(task_source).__name__}: {redact_exception(exc)}. "
+                        "Fix backend connectivity/schema, inject an explicit dispatch_store, "
+                        "or pass allow_in_memory_dispatch_fallback=True for non-durable development only."
+                    ) from exc
                 log.warning(
-                    "Falling back to InMemoryTaskDispatchStore because default store init failed: %s",
+                    "Falling back to InMemoryTaskDispatchStore because default store init failed "
+                    "(allow_in_memory_dispatch_fallback=True): %s",
                     redact_exception(exc),
                 )
             self.dispatch_store = (
@@ -2642,6 +3371,10 @@ class TaskBatchRunner:
                 else InMemoryTaskDispatchStore(clock=self._clock)
             )
             self._owns_dispatch_store = True
+            self.dispatch_store_degraded = bool(
+                default_store is None
+                and isinstance(task_source, (MysqlTaskSource, RedisTaskSource))
+            )
 
         # Local mirror for diagnostics & compatibility with low-level unit tests;
         # durable TaskDispatchStore is the authoritative source of truth.
@@ -2649,6 +3382,7 @@ class TaskBatchRunner:
         self._req_to_task: Dict[str, str] = {}
         self._task_pending_reqs: Dict[str, Set[str]] = {}
         self._task_tokens: Dict[str, str] = {}
+        self._task_epochs: Dict[str, int] = {}
         self._task_had_failure: Dict[str, Optional[str]] = {}
         self._explicitly_updated_tasks: Set[str] = set()
         self._explicitly_batch_updated_tasks: Set[str] = set()
@@ -2657,6 +3391,8 @@ class TaskBatchRunner:
         self._pre_enqueued_new: Set[Tuple[str, str]] = set()
         self._dispatch_failures: Dict[str, int] = {}
         self._active_batch_id: Optional[str] = None
+        self._active_batch_epoch: Optional[int] = None
+        self._ts_epoch_support: Dict[str, bool] = {}
         self._task_renewer_thread: Optional[threading.Thread] = None
         self._task_reaper_thread: Optional[threading.Thread] = None
         self._seed_parsers_lock = threading.Lock()
@@ -2711,6 +3447,26 @@ class TaskBatchRunner:
     def _resolve_task_context(self, request_id: str) -> Optional[TaskExecutionContext]:
         return self.dispatch_store.get_request_context(self.context.run_id, request_id)
 
+    def _ts_kwargs_with_epoch(
+        self, method_name: str, batch_epoch: Optional[int], **kwargs: Any
+    ) -> Dict[str, Any]:
+        if batch_epoch is not None:
+            supported = self._ts_epoch_support.get(method_name)
+            if supported is None:
+                fn = getattr(self.task_source, method_name, None)
+                supported = _supports_kwarg(fn, "batch_epoch") if fn is not None else False
+                self._ts_epoch_support[method_name] = supported
+            if supported:
+                kwargs["batch_epoch"] = int(batch_epoch)
+        return kwargs
+
+    def _resolve_task_epoch(self, task_id: str) -> Optional[int]:
+        with self._track_lock:
+            ep = self._task_epochs.get(task_id)
+        if ep is not None:
+            return ep
+        return self._active_batch_epoch
+
     def _clear_local_tracking_locked(self, task_id: str) -> Tuple[str, bool, bool]:
         """Pop per-attempt local tracking mirror under `_track_lock`."""
         fail_key = self._task_failure_keys.pop(task_id, task_id)
@@ -2719,6 +3475,7 @@ class TaskBatchRunner:
         self._explicitly_updated_tasks.discard(task_id)
         self._explicitly_batch_updated_tasks.discard(task_id)
         self._task_tokens.pop(task_id, None)
+        self._task_epochs.pop(task_id, None)
         self._task_had_failure.pop(task_id, None)
         pending = self._task_pending_reqs.pop(task_id, None)
         if pending:
@@ -2738,28 +3495,28 @@ class TaskBatchRunner:
 
     def _open_batch_atomic(self) -> Tuple[Optional[BatchInfo], bool]:
         """
-        Open a batch passing `on_new_batch=self.task_source.reset_for_new_batch` so
-        the task reset executes atomically inside the coordinator lock BEFORE the new
-        batch becomes visible. Returns (batch_info, reset_already_executed).
+        Open a batch passing `task_source` (for same-DB single-TX reset or cross-DB
+        explicit `opening` -> `ready` staging) or falling back to `on_new_batch` for
+        custom BatchCoordinator subclasses. Returns (batch_info, reset_already_executed).
         """
         assert self.batch_coordinator is not None
         now_arg = self._batch_now_arg()
+        if _supports_kwarg(self.batch_coordinator.open_batch, "task_source"):
+            batch = self.batch_coordinator.open_batch(
+                now=now_arg, task_source=self.task_source
+            )
+            return batch, bool(batch is not None)
+
         reset_ran = False
 
-        def _do_reset() -> None:
+        def _do_reset(batch_epoch: Optional[int] = None) -> None:
             nonlocal reset_ran
-            self.task_source.reset_for_new_batch()
+            self.task_source.reset_for_new_batch(
+                **self._ts_kwargs_with_epoch("reset_for_new_batch", batch_epoch)
+            )
             reset_ran = True
 
-        try:
-            sig = inspect.signature(self.batch_coordinator.open_batch)
-            supports_hook = "on_new_batch" in sig.parameters or any(
-                p.kind == inspect.Parameter.VAR_KEYWORD
-                for p in sig.parameters.values()
-            )
-        except (TypeError, ValueError):
-            supports_hook = False
-        if supports_hook:
+        if _supports_kwarg(self.batch_coordinator.open_batch, "on_new_batch"):
             batch = self.batch_coordinator.open_batch(
                 now=now_arg, on_new_batch=_do_reset
             )
@@ -2772,9 +3529,12 @@ class TaskBatchRunner:
         if decision.action not in ("ack", "nack_dead"):
             return
         with self._track_lock:
+            task_epoch = self._task_epochs.get(decision.task_id)
             fail_key, local_explicit, local_batch_explicit = (
                 self._clear_local_tracking_locked(decision.task_id)
             )
+        if task_epoch is None:
+            task_epoch = self._active_batch_epoch
         self._dispatch_failures.pop(fail_key, None)
         is_explicit = decision.explicit_updated or local_explicit
         is_batch_explicit = decision.batch_explicit_updated or local_batch_explicit
@@ -2782,13 +3542,22 @@ class TaskBatchRunner:
             if decision.action == "nack_dead":
                 self.task_source.nack_task(
                     decision.task_id,
-                    lease_token=decision.claim_token,
-                    error=decision.error or "request dead-lettered",
-                    permanent=True,
+                    **self._ts_kwargs_with_epoch(
+                        "nack_task",
+                        task_epoch,
+                        lease_token=decision.claim_token,
+                        error=decision.error or "request dead-lettered",
+                        permanent=True,
+                    ),
                 )
             elif not (is_batch_explicit and isinstance(self.task_source, MysqlTaskSource)):
                 self.task_source.ack_task(
-                    decision.task_id, lease_token=decision.claim_token
+                    decision.task_id,
+                    **self._ts_kwargs_with_epoch(
+                        "ack_task",
+                        task_epoch,
+                        lease_token=decision.claim_token,
+                    ),
                 )
         if decision.dispatch_id:
             self.dispatch_store.mark_source_settled(decision.dispatch_id)
@@ -2833,6 +3602,7 @@ class TaskBatchRunner:
         self.dispatch_store.register_child_enqueued(
             self.context.run_id, parent_req_id, child_req_id
         )
+        owner = self.dispatch_store.get_node_owner(self.context.run_id, child_req_id)
         with self._track_lock:
             key = (parent_req_id, child_req_id)
             if key in self._pre_enqueued_new:
@@ -2841,10 +3611,15 @@ class TaskBatchRunner:
                 return
             task_id = self._req_to_task.get(parent_req_id)
             if task_id is None:
-                return
-            owner = self.dispatch_store.get_node_owner(self.context.run_id, child_req_id)
-            if owner is not None and owner[2] != TreeNodeStatus.PENDING.value:
-                return
+                if owner is not None and owner[2] == TreeNodeStatus.PENDING.value:
+                    task_id = owner[1]
+                else:
+                    return
+            if owner is not None:
+                if owner[2] != TreeNodeStatus.PENDING.value:
+                    return
+                if owner[1] != task_id:
+                    return
             if child_req_id not in self._req_to_task:
                 self._req_to_task[child_req_id] = task_id
                 self._task_pending_reqs.setdefault(task_id, set()).add(child_req_id)
@@ -2956,12 +3731,17 @@ class TaskBatchRunner:
             if state == 0:
                 self._bump_requeue_epoch(canonical_tid, dispatch_id=dispatch_id)
 
+        task_epoch = self._resolve_task_epoch(canonical_tid)
         if state == 1:
             ok = bool(
                 self.task_source.ack_task(
                     canonical_tid,
-                    lease_token=lease_token,
-                    allow_unguarded=use_unguarded,
+                    **self._ts_kwargs_with_epoch(
+                        "ack_task",
+                        task_epoch,
+                        lease_token=lease_token,
+                        allow_unguarded=use_unguarded,
+                    ),
                 )
             )
             if not ok and dispatch_id:
@@ -2976,10 +3756,14 @@ class TaskBatchRunner:
             ok = bool(
                 self.task_source.nack_task(
                     canonical_tid,
-                    lease_token=lease_token,
-                    error=reason,
-                    permanent=(state == -1),
-                    allow_unguarded=use_unguarded,
+                    **self._ts_kwargs_with_epoch(
+                        "nack_task",
+                        task_epoch,
+                        lease_token=lease_token,
+                        error=reason,
+                        permanent=(state == -1),
+                        allow_unguarded=use_unguarded,
+                    ),
                 )
             )
             if not ok and state == -1 and dispatch_id:
@@ -3165,6 +3949,10 @@ class TaskBatchRunner:
             with self._track_lock:
                 pending_set = self._task_pending_reqs.setdefault(dispatch.task_id, set())
                 self._task_tokens[dispatch.task_id] = dispatch.claim_token
+                if self._active_batch_epoch is not None:
+                    self._task_epochs.setdefault(
+                        dispatch.task_id, self._active_batch_epoch
+                    )
                 self._task_failure_keys[dispatch.task_id] = fail_key
                 for ev in dispatch.request_events:
                     rid = str(ev["request_id"])
@@ -3366,15 +4154,24 @@ class TaskBatchRunner:
                 self._dispatch_failures.pop(fail_key, None)
             self.task_source.nack_task(
                 dispatch.task_id,
-                lease_token=dispatch.claim_token,
-                error=redacted,
-                permanent=permanent,
+                **self._ts_kwargs_with_epoch(
+                    "nack_task",
+                    self._resolve_task_epoch(dispatch.task_id),
+                    lease_token=dispatch.claim_token,
+                    error=redacted,
+                    permanent=permanent,
+                ),
             )
             return enqueued
 
     def _dispatch_task_record(
         self, record: TaskRecord, *, batch_id: Optional[str] = None
     ) -> int:
+        rec_epoch = (
+            record.batch_epoch
+            if record.batch_epoch is not None
+            else self._active_batch_epoch
+        )
         names = self.parser_registry.names()
         multi_parser = len(names) > 1
         target_names: List[str] = []
@@ -3387,9 +4184,13 @@ class TaskBatchRunner:
         if not target_names:
             self.task_source.nack_task(
                 record.task_id,
-                lease_token=record.lease_token,
-                error=f"No matching parser for parser_name={record.parser_name!r}",
-                permanent=True,
+                **self._ts_kwargs_with_epoch(
+                    "nack_task",
+                    rec_epoch,
+                    lease_token=record.lease_token,
+                    error=f"No matching parser for parser_name={record.parser_name!r}",
+                    permanent=True,
+                ),
             )
             return 0
 
@@ -3407,6 +4208,8 @@ class TaskBatchRunner:
             self._explicitly_updated_tasks.discard(record.task_id)
             self._explicitly_batch_updated_tasks.discard(record.task_id)
             self._task_failure_keys[record.task_id] = task_stable_key
+            if rec_epoch is not None:
+                self._task_epochs[record.task_id] = rec_epoch
             if user_id_str is not None:
                 self._task_id_aliases[user_id_str] = record.task_id
                 self._explicitly_updated_tasks.discard(user_id_str)
@@ -3584,9 +4387,13 @@ class TaskBatchRunner:
                 self._dispatch_failures.pop(task_stable_key, None)
             self.task_source.nack_task(
                 record.task_id,
-                lease_token=record.lease_token,
-                error=redacted,
-                permanent=permanent,
+                **self._ts_kwargs_with_epoch(
+                    "nack_task",
+                    rec_epoch,
+                    lease_token=record.lease_token,
+                    error=redacted,
+                    permanent=permanent,
+                ),
             )
             return 0
 
@@ -3629,8 +4436,12 @@ class TaskBatchRunner:
             if disp.status in (TaskDispatchStatus.STAGED, TaskDispatchStatus.PUBLISHING):
                 if disp.claim_token and not self.task_source.renew_task(
                     disp.task_id,
-                    lease_token=disp.claim_token,
-                    lease_seconds=self._task_lease_seconds,
+                    **self._ts_kwargs_with_epoch(
+                        "renew_task",
+                        self._resolve_task_epoch(disp.task_id),
+                        lease_token=disp.claim_token,
+                        lease_seconds=self._task_lease_seconds,
+                    ),
                 ):
                     self.dispatch_store.abort_dispatch(
                         disp.dispatch_id,
@@ -3668,6 +4479,40 @@ class TaskBatchRunner:
                 self._on_request_finished(req_id, "succeeded")
                 resolved += 1
             elif q_state is None:
+                parent_id = self.dispatch_store.get_node_parent(
+                    self.context.run_id, req_id
+                )
+                if parent_id:
+                    parent_owner = self.dispatch_store.get_node_owner(
+                        self.context.run_id, parent_id
+                    )
+                    if (
+                        parent_owner is not None
+                        and parent_owner[2] == TreeNodeStatus.PENDING.value
+                    ):
+                        # Parent is still active or retrying; child may be mid-enqueue
+                        # or awaiting parent retry after a pre-write transport error.
+                        continue
+                    if (
+                        parent_owner is not None
+                        and parent_owner[2] == TreeNodeStatus.SUCCEEDED.value
+                    ):
+                        if not q.has_child_progress(parent_id, req_id):
+                            # Un-enqueued reservation left by a stale/interrupted worker;
+                            # prune cleanly rather than falsely failing the task.
+                            decision = self.dispatch_store.force_abort_pending_child(
+                                self.context.run_id, req_id
+                            )
+                            with self._track_lock:
+                                tid = self._req_to_task.pop(req_id, None)
+                                if tid is not None:
+                                    pending = self._task_pending_reqs.get(tid)
+                                    if pending is not None:
+                                        pending.discard(req_id)
+                            if decision.action != "none":
+                                self._apply_completion_decision(decision)
+                            resolved += 1
+                            continue
                 self._on_request_finished(
                     req_id, "dead", "Tracked request missing from queue backend"
                 )
@@ -3677,10 +4522,8 @@ class TaskBatchRunner:
     def _task_lease_renewer_loop(self) -> None:
         while not self._bg_stop_event.wait(self._task_renew_interval_seconds):
             try:
-                to_renew = list(
-                    self.dispatch_store.list_active_dispatches(self.context.run_id)
-                ) + list(
-                    self.dispatch_store.list_unsettled_dispatches(self.context.run_id)
+                to_renew = self.dispatch_store.list_dispatches_for_lease_renewal(
+                    self.context.run_id
                 )
                 for disp in to_renew:
                     if self._bg_stop_event.is_set():
@@ -3689,8 +4532,12 @@ class TaskBatchRunner:
                         continue
                     ok = self.task_source.renew_task(
                         disp.task_id,
-                        lease_token=disp.claim_token,
-                        lease_seconds=self._task_lease_seconds,
+                        **self._ts_kwargs_with_epoch(
+                            "renew_task",
+                            self._resolve_task_epoch(disp.task_id),
+                            lease_token=disp.claim_token,
+                            lease_seconds=self._task_lease_seconds,
+                        ),
                     )
                     if not ok:
                         if disp.status.is_active:
@@ -3718,29 +4565,47 @@ class TaskBatchRunner:
         while not self._bg_stop_event.wait(self._task_reap_interval_seconds):
             try:
                 self.task_source.reap_expired_tasks()
-                if self.dispatch_store.list_unsettled_dispatches(self.context.run_id):
+                if self.dispatch_store.count_unsettled_dispatches(self.context.run_id) > 0:
                     self.recover_unfinished_dispatches()
+                if self._dispatch_retention_seconds is not None:
+                    self.dispatch_store.purge_settled_dispatches(
+                        max_age_seconds=self._dispatch_retention_seconds,
+                        run_id=self.context.run_id,
+                    )
             except Exception as exc:
                 log.warning("TaskSourceReaper transient error: %s", redact_exception(exc))
 
     def _workers_all_idle(self) -> bool:
-        workers = self.executor._workers
-        return bool(workers) and all(w.is_idle for w in workers)
+        return self.executor.is_idle()
 
     def _run_single_cycle(
         self, batch: Optional[BatchInfo], *, batch_reset_done: bool = False
     ) -> None:
+        if batch is not None and batch.opening_stage != BatchOpeningStage.READY.value:
+            raise RuntimeError(
+                f"Refusing to dispatch batch_id={batch.batch_id!r} while "
+                f"opening_stage={batch.opening_stage!r} != {BatchOpeningStage.READY.value!r}"
+            )
         batch_id = batch.batch_id if batch is not None else None
+        batch_epoch = (
+            int(batch.batch_epoch)
+            if batch is not None and int(batch.batch_epoch) > 0
+            else None
+        )
         self._active_batch_id = batch_id
+        self._active_batch_epoch = batch_epoch
         with self._track_lock:
             self._explicitly_updated_tasks.clear()
             self._explicitly_batch_updated_tasks.clear()
             self._task_id_aliases.clear()
             self._task_failure_keys.clear()
+            self._task_epochs.clear()
         if batch is not None:
             self._bind_parsers_v2_state(batch.batch_date)
             if batch.is_new and not batch_reset_done:
-                self.task_source.reset_for_new_batch()
+                self.task_source.reset_for_new_batch(
+                    **self._ts_kwargs_with_epoch("reset_for_new_batch", batch_epoch)
+                )
 
         # Resume any unfinished STAGED/PUBLISHING dispatches or unsettled tail ACK/NACKs
         self.recover_unfinished_dispatches()
@@ -3755,10 +4620,14 @@ class TaskBatchRunner:
             if stats.active < self._min_task_count:
                 attempted_claim = True
                 claimed = self.task_source.claim_tasks(
-                    limit=self._task_limit,
-                    batch_id=batch_id,
-                    owner_id=self._owner_id,
-                    lease_seconds=self._task_lease_seconds,
+                    **self._ts_kwargs_with_epoch(
+                        "claim_tasks",
+                        batch_epoch,
+                        limit=self._task_limit,
+                        batch_id=batch_id,
+                        owner_id=self._owner_id,
+                        lease_seconds=self._task_lease_seconds,
+                    )
                 )
                 if claimed:
                     self.tasks_claimed += len(claimed)
@@ -3766,7 +4635,9 @@ class TaskBatchRunner:
                         self._dispatch_task_record(rec, batch_id=batch_id)
 
             if batch is not None and self.batch_coordinator is not None:
-                tc = self.task_source.task_counts()
+                tc = self.task_source.task_counts(
+                    **self._ts_kwargs_with_epoch("task_counts", batch_epoch)
+                )
                 self.batch_coordinator.update_progress(
                     batch.batch_id,
                     total_count=tc.get("total", 0),
@@ -3777,8 +4648,7 @@ class TaskBatchRunner:
             if attempted_claim and not claimed:
                 stats_after = self.context.queue.stats()
                 if stats_after.active == 0 and self._workers_all_idle():
-                    if self.dispatch_store.list_pending_nodes(self.context.run_id):
-                        self._reconcile_orphaned_tracked_requests()
+                    self._reconcile_orphaned_tracked_requests()
                 active_dispatches = self.dispatch_store.count_active_dispatches(
                     self.context.run_id
                 )
@@ -3787,10 +4657,14 @@ class TaskBatchRunner:
                     and active_dispatches == 0
                     and self._workers_all_idle()
                 ):
-                    tc_check = self.task_source.task_counts()
+                    tc_check = self.task_source.task_counts(
+                        **self._ts_kwargs_with_epoch("task_counts", batch_epoch)
+                    )
                     if int(tc_check.get("doing", 0)) > 0:
                         self.task_source.reap_expired_tasks()
-                        tc_check = self.task_source.task_counts()
+                        tc_check = self.task_source.task_counts(
+                            **self._ts_kwargs_with_epoch("task_counts", batch_epoch)
+                        )
                     if (
                         int(tc_check.get("todo", 0)) == 0
                         and int(tc_check.get("doing", 0)) == 0
@@ -3803,27 +4677,32 @@ class TaskBatchRunner:
             self._stop_event.wait(self._check_task_interval)
 
         if batch is not None and self.batch_coordinator is not None and not self._stop_event.is_set():
-            tc = self.task_source.task_counts()
-            self.batch_coordinator.close_batch(
+            tc = self.task_source.task_counts(
+                **self._ts_kwargs_with_epoch("task_counts", batch_epoch)
+            )
+            closed = self.batch_coordinator.close_batch(
                 batch.batch_id,
                 total_count=tc.get("total", 0),
                 done_count=tc.get("done", 0),
                 fail_count=tc.get("failed", 0),
             )
-            self.completed_batches.append(
-                BatchInfo(
-                    batch_id=batch.batch_id,
-                    batch_date=batch.batch_date,
-                    started_at=batch.started_at,
-                    interval_seconds=batch.interval_seconds,
-                    is_done=True,
-                    is_new=False,
-                    total_count=tc.get("total", 0),
-                    done_count=tc.get("done", 0),
-                    fail_count=tc.get("failed", 0),
+            if closed:
+                self.completed_batches.append(
+                    BatchInfo(
+                        batch_id=batch.batch_id,
+                        batch_date=batch.batch_date,
+                        started_at=batch.started_at,
+                        interval_seconds=batch.interval_seconds,
+                        is_done=True,
+                        is_new=False,
+                        total_count=tc.get("total", 0),
+                        done_count=tc.get("done", 0),
+                        fail_count=tc.get("failed", 0),
+                        batch_epoch=batch.batch_epoch,
+                        opening_stage=batch.opening_stage,
+                    )
                 )
-            )
-            self.batches_run += 1
+                self.batches_run += 1
 
     def _close_owned_dispatch_store(self) -> None:
         if self._owns_dispatch_store:
@@ -3866,11 +4745,7 @@ class TaskBatchRunner:
         try:
             handle = self.executor.start_run(seed=False)
             # Wait briefly until executor workers are up (or failed during start_callback)
-            deadline = time.monotonic() + 5.0
-            while not self.executor._workers and handle.is_alive() and time.monotonic() < deadline:
-                if self.executor.error is not None:
-                    break
-                time.sleep(0.01)
+            self.executor.wait_started(timeout=5.0)
 
             self._task_renewer_thread = threading.Thread(
                 target=self._task_lease_renewer_loop,

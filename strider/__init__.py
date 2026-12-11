@@ -20,6 +20,7 @@ __all__ = [
     "WorkerParser",
     "TaskSource",
     "BatchCoordinator",
+    "BatchOpeningStage",
     "InMemoryTaskSource",
     "InMemoryBatchCoordinator",
     "PartitionedQueueBackend",
@@ -55,6 +56,9 @@ __all__ = [
     "SinkCommitResult",
     "SinkCommitUncertaintyError",
     "SinkInFlightTimeoutError",
+    "RunResult",
+    "RuntimeStats",
+    "RuntimeLifecycle",
     "UncertaintyRecord",
     "Request",
     "FingerprintPolicy",
@@ -85,9 +89,11 @@ from strider.core.events import (
     event_handler,
 )
 from strider.core.exceptions import MigrationError, RequestExecutionError
+from strider.core.runtime import RunResult, RuntimeLifecycle, RuntimeStats
 from strider.core.serialization import callback, download_midware
 from strider.core.task_runtime import (
     BatchCoordinator,
+    BatchOpeningStage,
     InMemoryBatchCoordinator,
     InMemoryTaskSource,
     TaskSource,

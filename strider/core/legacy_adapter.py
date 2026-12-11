@@ -155,6 +155,7 @@ def _merged_setting_dict(
         "ITEM_PIPELINES": tuple(_get("ITEM_PIPELINES", ()) or ()),
         "ITEM_UPLOAD_BATCH_MAX_SIZE": int(_get("ITEM_UPLOAD_BATCH_MAX_SIZE", 1000)),
         "ITEM_FILTER_ENABLE": bool(_get("ITEM_FILTER_ENABLE", False)),
+        "REQUEST_FILTER_ENABLE": bool(_get("REQUEST_FILTER_ENABLE", False)),
         "REDIS_KEY": _get("REDIS_KEY", ""),
         "REDISDB_IP_PORTS": _get("REDISDB_IP_PORTS", None),
         "REDISDB_DB": int(_get("REDISDB_DB", 0) or 0),
@@ -202,6 +203,7 @@ def build_runtime_config_from_spider(
     allow_in_memory_item_dedup: bool = False,
     item_dedup_backend: str = "auto",
     item_dedup_ttl_seconds: Optional[float] = 86400.0 * 7,
+    enable_request_filter: Optional[bool] = None,
 ) -> RuntimeConfig:
     """
     Build an isolated, immutable RuntimeConfig from a legacy Spider/AirSpider class
@@ -232,6 +234,11 @@ def build_runtime_config_from_spider(
             thread_count if thread_count is not None else merged["SPIDER_THREAD_COUNT"]
         ),
         keep_alive=bool(keep_alive if keep_alive is not None else merged["KEEP_ALIVE"]),
+        enable_request_filter=bool(
+            enable_request_filter
+            if enable_request_filter is not None
+            else merged["REQUEST_FILTER_ENABLE"]
+        ),
         grace_period_seconds=float(grace_period_seconds),
         redis=RedisConfig(
             host=redis_host,
@@ -246,19 +253,12 @@ def build_runtime_config_from_spider(
             username=merged["MYSQL_USER_NAME"],
             password=merged["MYSQL_USER_PASS"],
         ),
-        transport=TransportConfig(
+        transport=TransportConfig.from_curl_cffi_dict(
+            curl_cfg,
             downloader=merged["DOWNLOADER"],
             session_downloader=merged["SESSION_DOWNLOADER"],
             use_session=merged["USE_SESSION"],
-            impersonate=curl_cfg.get("impersonate"),
-            verify=curl_cfg.get("verify", True),
-            trust_env=bool(curl_cfg.get("trust_env", False)),
-            default_headers=bool(curl_cfg.get("default_headers", True)),
             timeout=merged["REQUEST_TIMEOUT"],
-            max_sessions=int(curl_cfg.get("max_sessions", 64)),
-            allow_floating_impersonate=bool(
-                curl_cfg.get("allow_floating_impersonate", False)
-            ),
             random_headers=merged["RANDOM_HEADERS"],
             user_agent_type=merged["USER_AGENT_TYPE"],
             default_useragent=merged["DEFAULT_USERAGENT"],
@@ -583,6 +583,10 @@ class LegacySpiderAdapter:
     @property
     def status(self) -> str:
         return self.executor.status
+
+    @property
+    def result(self):
+        return self.executor.result
 
     def start(self, *, seed: bool = True):
         self._handle = self.executor.start_run(seed=seed)
