@@ -13,15 +13,23 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any, Collection, Dict, FrozenSet, Optional, Set
+from typing import Any, Collection, Dict, FrozenSet, Optional, Set, Tuple
 import uuid
 
 from strider.control.execution import (
     ExecutionBackend,
+    ExecutionProbeResult,
+    ExecutionState,
     LocalProcessExecutionBackend,
     SpawnedExecution,
 )
-from strider.control.models import RunCommand, RunRecord, RunStatus
+from strider.control.models import (
+    ActivationStage,
+    CommandStatus,
+    RunCommand,
+    RunRecord,
+    RunStatus,
+)
 from strider.control.process_identity import (
     pid_is_alive,
     verify_worker_process,
@@ -325,9 +333,27 @@ class WorkerSupervisor:
             self._try_mark_unowned_stopped(cmd.run_id)
             return True
 
+        if (
+            cmd.expected_owner_epoch is not None
+            and int(record.owner_epoch or 0) != int(cmd.expected_owner_epoch)
+        ):
+            log.info(
+                "Supervisor %s skipping stale epoch-fenced start for run_id=%s "
+                "(expected_epoch=%s actual_epoch=%s)",
+                self.supervisor_id,
+                cmd.run_id,
+                cmd.expected_owner_epoch,
+                record.owner_epoch,
+            )
+            return True
+
         allow_expired_takeover = False
         if record.status == RunStatus.RUNNING:
-            if record.pid is not None or record.execution_ref is not None:
+            if (
+                record.activation_stage == ActivationStage.ACTIVATED.value
+                or record.pid is not None
+                or record.execution_ref is not None
+            ):
                 # Worker was already activated; skip duplicate start
                 return True
             _, lease_active = self.store.check_owner_lease_active(cmd.run_id)
@@ -374,13 +400,16 @@ class WorkerSupervisor:
             expected_statuses=(RunStatus.QUEUED,),
             allow_expired_takeover=allow_expired_takeover,
             execution_backend=self.execution_backend.backend_name,
+            expected_owner_epoch=cmd.expected_owner_epoch,
         )
         if not claimed or claimed_record is None:
             if claimed_record is not None:
                 if claimed_record.status == RunStatus.STOPPING:
                     self._try_mark_unowned_stopped(cmd.run_id)
                 elif (
-                    claimed_record.status == RunStatus.RUNNING
+                    cmd.expected_owner_epoch is None
+                    and claimed_record.status == RunStatus.RUNNING
+                    and claimed_record.activation_stage != ActivationStage.ACTIVATED.value
                     and claimed_record.pid is None
                     and claimed_record.execution_ref is None
                 ):
@@ -762,59 +791,327 @@ class WorkerSupervisor:
                 self._terminate_process(proc, run_id)
             self._cleanup_temp_dir(meta.get("temp_dir"))
 
-    def reconcile_runs(self, limit: int = 200) -> int:
+    def _reconcile_queued_runs(self, *, page_size: int, max_pages: int) -> int:
         """
-        Reconcile RUNNING/STOPPING runs whose owner lease expired per authoritative
-        RunStore server time:
-        - Honors Worker terminal receipts so clean completions recover accurately.
-        - Uses `execution_backend.probe()` / `terminate()` for remote-capable backends
-          (Docker / Kubernetes Job / Host Agent).
-        - When a remote host is lost without a valid receipt or verified remote kill,
-          marks `termination_unverified=True` honestly rather than claiming the remote OS
-          process is provably dead.
+        Recover QUEUED runs whose start command was never published (process crash between
+        create_run_record and publish) and fail QUEUED runs whose start command already
+        landed in the Command DLQ (freeing active quota).
         """
         reconciled = 0
+        offset = 0
+        seen_ids: Set[str] = set()
+        for _ in range(max_pages):
+            page = self.store.list_queued_runs_oldest(limit=page_size, offset=offset)
+            if not page:
+                break
+            removed_on_page = 0
+            new_on_page = 0
+            for rec in page:
+                if rec.run_id in seen_ids:
+                    continue
+                seen_ids.add(rec.run_id)
+                new_on_page += 1
+                if rec.status != RunStatus.QUEUED:
+                    continue
+                start_cmd_id = f"cmd_start_{rec.run_id}"
+                cmd_status = self.command_queue.get_command_status(start_cmd_id)
+                if cmd_status is None:
+                    # Re-check current status before idempotent republish
+                    fresh = self.store.get(rec.run_id)
+                    if fresh is None or fresh.status != RunStatus.QUEUED:
+                        removed_on_page += 1
+                        continue
+                    try:
+                        published = self.command_queue.publish(
+                            RunCommand(
+                                run_id=rec.run_id,
+                                action="start",
+                                command_id=start_cmd_id,
+                            )
+                        )
+                        if published:
+                            reconciled += 1
+                            log.warning(
+                                "Supervisor %s republished missing start command for QUEUED run_id=%s",
+                                self.supervisor_id,
+                                rec.run_id,
+                            )
+                    except Exception as exc:
+                        log.warning(
+                            "Supervisor %s failed republishing start command for run_id=%s: %s",
+                            self.supervisor_id,
+                            rec.run_id,
+                            redact_exception(exc),
+                        )
+                elif cmd_status == CommandStatus.DEAD:
+                    now_ts = self.store.server_time()
+
+                    def _fail_dead_queued(r: RunRecord) -> None:
+                        r.status = RunStatus.FAILED
+                        r.error = "Start command dead-lettered before execution"
+                        r.finished_at = now_ts
+
+                    _, changed = self.store.transition(
+                        rec.run_id,
+                        expected_statuses=(RunStatus.QUEUED,),
+                        updater=_fail_dead_queued,
+                    )
+                    if changed:
+                        reconciled += 1
+                        removed_on_page += 1
+            if len(page) < page_size or new_on_page == 0:
+                break
+            offset += max(0, len(page) - removed_on_page)
+        return reconciled
+
+    def _reconcile_unactivated_claimed_run(self, rec: RunRecord) -> Tuple[bool, bool]:
+        """
+        Handle an expired RUNNING run whose worker was never activated
+        (`activation_stage == 'claimed'`, `pid is None`, `execution_ref is None`).
+        Returns `(did_action, removed_from_expired_index)`:
+        - Preserves the run for takeover when a retryable start command is still pending/claimed/delayed.
+        - Republishes an `owner_epoch`-fenced takeover command if the original start command is absent/acked.
+        - Fails the run only when its start command has permanently dead-lettered.
+        """
+        cur_epoch = int(rec.owner_epoch or 0)
+        base_cmd_id = f"cmd_start_{rec.run_id}"
+        takeover_cmd_id = f"cmd_start_{rec.run_id}_e{cur_epoch}"
+
+        base_status = self.command_queue.get_command_status(base_cmd_id)
+        takeover_status = self.command_queue.get_command_status(takeover_cmd_id)
+
+        live_statuses = (
+            CommandStatus.PENDING,
+            CommandStatus.CLAIMED,
+            CommandStatus.DELAYED,
+        )
+        if base_status in live_statuses or takeover_status in live_statuses:
+            return False, False
+
+        if base_status == CommandStatus.DEAD or takeover_status == CommandStatus.DEAD:
+            changed = self._apply_reconciled_terminal(
+                rec,
+                orphan_reason="Start command dead-lettered before worker activation",
+                termination_unverified=False,
+            )
+            return changed, changed
+
+        # Original command missing or prematurely acked while run stayed unactivated ->
+        # verify owner_epoch still matches before publishing an epoch-fenced takeover start command.
+        fresh = self.store.get(rec.run_id)
+        if (
+            fresh is None
+            or fresh.status != RunStatus.RUNNING
+            or int(fresh.owner_epoch or 0) != cur_epoch
+            or fresh.activation_stage == ActivationStage.ACTIVATED.value
+            or fresh.pid is not None
+            or fresh.execution_ref is not None
+        ):
+            return False, False
+        _, lease_active = self.store.check_owner_lease_active(rec.run_id)
+        if lease_active:
+            return False, False
+        try:
+            published = self.command_queue.publish(
+                RunCommand(
+                    run_id=rec.run_id,
+                    action="start",
+                    command_id=takeover_cmd_id,
+                    expected_owner_epoch=cur_epoch,
+                )
+            )
+            if published:
+                log.warning(
+                    "Supervisor %s republished epoch-fenced takeover start for unactivated run_id=%s (owner_epoch=%s)",
+                    self.supervisor_id,
+                    rec.run_id,
+                    cur_epoch,
+                )
+                return True, False
+        except Exception as exc:
+            log.warning(
+                "Supervisor %s failed republishing takeover start for run_id=%s: %s",
+                self.supervisor_id,
+                rec.run_id,
+                redact_exception(exc),
+            )
+        return False, False
+
+    def reconcile_runs(self, limit: int = 200, *, max_pages: int = 10) -> int:
+        """
+        Reconcile active runs using lease-expiry and queued-time paginated indexes:
+        - Recovers QUEUED runs whose start command was lost before publish (or dead-lettered).
+        - Scans expired RUNNING/STOPPING runs ordered by earliest `owner_lease_expires_at`
+          across pages so older expired runs are never starved behind newer active runs.
+        - Preserves pre-activation `CLAIMED` runs for epoch-fenced takeover instead of
+          prematurely marking them FAILED on same-host restarts.
+        - Honors Worker terminal receipts and remote-capable execution backends cleanly.
+        """
+        page_size = max(1, int(limit))
+        eff_max_pages = max(1, int(max_pages))
+        reconciled = self._reconcile_queued_runs(
+            page_size=page_size, max_pages=eff_max_pages
+        )
+
         server_now = self.store.server_time()
         with self._lock:
             local_ids = set(self._executions.keys()) | set(self._processes.keys())
 
-        candidates = list(
-            self.store.list_runs(limit=limit, status=RunStatus.RUNNING)
-        ) + list(self.store.list_runs(limit=limit, status=RunStatus.STOPPING))
-
-        for rec in candidates:
-            if rec.run_id in local_ids:
-                continue
-            if rec.status not in (RunStatus.RUNNING, RunStatus.STOPPING):
-                continue
-            lease_expired = (
-                rec.owner_lease_expires_at is None
-                or float(rec.owner_lease_expires_at) <= server_now
+        offset = 0
+        seen_ids: Set[str] = set()
+        for _ in range(eff_max_pages):
+            page = self.store.list_expired_active_runs(
+                now=server_now, limit=page_size, offset=offset
             )
-            if not lease_expired:
-                continue
+            if not page:
+                break
+            removed_on_page = 0
+            new_on_page = 0
+            for rec in page:
+                if rec.run_id in seen_ids:
+                    continue
+                seen_ids.add(rec.run_id)
+                new_on_page += 1
+                if rec.run_id in local_ids:
+                    continue
+                if rec.status not in (RunStatus.RUNNING, RunStatus.STOPPING):
+                    continue
+                lease_expired = (
+                    rec.owner_lease_expires_at is None
+                    or float(rec.owner_lease_expires_at) <= server_now
+                )
+                if not lease_expired:
+                    continue
 
-            if rec.host_id != self.host_id:
                 has_valid_receipt = isinstance(rec.terminal_receipt, dict) and (
                     rec.terminal_receipt.get("owner_epoch") is None
                     or int(rec.terminal_receipt.get("owner_epoch", 0))
                     == int(rec.owner_epoch or 0)
                 )
-                if has_valid_receipt:
-                    if self._apply_reconciled_terminal(rec, termination_unverified=False):
-                        reconciled += 1
+                is_unactivated_claimed = (
+                    rec.activation_stage == ActivationStage.CLAIMED.value
+                    and rec.pid is None
+                    and rec.execution_ref is None
+                    and not has_valid_receipt
+                )
+                if is_unactivated_claimed:
+                    if rec.status == RunStatus.STOPPING:
+                        if self._apply_reconciled_terminal(
+                            rec, force_stopped=True, termination_unverified=False
+                        ):
+                            reconciled += 1
+                            removed_on_page += 1
+                    else:
+                        acted, removed = self._reconcile_unactivated_claimed_run(rec)
+                        if acted:
+                            reconciled += 1
+                        if removed:
+                            removed_on_page += 1
                     continue
 
-                lease_dead_past_grace = (
-                    rec.owner_lease_expires_at is None
-                    or (float(rec.owner_lease_expires_at) + self.remote_dead_grace_seconds)
-                    <= server_now
-                )
-                hb_dead_past_grace = (
-                    rec.worker_heartbeat_at is None
-                    or (float(rec.worker_heartbeat_at) + self.remote_dead_grace_seconds)
-                    <= server_now
-                )
+                if rec.host_id != self.host_id:
+                    if has_valid_receipt:
+                        if self._apply_reconciled_terminal(
+                            rec, termination_unverified=False
+                        ):
+                            reconciled += 1
+                            removed_on_page += 1
+                        continue
+
+                    lease_dead_past_grace = (
+                        rec.owner_lease_expires_at is None
+                        or (
+                            float(rec.owner_lease_expires_at)
+                            + self.remote_dead_grace_seconds
+                        )
+                        <= server_now
+                    )
+                    hb_dead_past_grace = (
+                        rec.worker_heartbeat_at is None
+                        or (
+                            float(rec.worker_heartbeat_at)
+                            + self.remote_dead_grace_seconds
+                        )
+                        <= server_now
+                    )
+
+                    if (
+                        self.execution_backend.supports_remote_termination
+                        and rec.execution_backend == self.execution_backend.backend_name
+                        and rec.execution_ref is not None
+                    ):
+                        probe_res = self.execution_backend.probe(rec)
+                        if not probe_res.alive and probe_res.verified:
+                            if self._apply_reconciled_terminal(
+                                rec,
+                                force_stopped=(rec.status == RunStatus.STOPPING),
+                                orphan_reason=f"Remote execution exited ({probe_res.reason})",
+                                termination_unverified=False,
+                                verified_exit_code=probe_res.exit_code,
+                            ):
+                                reconciled += 1
+                                removed_on_page += 1
+                            continue
+                        if rec.status == RunStatus.STOPPING or (
+                            lease_dead_past_grace and hb_dead_past_grace
+                        ):
+                            term_res = self.execution_backend.terminate(
+                                rec, grace_period_seconds=self.grace_period_seconds
+                            )
+                            if term_res.terminated and term_res.verified:
+                                if self._apply_reconciled_terminal(
+                                    rec,
+                                    force_stopped=(rec.status == RunStatus.STOPPING),
+                                    orphan_reason=f"Remote execution terminated ({term_res.reason})",
+                                    termination_unverified=False,
+                                ):
+                                    reconciled += 1
+                                    removed_on_page += 1
+                                continue
+                            if lease_dead_past_grace and hb_dead_past_grace:
+                                log.warning(
+                                    "Supervisor %s finalizing lost remote run_id=%s (host=%s, backend=%s) "
+                                    "with termination_unverified=True (%s); protected Sinks must rely on fencing tokens.",
+                                    self.supervisor_id,
+                                    rec.run_id,
+                                    rec.host_id,
+                                    rec.execution_backend,
+                                    term_res.reason,
+                                )
+                                if self._apply_reconciled_terminal(
+                                    rec,
+                                    orphan_reason=(
+                                        "Remote host owner lease and worker heartbeat expired; "
+                                        f"remote termination unverified ({term_res.reason})"
+                                    ),
+                                    require_remote_grace_seconds=self.remote_dead_grace_seconds,
+                                    termination_unverified=True,
+                                ):
+                                    reconciled += 1
+                                    removed_on_page += 1
+                        continue
+
+                    if lease_dead_past_grace and hb_dead_past_grace:
+                        log.warning(
+                            "Supervisor %s finalizing lost remote run_id=%s (host=%s) after remote_dead_grace_seconds=%.1f "
+                            "with termination_unverified=True (local_process backend cannot verify remote OS process exit).",
+                            self.supervisor_id,
+                            rec.run_id,
+                            rec.host_id,
+                            self.remote_dead_grace_seconds,
+                        )
+                        if self._apply_reconciled_terminal(
+                            rec,
+                            orphan_reason=(
+                                "Remote host owner lease and worker heartbeat expired "
+                                "(remote process termination unverified)"
+                            ),
+                            require_remote_grace_seconds=self.remote_dead_grace_seconds,
+                            termination_unverified=True,
+                        ):
+                            reconciled += 1
+                            removed_on_page += 1
+                    continue
 
                 if (
                     self.execution_backend.supports_remote_termination
@@ -826,136 +1123,77 @@ class WorkerSupervisor:
                         if self._apply_reconciled_terminal(
                             rec,
                             force_stopped=(rec.status == RunStatus.STOPPING),
-                            orphan_reason=f"Remote execution exited ({probe_res.reason})",
+                            orphan_reason=f"Execution exited ({probe_res.reason})",
                             termination_unverified=False,
                             verified_exit_code=probe_res.exit_code,
                         ):
                             reconciled += 1
-                        continue
-                    if rec.status == RunStatus.STOPPING or (
-                        lease_dead_past_grace and hb_dead_past_grace
-                    ):
+                            removed_on_page += 1
+                    elif rec.status == RunStatus.STOPPING:
                         term_res = self.execution_backend.terminate(
                             rec, grace_period_seconds=self.grace_period_seconds
                         )
                         if term_res.terminated and term_res.verified:
                             if self._apply_reconciled_terminal(
-                                rec,
-                                force_stopped=(rec.status == RunStatus.STOPPING),
-                                orphan_reason=f"Remote execution terminated ({term_res.reason})",
-                                termination_unverified=False,
+                                rec, force_stopped=True, termination_unverified=False
                             ):
                                 reconciled += 1
-                            continue
-                        if lease_dead_past_grace and hb_dead_past_grace:
-                            log.warning(
-                                "Supervisor %s finalizing lost remote run_id=%s (host=%s, backend=%s) "
-                                "with termination_unverified=True (%s); protected Sinks must rely on fencing tokens.",
-                                self.supervisor_id,
-                                rec.run_id,
-                                rec.host_id,
-                                rec.execution_backend,
-                                term_res.reason,
-                            )
-                            if self._apply_reconciled_terminal(
-                                rec,
-                                orphan_reason=(
-                                    "Remote host owner lease and worker heartbeat expired; "
-                                    f"remote termination unverified ({term_res.reason})"
-                                ),
-                                require_remote_grace_seconds=self.remote_dead_grace_seconds,
-                                termination_unverified=True,
-                            ):
-                                reconciled += 1
+                                removed_on_page += 1
                     continue
 
-                if lease_dead_past_grace and hb_dead_past_grace:
-                    log.warning(
-                        "Supervisor %s finalizing lost remote run_id=%s (host=%s) after remote_dead_grace_seconds=%.1f "
-                        "with termination_unverified=True (local_process backend cannot verify remote OS process exit).",
-                        self.supervisor_id,
-                        rec.run_id,
-                        rec.host_id,
-                        self.remote_dead_grace_seconds,
+                if rec.pid is None:
+                    alive, reason = False, "no_pid"
+                else:
+                    alive, reason = verify_worker_process(
+                        rec.pid,
+                        expected_birth_time=rec.process_birth_time,
+                        expected_run_id=rec.run_id,
                     )
-                    if self._apply_reconciled_terminal(
-                        rec,
-                        orphan_reason=(
-                            "Remote host owner lease and worker heartbeat expired "
-                            "(remote process termination unverified)"
-                        ),
-                        require_remote_grace_seconds=self.remote_dead_grace_seconds,
-                        termination_unverified=True,
-                    ):
-                        reconciled += 1
-                continue
 
-            if (
-                self.execution_backend.supports_remote_termination
-                and rec.execution_backend == self.execution_backend.backend_name
-                and rec.execution_ref is not None
-            ):
-                probe_res = self.execution_backend.probe(rec)
-                if not probe_res.alive and probe_res.verified:
-                    if self._apply_reconciled_terminal(
-                        rec,
-                        force_stopped=(rec.status == RunStatus.STOPPING),
-                        orphan_reason=f"Execution exited ({probe_res.reason})",
-                        termination_unverified=False,
-                        verified_exit_code=probe_res.exit_code,
-                    ):
+                if not alive:
+                    if reason == "identity_unavailable":
+                        log.warning(
+                            "Reconcile cannot verify OS identity for live pid=%s run_id=%s; deferring",
+                            rec.pid,
+                            rec.run_id,
+                        )
+                        continue
+                    if reason in ("birth_time_mismatch", "cmdline_mismatch"):
+                        log.warning(
+                            "Reconcile detected PID reuse for run_id=%s pid=%s (%s); skipping kill",
+                            rec.run_id,
+                            rec.pid,
+                            reason,
+                        )
+                    if self._apply_reconciled_terminal(rec, termination_unverified=False):
                         reconciled += 1
-                elif rec.status == RunStatus.STOPPING:
-                    term_res = self.execution_backend.terminate(
-                        rec, grace_period_seconds=self.grace_period_seconds
-                    )
-                    if term_res.terminated and term_res.verified:
+                        removed_on_page += 1
+                elif rec.status == RunStatus.STOPPING and rec.pid is not None:
+                    if self._terminate_orphaned_pid(
+                        rec.pid,
+                        rec.run_id,
+                        expected_birth_time=rec.process_birth_time,
+                    ):
                         if self._apply_reconciled_terminal(
                             rec, force_stopped=True, termination_unverified=False
                         ):
                             reconciled += 1
-                continue
-
-            if rec.pid is None:
-                alive, reason = False, "no_pid"
-            else:
-                alive, reason = verify_worker_process(
-                    rec.pid,
-                    expected_birth_time=rec.process_birth_time,
-                    expected_run_id=rec.run_id,
-                )
-
-            if not alive:
-                if reason == "identity_unavailable":
-                    log.warning(
-                        "Reconcile cannot verify OS identity for live pid=%s run_id=%s; deferring",
-                        rec.pid,
-                        rec.run_id,
-                    )
-                    continue
-                if reason in ("birth_time_mismatch", "cmdline_mismatch"):
-                    log.warning(
-                        "Reconcile detected PID reuse for run_id=%s pid=%s (%s); skipping kill",
-                        rec.run_id,
-                        rec.pid,
-                        reason,
-                    )
-                if self._apply_reconciled_terminal(rec, termination_unverified=False):
-                    reconciled += 1
-            elif rec.status == RunStatus.STOPPING and rec.pid is not None:
-                if self._terminate_orphaned_pid(
-                    rec.pid,
-                    rec.run_id,
-                    expected_birth_time=rec.process_birth_time,
-                ):
-                    if self._apply_reconciled_terminal(
-                        rec, force_stopped=True, termination_unverified=False
-                    ):
-                        reconciled += 1
+                            removed_on_page += 1
+            if len(page) < page_size or new_on_page == 0:
+                break
+            offset += max(0, len(page) - removed_on_page)
         return reconciled
 
     def reap_finished(self) -> int:
-        finished: list[tuple[str, int, bool, Dict[str, Any], Optional[SpawnedExecution]]] = []
+        finished: list[
+            tuple[
+                str,
+                ExecutionProbeResult,
+                bool,
+                Dict[str, Any],
+                Optional[SpawnedExecution],
+            ]
+        ] = []
         with self._lock:
             exec_snapshot = list(self._executions.items())
             proc_only = [
@@ -965,14 +1203,14 @@ class WorkerSupervisor:
             ]
 
         for run_id, execution in exec_snapshot:
-            rc = self.execution_backend.poll_local(execution)
-            if rc is not None:
+            probe_res = self.execution_backend.poll_status(execution)
+            if probe_res is not None:
                 with self._lock:
                     self._executions.pop(run_id, None)
                     self._processes.pop(run_id, None)
                     was_stopped = self._stop_requested.pop(run_id, False)
                     meta = self._process_meta.pop(run_id, {})
-                finished.append((run_id, rc, was_stopped, meta, execution))
+                finished.append((run_id, probe_res, was_stopped, meta, execution))
 
         for run_id, proc in proc_only:
             rc = proc.poll()
@@ -981,9 +1219,18 @@ class WorkerSupervisor:
                     self._processes.pop(run_id, None)
                     was_stopped = self._stop_requested.pop(run_id, False)
                     meta = self._process_meta.pop(run_id, {})
-                finished.append((run_id, rc, was_stopped, meta, None))
+                probe_res = ExecutionProbeResult(
+                    alive=False,
+                    verified=True,
+                    exit_code=rc,
+                    reason="exited",
+                    state=(
+                        ExecutionState.SUCCEEDED if rc == 0 else ExecutionState.FAILED
+                    ),
+                )
+                finished.append((run_id, probe_res, was_stopped, meta, None))
 
-        for run_id, rc, was_stopped, meta, fin_exec in finished:
+        for run_id, probe_res, was_stopped, meta, fin_exec in finished:
             try:
                 owner_epoch = int(meta.get("owner_epoch", 0) or 0)
                 receipt_file = meta.get("receipt_file")
@@ -1003,13 +1250,30 @@ class WorkerSupervisor:
                     if (current is not None and isinstance(current.terminal_receipt, dict))
                     else None
                 )
-                receipt_stopped = (
-                    file_receipt is not None
-                    and file_receipt.get("status") == RunStatus.STOPPED.value
-                ) or (
-                    store_receipt is not None
-                    and store_receipt.get("status") == RunStatus.STOPPED.value
+
+                def _receipt_matches_epoch(rec_dict: Optional[Dict[str, Any]]) -> bool:
+                    if not isinstance(rec_dict, dict):
+                        return False
+                    r_epoch = rec_dict.get("owner_epoch")
+                    return r_epoch is None or int(r_epoch) == owner_epoch
+
+                valid_file_receipt = (
+                    file_receipt if _receipt_matches_epoch(file_receipt) else None
                 )
+                valid_store_receipt = (
+                    store_receipt if _receipt_matches_epoch(store_receipt) else None
+                )
+                active_receipt = (
+                    valid_file_receipt
+                    if valid_file_receipt is not None
+                    else valid_store_receipt
+                )
+                receipt_stopped = (
+                    active_receipt is not None
+                    and active_receipt.get("status") == RunStatus.STOPPED.value
+                )
+
+                final_rc: Optional[int] = probe_res.exit_code
                 if (
                     was_stopped
                     or (current is not None and current.status == RunStatus.STOPPING)
@@ -1017,19 +1281,58 @@ class WorkerSupervisor:
                 ):
                     final_status = RunStatus.STOPPED
                     final_error = None
-                elif rc == 0:
-                    final_status = RunStatus.SUCCEEDED
-                    final_error = None
+                    if (
+                        final_rc is None
+                        and active_receipt is not None
+                        and active_receipt.get("exit_code") is not None
+                    ):
+                        final_rc = int(active_receipt["exit_code"])
+                elif active_receipt is not None:
+                    raw_rec_status = active_receipt.get("status")
+                    try:
+                        parsed_status = RunStatus(raw_rec_status)
+                        final_status = (
+                            parsed_status
+                            if parsed_status.is_terminal
+                            else RunStatus.FAILED
+                        )
+                    except Exception:
+                        rec_rc = active_receipt.get("exit_code")
+                        final_status = (
+                            RunStatus.SUCCEEDED
+                            if rec_rc is not None and int(rec_rc) == 0
+                            else RunStatus.FAILED
+                        )
+                    if (
+                        final_rc is None
+                        and active_receipt.get("exit_code") is not None
+                    ):
+                        final_rc = int(active_receipt["exit_code"])
+                    final_error = (
+                        active_receipt.get("error")
+                        if final_status == RunStatus.FAILED
+                        else None
+                    )
+                    if final_status == RunStatus.FAILED and not final_error:
+                        final_error = (
+                            f"Worker exited with code {final_rc}"
+                            if final_rc is not None
+                            else f"Worker reported failed terminal receipt ({probe_res.reason})"
+                        )
+                elif final_rc is not None:
+                    if final_rc == 0:
+                        final_status = RunStatus.SUCCEEDED
+                        final_error = None
+                    else:
+                        final_status = RunStatus.FAILED
+                        final_error = f"Worker exited with code {final_rc}"
                 else:
+                    # Remote resource vanished (e.g. K8s 404, Docker container gone, HostAgent 404)
+                    # without an authoritative exit code or epoch-matched terminal receipt -> NEVER SUCCEEDED!
                     final_status = RunStatus.FAILED
                     final_error = (
-                        file_receipt.get("error")
-                        if file_receipt and file_receipt.get("error")
-                        else (
-                            store_receipt.get("error")
-                            if store_receipt and store_receipt.get("error")
-                            else f"Worker exited with code {rc}"
-                        )
+                        "Execution lost without exit code or terminal receipt "
+                        f"({probe_res.reason or probe_res.resolved_state.value})"
                     )
 
                 _, released = self.store.release_owner(
@@ -1037,7 +1340,7 @@ class WorkerSupervisor:
                     self.supervisor_id,
                     owner_epoch,
                     final_status=final_status,
-                    exit_code=rc,
+                    exit_code=final_rc,
                     error=final_error,
                 )
                 if (
@@ -1056,7 +1359,7 @@ class WorkerSupervisor:
                             or int(rec.owner_epoch or 0) != owner_epoch
                         ):
                             return
-                        rec.exit_code = rc
+                        rec.exit_code = final_rc
                         rec.finished_at = now
                         rec.owner_lease_expires_at = None
                         rec.status = final_status

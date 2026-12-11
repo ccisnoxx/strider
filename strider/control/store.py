@@ -23,6 +23,7 @@ from typing import Any, Callable, Collection, Dict, List, Optional, Set, Tuple
 import uuid
 
 from strider.control.models import (
+    ActivationStage,
     CommandQueueStats,
     CommandStatus,
     DeadCommandEntry,
@@ -105,6 +106,66 @@ class RunStore(ABC):
         runs = self.list_runs(limit=10000)
         return sum(1 for r in runs if r.status in _ACTIVE_STATUSES)
 
+    def list_expired_active_runs(
+        self,
+        *,
+        now: Optional[float] = None,
+        limit: int = 200,
+        offset: int = 0,
+    ) -> List[RunRecord]:
+        """
+        Return RUNNING/STOPPING runs whose owner_lease_expires_at is None or <= `now`,
+        ordered by earliest expiry first, supporting `(offset, limit)` pagination.
+        """
+        eff_now = self.server_time() if now is None else float(now)
+        eff_offset = max(0, int(offset))
+        eff_limit = max(0, int(limit))
+        if eff_limit == 0:
+            return []
+        candidates = list(
+            self.list_runs(limit=eff_offset + eff_limit + 256, status=RunStatus.RUNNING)
+        ) + list(
+            self.list_runs(limit=eff_offset + eff_limit + 256, status=RunStatus.STOPPING)
+        )
+        expired = [
+            rec
+            for rec in candidates
+            if rec.owner_lease_expires_at is None
+            or float(rec.owner_lease_expires_at) <= eff_now
+        ]
+        expired.sort(
+            key=lambda r: (
+                0.0 if r.owner_lease_expires_at is None else float(r.owner_lease_expires_at),
+                float(r.created_at or 0.0),
+                r.run_id,
+            )
+        )
+        return expired[eff_offset : eff_offset + eff_limit]
+
+    def list_queued_runs_oldest(
+        self,
+        *,
+        created_before: Optional[float] = None,
+        limit: int = 200,
+        offset: int = 0,
+    ) -> List[RunRecord]:
+        """
+        Return QUEUED runs ordered oldest-first by `created_at`, optionally bounded
+        to `created_at <= created_before`, supporting `(offset, limit)` pagination.
+        """
+        eff_offset = max(0, int(offset))
+        eff_limit = max(0, int(limit))
+        if eff_limit == 0:
+            return []
+        candidates = list(
+            self.list_runs(limit=eff_offset + eff_limit + 256, status=RunStatus.QUEUED)
+        )
+        if created_before is not None:
+            cutoff = float(created_before)
+            candidates = [r for r in candidates if float(r.created_at or 0.0) <= cutoff]
+        candidates.sort(key=lambda r: (float(r.created_at or 0.0), r.run_id))
+        return candidates[eff_offset : eff_offset + eff_limit]
+
     @abstractmethod
     def transition(
         self,
@@ -127,6 +188,7 @@ class RunStore(ABC):
         expected_statuses: Collection[RunStatus] = (RunStatus.QUEUED,),
         allow_expired_takeover: bool = False,
         execution_backend: Optional[str] = None,
+        expected_owner_epoch: Optional[int] = None,
     ) -> Tuple[Optional[RunRecord], bool]:
         now = self.server_time()
         ttl = max(0.1, float(owner_lease_seconds))
@@ -137,11 +199,17 @@ class RunStore(ABC):
         claimed_flag = [False]
 
         def _updater(rec: RunRecord):
+            if (
+                expected_owner_epoch is not None
+                and int(rec.owner_epoch or 0) != int(expected_owner_epoch)
+            ):
+                return False
             allowed = rec.status in exp_set
             if (
                 not allowed
                 and allow_expired_takeover
                 and rec.status == RunStatus.RUNNING
+                and rec.activation_stage != ActivationStage.ACTIVATED.value
                 and rec.pid is None
                 and rec.execution_ref is None
                 and (
@@ -157,6 +225,7 @@ class RunStore(ABC):
             rec.supervisor_id = supervisor_id
             rec.host_id = host_id
             rec.activation_token = activation_token
+            rec.activation_stage = ActivationStage.CLAIMED.value
             rec.pid = None
             rec.process_birth_time = None
             rec.process_started_at = None
@@ -204,6 +273,7 @@ class RunStore(ABC):
                 rec.process_birth_time = process_birth_time
                 rec.process_started_at = now
                 rec.owner_lease_expires_at = now + ttl
+                rec.activation_stage = ActivationStage.ACTIVATED.value
                 if execution_backend:
                     rec.execution_backend = str(execution_backend)
                 if execution_ref is not None:
@@ -314,6 +384,7 @@ class RunStore(ABC):
         status: RunStatus,
         exit_code: int,
         error: Optional[str] = None,
+        run_result: Optional[Dict[str, Any]] = None,
     ) -> Tuple[Optional[RunRecord], bool]:
         now = self.server_time()
         ok = [False]
@@ -324,13 +395,16 @@ class RunStore(ABC):
                 and int(rec.owner_epoch or 0) == int(owner_epoch)
             ):
                 rec.worker_heartbeat_at = now
-                rec.terminal_receipt = {
+                receipt_obj: Dict[str, Any] = {
                     "status": status.value if isinstance(status, RunStatus) else str(status),
                     "exit_code": int(exit_code),
                     "error": error,
                     "finished_at": now,
                     "owner_epoch": int(owner_epoch),
                 }
+                if isinstance(run_result, dict):
+                    receipt_obj["run_result"] = dict(run_result)
+                rec.terminal_receipt = receipt_obj
                 ok[0] = True
 
         rec, changed = self.transition(run_id, expected_statuses=None, updater=_updater)
@@ -524,6 +598,10 @@ class RunCommandQueue(ABC):
         """Return pending, delayed, inflight, and dead command counts."""
         return CommandQueueStats()
 
+    def get_command_status(self, command_id: str) -> Optional[CommandStatus]:
+        """Inspect command status (`PENDING`/`CLAIMED`/`DELAYED`/`ACKED`/`DEAD`), or None if absent."""
+        return None
+
 
 class InMemoryRunStore(RunStore):
     def __init__(self, *, clock: Callable[[], float] = time.time):
@@ -581,6 +659,69 @@ class InMemoryRunStore(RunStore):
         with self._lock:
             return sum(len(self._status_index[st]) for st in _ACTIVE_STATUSES)
 
+    def list_expired_active_runs(
+        self,
+        *,
+        now: Optional[float] = None,
+        limit: int = 200,
+        offset: int = 0,
+    ) -> List[RunRecord]:
+        eff_now = self.server_time() if now is None else float(now)
+        eff_offset = max(0, int(offset))
+        eff_limit = max(0, int(limit))
+        if eff_limit == 0:
+            return []
+        with self._lock:
+            expired: List[RunRecord] = []
+            for st in (RunStatus.RUNNING, RunStatus.STOPPING):
+                for rid in self._status_index.get(st, set()):
+                    rec = self._runs.get(rid)
+                    if rec is None:
+                        continue
+                    if (
+                        rec.owner_lease_expires_at is None
+                        or float(rec.owner_lease_expires_at) <= eff_now
+                    ):
+                        expired.append(rec)
+            expired.sort(
+                key=lambda r: (
+                    0.0
+                    if r.owner_lease_expires_at is None
+                    else float(r.owner_lease_expires_at),
+                    float(r.created_at or 0.0),
+                    r.run_id,
+                )
+            )
+            return [
+                self._clone(r) for r in expired[eff_offset : eff_offset + eff_limit]
+            ]
+
+    def list_queued_runs_oldest(
+        self,
+        *,
+        created_before: Optional[float] = None,
+        limit: int = 200,
+        offset: int = 0,
+    ) -> List[RunRecord]:
+        eff_offset = max(0, int(offset))
+        eff_limit = max(0, int(limit))
+        if eff_limit == 0:
+            return []
+        cutoff = None if created_before is None else float(created_before)
+        with self._lock:
+            queued: List[RunRecord] = []
+            for rid in self._status_index.get(RunStatus.QUEUED, set()):
+                rec = self._runs.get(rid)
+                if rec is None:
+                    continue
+                if cutoff is not None and float(rec.created_at or 0.0) > cutoff:
+                    continue
+                queued.append(rec)
+            queued.sort(key=lambda r: (float(r.created_at or 0.0), r.run_id))
+            return [
+                self._clone(r) for r in queued[eff_offset : eff_offset + eff_limit]
+            ]
+
     def list_runs(
         self,
         limit: int = 50,
@@ -636,6 +777,7 @@ class InMemoryRunStore(RunStore):
         expected_statuses: Collection[RunStatus] = (RunStatus.QUEUED,),
         allow_expired_takeover: bool = False,
         execution_backend: Optional[str] = None,
+        expected_owner_epoch: Optional[int] = None,
     ) -> Tuple[Optional[RunRecord], bool]:
         now = self.server_time()
         ttl = max(0.1, float(owner_lease_seconds))
@@ -644,11 +786,17 @@ class InMemoryRunStore(RunStore):
             if existing is None:
                 return None, False
             current = self._clone(existing)
+            if (
+                expected_owner_epoch is not None
+                and int(current.owner_epoch or 0) != int(expected_owner_epoch)
+            ):
+                return current, False
             allowed = current.status in expected_statuses
             if (
                 not allowed
                 and allow_expired_takeover
                 and current.status == RunStatus.RUNNING
+                and current.activation_stage != ActivationStage.ACTIVATED.value
                 and current.pid is None
                 and current.execution_ref is None
                 and (
@@ -664,6 +812,7 @@ class InMemoryRunStore(RunStore):
             current.supervisor_id = supervisor_id
             current.host_id = host_id
             current.activation_token = activation_token
+            current.activation_stage = ActivationStage.CLAIMED.value
             current.pid = None
             current.process_birth_time = None
             current.process_started_at = None
@@ -1019,6 +1168,22 @@ class InMemoryCommandQueue(RunCommandQueue):
                 dead=len(self._dead),
             )
 
+    def get_command_status(self, command_id: str) -> Optional[CommandStatus]:
+        now = float(self._clock())
+        with self._cond:
+            cmd = self._payloads.get(command_id)
+            if cmd is not None:
+                if command_id in self._dead:
+                    return CommandStatus.DEAD
+                if command_id in self._inflight:
+                    return CommandStatus.CLAIMED
+                if command_id in self._delayed:
+                    return CommandStatus.DELAYED
+                return cmd.status
+            if self._is_acked_locked(command_id, now):
+                return CommandStatus.ACKED
+            return None
+
 
 # ---------------------------------------------------------------------------
 # RedisRunStore Lua scripts (all keys share {namespace} hash tag)
@@ -1037,6 +1202,8 @@ local target_status_key = KEYS[6]
 local s_succeeded = KEYS[7]
 local s_failed = KEYS[8]
 local s_stopped = KEYS[9]
+local lease_exp_key = KEYS[10]
+local queued_key = KEYS[11]
 
 local run_id = ARGV[1]
 local record_json = ARGV[2]
@@ -1080,8 +1247,118 @@ if s_stopped and s_stopped ~= "" then
     redis.call("SREM", s_stopped, run_id)
 end
 redis.call("SADD", target_status_key, run_id)
+if rec.status == "queued" then
+    redis.call("ZADD", queued_key, created_at, run_id)
+    redis.call("ZREM", lease_exp_key, run_id)
+elseif rec.status == "running" or rec.status == "stopping" then
+    local exp = tonumber(rec.owner_lease_expires_at) or 0
+    redis.call("ZADD", lease_exp_key, exp, run_id)
+    redis.call("ZREM", queued_key, run_id)
+else
+    redis.call("ZREM", queued_key, run_id)
+    redis.call("ZREM", lease_exp_key, run_id)
+end
 if terminal_ttl > 0 and (rec.status == "succeeded" or rec.status == "failed" or rec.status == "stopped") then
     redis.call("PEXPIRE", run_key, math.max(1, math.ceil(terminal_ttl * 1000)))
+end
+return 1
+"""
+
+_RUN_CREATE_AND_PUBLISH_LUA = """
+if redis.replicate_commands then
+    pcall(redis.replicate_commands)
+end
+local run_key = KEYS[1]
+local created_key = KEYS[2]
+local s_queued = KEYS[3]
+local s_running = KEYS[4]
+local s_stopping = KEYS[5]
+local target_status_key = KEYS[6]
+local s_succeeded = KEYS[7]
+local s_failed = KEYS[8]
+local s_stopped = KEYS[9]
+local lease_exp_key = KEYS[10]
+local queued_key = KEYS[11]
+local cmd_ready_key = KEYS[12]
+local cmd_payload_key = KEYS[13]
+local cmd_meta_key = KEYS[14]
+local cmd_acked_key = KEYS[15]
+
+local run_id = ARGV[1]
+local record_json = ARGV[2]
+local max_active = tonumber(ARGV[3]) or -1
+local terminal_ttl = tonumber(ARGV[4]) or 0
+local command_id = ARGV[5]
+local cmd_payload_json = ARGV[6]
+local cmd_max_attempts = tonumber(ARGV[7]) or 5
+local cmd_acked_ttl = tonumber(ARGV[8]) or 3600
+
+if redis.call("EXISTS", run_key) == 1 then
+    return -2
+end
+
+if max_active >= 0 then
+    local active = tonumber(redis.call("SCARD", s_queued))
+        + tonumber(redis.call("SCARD", s_running))
+        + tonumber(redis.call("SCARD", s_stopping))
+    if active >= max_active then
+        return -1
+    end
+end
+
+local t = redis.call("TIME")
+local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
+local rec = cjson.decode(record_json)
+local created_at = tonumber(rec.created_at) or now
+if created_at <= 0 then
+    created_at = now
+    rec.created_at = now
+end
+
+redis.call("SET", run_key, cjson.encode(rec))
+redis.call("ZADD", created_key, created_at, run_id)
+redis.call("SREM", s_queued, run_id)
+redis.call("SREM", s_running, run_id)
+redis.call("SREM", s_stopping, run_id)
+redis.call("SREM", s_succeeded, run_id)
+redis.call("SREM", s_failed, run_id)
+redis.call("SREM", s_stopped, run_id)
+redis.call("SADD", target_status_key, run_id)
+if rec.status == "queued" then
+    redis.call("ZADD", queued_key, created_at, run_id)
+    redis.call("ZREM", lease_exp_key, run_id)
+elseif rec.status == "running" or rec.status == "stopping" then
+    local exp = tonumber(rec.owner_lease_expires_at) or 0
+    redis.call("ZADD", lease_exp_key, exp, run_id)
+    redis.call("ZREM", queued_key, run_id)
+else
+    redis.call("ZREM", queued_key, run_id)
+    redis.call("ZREM", lease_exp_key, run_id)
+end
+
+local should_pub = true
+if redis.call("HEXISTS", cmd_meta_key, command_id) == 1 then
+    should_pub = false
+else
+    local acked_at = redis.call("ZSCORE", cmd_acked_key, command_id)
+    if acked_at then
+        if cmd_acked_ttl <= 0 or (now - tonumber(acked_at)) < cmd_acked_ttl then
+            should_pub = false
+        else
+            redis.call("ZREM", cmd_acked_key, command_id)
+        end
+    end
+end
+if should_pub then
+    local meta_obj = {
+        status = "pending",
+        attempts = 0,
+        max_attempts = cmd_max_attempts,
+        last_error = cjson.null
+    }
+    redis.call("HSET", cmd_payload_key, command_id, cmd_payload_json)
+    redis.call("HSET", cmd_meta_key, command_id, cjson.encode(meta_obj))
+    redis.call("RPUSH", cmd_ready_key, command_id)
 end
 return 1
 """
@@ -1095,12 +1372,15 @@ local s_stopping = KEYS[5]
 local s_succeeded = KEYS[6]
 local s_failed = KEYS[7]
 local s_stopped = KEYS[8]
+local lease_exp_key = KEYS[9]
+local queued_key = KEYS[10]
 
 local run_id = ARGV[1]
 local record_json = ARGV[2]
 local created_at = tonumber(ARGV[3]) or 0
 local status_str = ARGV[4]
 local terminal_ttl = tonumber(ARGV[5]) or 0
+local lease_exp_score = tonumber(ARGV[6]) or 0
 
 local status_map = {
     queued = s_queued,
@@ -1121,6 +1401,16 @@ local target = status_map[status_str]
 if target then
     redis.call("SADD", target, run_id)
 end
+if status_str == "queued" then
+    redis.call("ZADD", queued_key, created_at, run_id)
+    redis.call("ZREM", lease_exp_key, run_id)
+elseif status_str == "running" or status_str == "stopping" then
+    redis.call("ZADD", lease_exp_key, lease_exp_score, run_id)
+    redis.call("ZREM", queued_key, run_id)
+else
+    redis.call("ZREM", queued_key, run_id)
+    redis.call("ZREM", lease_exp_key, run_id)
+end
 if terminal_ttl > 0 and (status_str == "succeeded" or status_str == "failed" or status_str == "stopped") then
     redis.call("PEXPIRE", run_key, math.max(1, math.ceil(terminal_ttl * 1000)))
 end
@@ -1135,6 +1425,8 @@ local run_key = KEYS[1]
 local s_queued = KEYS[2]
 local s_running = KEYS[3]
 local s_stopping = KEYS[4]
+local lease_exp_key = KEYS[5]
+local queued_key = KEYS[6]
 
 local run_id = ARGV[1]
 local supervisor_id = ARGV[2]
@@ -1144,6 +1436,7 @@ local activation_token = ARGV[5]
 local allowed_csv = ARGV[6] or "queued"
 local allow_expired_takeover = ARGV[7] == "1"
 local execution_backend = ARGV[8] or ""
+local expected_epoch_str = ARGV[9] or ""
 
 local raw = redis.call("GET", run_key)
 if not raw then
@@ -1153,6 +1446,10 @@ end
 local t = redis.call("TIME")
 local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
 local rec = cjson.decode(raw)
+
+if expected_epoch_str ~= "" and tonumber(rec.owner_epoch or 0) ~= tonumber(expected_epoch_str) then
+    return { "rejected", raw }
+end
 
 local allowed = false
 for st in string.gmatch(allowed_csv, "[^,]+") do
@@ -1165,8 +1462,9 @@ end
 if (not allowed) and allow_expired_takeover and rec.status == "running" then
     local has_pid = rec.pid ~= nil and rec.pid ~= cjson.null
     local has_ref = rec.execution_ref ~= nil and rec.execution_ref ~= cjson.null and rec.execution_ref ~= ""
+    local stage = rec.activation_stage or ""
     local exp = tonumber(rec.owner_lease_expires_at)
-    if (not has_pid) and (not has_ref) and ((not exp) or exp <= now) then
+    if (not has_pid) and (not has_ref) and stage ~= "activated" and ((not exp) or exp <= now) then
         allowed = true
     end
 end
@@ -1184,6 +1482,7 @@ if activation_token ~= "" then
 else
     rec.activation_token = cjson.null
 end
+rec.activation_stage = "claimed"
 rec.pid = cjson.null
 rec.process_birth_time = cjson.null
 rec.process_started_at = cjson.null
@@ -1197,13 +1496,16 @@ end
 if rec.started_at == nil or rec.started_at == cjson.null then
     rec.started_at = now
 end
-rec.owner_lease_expires_at = now + lease_seconds
+local new_exp = now + lease_seconds
+rec.owner_lease_expires_at = new_exp
 
 local encoded = cjson.encode(rec)
 redis.call("SET", run_key, encoded)
 redis.call("SREM", s_queued, run_id)
 redis.call("SREM", s_stopping, run_id)
 redis.call("SADD", s_running, run_id)
+redis.call("ZREM", queued_key, run_id)
+redis.call("ZADD", lease_exp_key, new_exp, run_id)
 return { "claimed", encoded }
 """
 
@@ -1212,6 +1514,7 @@ if redis.replicate_commands then
     pcall(redis.replicate_commands)
 end
 local run_key = KEYS[1]
+local lease_exp_key = KEYS[2]
 local supervisor_id = ARGV[1]
 local owner_epoch = tonumber(ARGV[2]) or 0
 local pid_str = ARGV[3] or ""
@@ -1220,6 +1523,7 @@ local activation_token = ARGV[5] or ""
 local lease_seconds = tonumber(ARGV[6]) or 30
 local execution_backend = ARGV[7] or ""
 local execution_ref = ARGV[8] or ""
+local run_id = ARGV[9] or ""
 
 local raw = redis.call("GET", run_key)
 if not raw then
@@ -1251,10 +1555,15 @@ end
 if execution_ref ~= "" then
     rec.execution_ref = execution_ref
 end
-rec.owner_lease_expires_at = now + lease_seconds
+rec.activation_stage = "activated"
+local new_exp = now + lease_seconds
+rec.owner_lease_expires_at = new_exp
 
 local encoded = cjson.encode(rec)
 redis.call("SET", run_key, encoded)
+if run_id ~= "" then
+    redis.call("ZADD", lease_exp_key, new_exp, run_id)
+end
 return { "confirmed", encoded }
 """
 
@@ -1263,9 +1572,11 @@ if redis.replicate_commands then
     pcall(redis.replicate_commands)
 end
 local run_key = KEYS[1]
+local lease_exp_key = KEYS[2]
 local supervisor_id = ARGV[1]
 local owner_epoch = tonumber(ARGV[2]) or 0
 local lease_seconds = tonumber(ARGV[3]) or 30
+local run_id = ARGV[4] or ""
 
 local raw = redis.call("GET", run_key)
 if not raw then
@@ -1280,10 +1591,14 @@ end
 
 local t = redis.call("TIME")
 local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
-rec.owner_lease_expires_at = now + lease_seconds
+local new_exp = now + lease_seconds
+rec.owner_lease_expires_at = new_exp
 
 local encoded = cjson.encode(rec)
 redis.call("SET", run_key, encoded)
+if run_id ~= "" then
+    redis.call("ZADD", lease_exp_key, new_exp, run_id)
+end
 return { "renewed", encoded }
 """
 
@@ -1298,6 +1613,8 @@ local s_stopping = KEYS[4]
 local s_succeeded = KEYS[5]
 local s_failed = KEYS[6]
 local s_stopped = KEYS[7]
+local lease_exp_key = KEYS[8]
+local queued_key = KEYS[9]
 
 local run_id = ARGV[1]
 local supervisor_id = ARGV[2]
@@ -1336,6 +1653,8 @@ redis.call("SET", run_key, encoded)
 redis.call("SREM", s_queued, run_id)
 redis.call("SREM", s_running, run_id)
 redis.call("SREM", s_stopping, run_id)
+redis.call("ZREM", lease_exp_key, run_id)
+redis.call("ZREM", queued_key, run_id)
 
 if final_status == "succeeded" then
     redis.call("SADD", s_succeeded, run_id)
@@ -1386,14 +1705,22 @@ if mode == "terminal" then
     local term_status = ARGV[4]
     local exit_code = tonumber(ARGV[5]) or 0
     local error_str = ARGV[6] or ""
+    local run_result_json = ARGV[7] or ""
     rec.worker_heartbeat_at = now
-    rec.terminal_receipt = {
+    local receipt_obj = {
         status = term_status,
         exit_code = exit_code,
         error = (error_str ~= "" and error_str or cjson.null),
         finished_at = now,
         owner_epoch = owner_epoch
     }
+    if run_result_json ~= "" then
+        local ok_rr, parsed_rr = pcall(cjson.decode, run_result_json)
+        if ok_rr and type(parsed_rr) == "table" then
+            receipt_obj.run_result = parsed_rr
+        end
+    end
+    rec.terminal_receipt = receipt_obj
     local encoded = cjson.encode(rec)
     local pttl = tonumber(redis.call("PTTL", run_key)) or -1
     redis.call("SET", run_key, encoded)
@@ -1434,6 +1761,8 @@ local s_stopping = KEYS[4]
 local s_succeeded = KEYS[5]
 local s_failed = KEYS[6]
 local s_stopped = KEYS[7]
+local lease_exp_key = KEYS[8]
+local queued_key = KEYS[9]
 
 local run_id = ARGV[1]
 local expected_epoch = tonumber(ARGV[2]) or 0
@@ -1552,6 +1881,8 @@ redis.call("SET", run_key, encoded)
 redis.call("SREM", s_queued, run_id)
 redis.call("SREM", s_running, run_id)
 redis.call("SREM", s_stopping, run_id)
+redis.call("ZREM", lease_exp_key, run_id)
+redis.call("ZREM", queued_key, run_id)
 
 if final_status == "succeeded" then
     redis.call("SADD", s_succeeded, run_id)
@@ -1575,6 +1906,8 @@ _RUN_TRANSITION_LUA = """
 local run_key = KEYS[1]
 local old_status_key = KEYS[2]
 local new_status_key = KEYS[3]
+local lease_exp_key = KEYS[4]
+local queued_key = KEYS[5]
 
 local run_id = ARGV[1]
 local expected_raw = ARGV[2]
@@ -1582,6 +1915,9 @@ local new_raw = ARGV[3]
 local status_changed = ARGV[4] == "1"
 local is_terminal = ARGV[5] == "1"
 local terminal_ttl = tonumber(ARGV[6]) or 0
+local new_status_str = ARGV[7] or ""
+local created_at = tonumber(ARGV[8]) or 0
+local lease_exp_score = tonumber(ARGV[9]) or 0
 
 local current = redis.call("GET", run_key)
 if not current then
@@ -1596,6 +1932,16 @@ redis.call("SET", run_key, new_raw)
 if status_changed then
     redis.call("SREM", old_status_key, run_id)
     redis.call("SADD", new_status_key, run_id)
+end
+if new_status_str == "queued" then
+    redis.call("ZADD", queued_key, created_at, run_id)
+    redis.call("ZREM", lease_exp_key, run_id)
+elseif new_status_str == "running" or new_status_str == "stopping" then
+    redis.call("ZADD", lease_exp_key, lease_exp_score, run_id)
+    redis.call("ZREM", queued_key, run_id)
+else
+    redis.call("ZREM", queued_key, run_id)
+    redis.call("ZREM", lease_exp_key, run_id)
 end
 if is_terminal and terminal_ttl > 0 then
     redis.call("PEXPIRE", run_key, math.max(1, math.ceil(terminal_ttl * 1000)))
@@ -1637,11 +1983,16 @@ class RedisRunStore(RunStore):
         )
         self._prefix = f"sc:{{{namespace}}}"
         self._created_key = f"{self._prefix}:runs:created"
+        self._lease_exp_key = f"{self._prefix}:runs:lease_exp"
+        self._queued_key = f"{self._prefix}:runs:queued"
         self._status_keys: Dict[RunStatus, str] = {
             st: f"{self._prefix}:runs:status:{st.value}" for st in _ALL_STATUSES
         }
 
         self._script_create = self._redis.register_script(_RUN_CREATE_LUA)
+        self._script_create_and_publish = self._redis.register_script(
+            _RUN_CREATE_AND_PUBLISH_LUA
+        )
         self._script_save = self._redis.register_script(_RUN_SAVE_LUA)
         self._script_claim_owner = self._redis.register_script(_RUN_CLAIM_OWNER_LUA)
         self._script_confirm_activation = self._redis.register_script(
@@ -1656,6 +2007,11 @@ class RedisRunStore(RunStore):
         )
         self._script_server_time = self._redis.register_script(_RUN_SERVER_TIME_LUA)
         self._script_transition = self._redis.register_script(_RUN_TRANSITION_LUA)
+
+    @property
+    def redis_client(self) -> Any:
+        """Public read-only accessor for the underlying Redis client."""
+        return self._redis
 
     @staticmethod
     def _encode_record(record: RunRecord) -> str:
@@ -1698,15 +2054,22 @@ class RedisRunStore(RunStore):
         return float(sec) + float(usec) / 1_000_000.0
 
     def save(self, record: RunRecord) -> None:
+        lease_score = (
+            float(record.owner_lease_expires_at)
+            if record.owner_lease_expires_at is not None
+            else 0.0
+        )
         self._script_save(
             keys=[self._run_key(record.run_id), self._created_key]
-            + self._all_status_key_list(),
+            + self._all_status_key_list()
+            + [self._lease_exp_key, self._queued_key],
             args=[
                 record.run_id,
                 self._encode_record(record),
                 float(record.created_at or 0.0),
                 record.status.value,
                 self._ttl_arg(),
+                lease_score,
             ],
         )
 
@@ -1729,12 +2092,70 @@ class RedisRunStore(RunStore):
                     self._status_keys[RunStatus.SUCCEEDED],
                     self._status_keys[RunStatus.FAILED],
                     self._status_keys[RunStatus.STOPPED],
+                    self._lease_exp_key,
+                    self._queued_key,
                 ],
                 args=[
                     record.run_id,
                     self._encode_record(record),
                     quota_arg,
                     self._ttl_arg(),
+                ],
+            )
+        )
+        if res == -2:
+            raise RunAlreadyExistsError(f"Run already exists: {record.run_id!r}")
+        if res == -1:
+            raise QuotaExceededError(
+                f"Active run quota exceeded (limit={max_active_runs})"
+            )
+
+    def create_run_and_publish_start(
+        self,
+        record: RunRecord,
+        start_cmd: RunCommand,
+        command_queue: "RedisCommandQueue",
+        *,
+        max_active_runs: Optional[int] = None,
+    ) -> None:
+        """Atomically enforce quota, create QUEUED RunRecord, and publish start command in one Lua script."""
+        if (
+            self._redis is not command_queue._redis
+            or self.namespace != command_queue.namespace
+        ):
+            raise ValueError(
+                "create_run_and_publish_start requires RedisRunStore and RedisCommandQueue "
+                "on the same Redis client and namespace hash slot"
+            )
+        quota_arg = -1 if max_active_runs is None else int(max_active_runs)
+        res = int(
+            self._script_create_and_publish(
+                keys=[
+                    self._run_key(record.run_id),
+                    self._created_key,
+                    self._status_keys[RunStatus.QUEUED],
+                    self._status_keys[RunStatus.RUNNING],
+                    self._status_keys[RunStatus.STOPPING],
+                    self._status_keys[record.status],
+                    self._status_keys[RunStatus.SUCCEEDED],
+                    self._status_keys[RunStatus.FAILED],
+                    self._status_keys[RunStatus.STOPPED],
+                    self._lease_exp_key,
+                    self._queued_key,
+                    command_queue._key,
+                    command_queue._payload_key,
+                    command_queue._meta_key,
+                    command_queue._acked_key,
+                ],
+                args=[
+                    record.run_id,
+                    self._encode_record(record),
+                    quota_arg,
+                    self._ttl_arg(),
+                    start_cmd.command_id,
+                    safe_dumps(start_cmd.to_dict()),
+                    max(1, int(start_cmd.max_attempts or 5)),
+                    command_queue._acked_ttl,
                 ],
             )
         )
@@ -1757,6 +2178,92 @@ class RedisRunStore(RunStore):
             pipe.scard(self._status_keys[st])
         counts = pipe.execute()
         return sum(int(c or 0) for c in counts)
+
+    def list_expired_active_runs(
+        self,
+        *,
+        now: Optional[float] = None,
+        limit: int = 200,
+        offset: int = 0,
+    ) -> List[RunRecord]:
+        eff_now = self.server_time() if now is None else float(now)
+        eff_offset = max(0, int(offset))
+        eff_limit = max(0, int(limit))
+        if eff_limit == 0:
+            return []
+        raw_ids = (
+            self._redis.zrangebyscore(
+                self._lease_exp_key,
+                "-inf",
+                eff_now,
+                start=eff_offset,
+                num=eff_limit,
+            )
+            or ()
+        )
+        if not raw_ids:
+            return []
+        id_list = [_decode_str(rid) for rid in raw_ids]
+        raw_vals = self._redis.mget([self._run_key(rid) for rid in id_list]) or []
+        records: List[RunRecord] = []
+        stale_ids: List[str] = []
+        for rid, raw in zip(id_list, raw_vals):
+            if not raw:
+                stale_ids.append(rid)
+                continue
+            rec = self._decode_record(raw)
+            if rec.status not in (RunStatus.RUNNING, RunStatus.STOPPING):
+                stale_ids.append(rid)
+                continue
+            if (
+                rec.owner_lease_expires_at is None
+                or float(rec.owner_lease_expires_at) <= eff_now
+            ):
+                records.append(rec)
+        if stale_ids:
+            self._redis.zrem(self._lease_exp_key, *stale_ids)
+        return records
+
+    def list_queued_runs_oldest(
+        self,
+        *,
+        created_before: Optional[float] = None,
+        limit: int = 200,
+        offset: int = 0,
+    ) -> List[RunRecord]:
+        eff_offset = max(0, int(offset))
+        eff_limit = max(0, int(limit))
+        if eff_limit == 0:
+            return []
+        max_score: Any = "+inf" if created_before is None else float(created_before)
+        raw_ids = (
+            self._redis.zrangebyscore(
+                self._queued_key,
+                "-inf",
+                max_score,
+                start=eff_offset,
+                num=eff_limit,
+            )
+            or ()
+        )
+        if not raw_ids:
+            return []
+        id_list = [_decode_str(rid) for rid in raw_ids]
+        raw_vals = self._redis.mget([self._run_key(rid) for rid in id_list]) or []
+        records: List[RunRecord] = []
+        stale_ids: List[str] = []
+        for rid, raw in zip(id_list, raw_vals):
+            if not raw:
+                stale_ids.append(rid)
+                continue
+            rec = self._decode_record(raw)
+            if rec.status != RunStatus.QUEUED:
+                stale_ids.append(rid)
+                continue
+            records.append(rec)
+        if stale_ids:
+            self._redis.zrem(self._queued_key, *stale_ids)
+        return records
 
     def list_runs(
         self,
@@ -1838,6 +2345,8 @@ class RedisRunStore(RunStore):
             unique_expired = list(dict.fromkeys(expired_ids))
             pipe = self._redis.pipeline(transaction=False)
             pipe.zrem(self._created_key, *unique_expired)
+            pipe.zrem(self._lease_exp_key, *unique_expired)
+            pipe.zrem(self._queued_key, *unique_expired)
             for skey in self._status_keys.values():
                 pipe.srem(skey, *unique_expired)
             pipe.execute()
@@ -1865,12 +2374,19 @@ class RedisRunStore(RunStore):
                 return current, False
             new_status = current.status
             serialized = self._encode_record(current)
+            lease_score = (
+                float(current.owner_lease_expires_at)
+                if current.owner_lease_expires_at is not None
+                else 0.0
+            )
             res = int(
                 self._script_transition(
                     keys=[
                         run_key,
                         self._status_keys[old_status],
                         self._status_keys[new_status],
+                        self._lease_exp_key,
+                        self._queued_key,
                     ],
                     args=[
                         run_id,
@@ -1879,6 +2395,9 @@ class RedisRunStore(RunStore):
                         "1" if new_status != old_status else "0",
                         "1" if new_status.is_terminal else "0",
                         self._ttl_arg(),
+                        new_status.value,
+                        float(current.created_at or 0.0),
+                        lease_score,
                     ],
                 )
             )
@@ -1901,6 +2420,7 @@ class RedisRunStore(RunStore):
         expected_statuses: Collection[RunStatus] = (RunStatus.QUEUED,),
         allow_expired_takeover: bool = False,
         execution_backend: Optional[str] = None,
+        expected_owner_epoch: Optional[int] = None,
     ) -> Tuple[Optional[RunRecord], bool]:
         allowed_csv = ",".join(
             st.value if isinstance(st, RunStatus) else str(st)
@@ -1912,6 +2432,8 @@ class RedisRunStore(RunStore):
                 self._status_keys[RunStatus.QUEUED],
                 self._status_keys[RunStatus.RUNNING],
                 self._status_keys[RunStatus.STOPPING],
+                self._lease_exp_key,
+                self._queued_key,
             ],
             args=[
                 run_id,
@@ -1922,6 +2444,7 @@ class RedisRunStore(RunStore):
                 allowed_csv,
                 "1" if allow_expired_takeover else "0",
                 str(execution_backend or ""),
+                "" if expected_owner_epoch is None else str(int(expected_owner_epoch)),
             ],
         )
         status = _decode_str(res[0])
@@ -1945,7 +2468,7 @@ class RedisRunStore(RunStore):
         execution_ref: Optional[str] = None,
     ) -> Tuple[Optional[RunRecord], bool]:
         res = self._script_confirm_activation(
-            keys=[self._run_key(run_id)],
+            keys=[self._run_key(run_id), self._lease_exp_key],
             args=[
                 supervisor_id,
                 int(owner_epoch),
@@ -1955,6 +2478,7 @@ class RedisRunStore(RunStore):
                 max(0.1, float(owner_lease_seconds)),
                 str(execution_backend or ""),
                 "" if execution_ref is None else str(execution_ref),
+                run_id,
             ],
         )
         status = _decode_str(res[0])
@@ -1972,8 +2496,13 @@ class RedisRunStore(RunStore):
         owner_lease_seconds: float,
     ) -> Tuple[Optional[RunRecord], bool]:
         res = self._script_renew_owner(
-            keys=[self._run_key(run_id)],
-            args=[supervisor_id, int(owner_epoch), max(0.1, float(owner_lease_seconds))],
+            keys=[self._run_key(run_id), self._lease_exp_key],
+            args=[
+                supervisor_id,
+                int(owner_epoch),
+                max(0.1, float(owner_lease_seconds)),
+                run_id,
+            ],
         )
         status = _decode_str(res[0])
         raw = _decode_str(res[1]) if res[1] else ""
@@ -1993,7 +2522,9 @@ class RedisRunStore(RunStore):
         error: Optional[str] = None,
     ) -> Tuple[Optional[RunRecord], bool]:
         res = self._script_release_owner(
-            keys=[self._run_key(run_id)] + self._all_status_key_list(),
+            keys=[self._run_key(run_id)]
+            + self._all_status_key_list()
+            + [self._lease_exp_key, self._queued_key],
             args=[
                 run_id,
                 supervisor_id,
@@ -2033,6 +2564,7 @@ class RedisRunStore(RunStore):
         status: RunStatus,
         exit_code: int,
         error: Optional[str] = None,
+        run_result: Optional[Dict[str, Any]] = None,
     ) -> Tuple[Optional[RunRecord], bool]:
         res = self._script_worker_event(
             keys=[self._run_key(run_id)],
@@ -2043,6 +2575,7 @@ class RedisRunStore(RunStore):
                 status.value if isinstance(status, RunStatus) else str(status),
                 int(exit_code),
                 "" if error is None else str(error),
+                safe_dumps(run_result) if isinstance(run_result, dict) else "",
             ],
         )
         st = _decode_str(res[0])
@@ -2072,7 +2605,9 @@ class RedisRunStore(RunStore):
         verified_exit_code: Optional[int] = None,
     ) -> Tuple[Optional[RunRecord], bool]:
         res = self._script_reconcile_expired(
-            keys=[self._run_key(run_id)] + self._all_status_key_list(),
+            keys=[self._run_key(run_id)]
+            + self._all_status_key_list()
+            + [self._lease_exp_key, self._queued_key],
             args=[
                 run_id,
                 int(expected_owner_epoch),
@@ -2493,6 +3028,35 @@ return {
 }
 """
 
+_CMD_STATUS_LUA = """
+local meta_key = KEYS[1]
+local acked_key = KEYS[2]
+local command_id = ARGV[1]
+local acked_ttl = tonumber(ARGV[2]) or 3600
+
+local raw_meta = redis.call("HGET", meta_key, command_id)
+if raw_meta then
+    local ok, obj = pcall(cjson.decode, raw_meta)
+    if ok and type(obj) == "table" and obj.status then
+        return tostring(obj.status)
+    end
+    return "pending"
+end
+
+local acked_at = redis.call("ZSCORE", acked_key, command_id)
+if acked_at then
+    if acked_ttl <= 0 then
+        return "acked"
+    end
+    local t = redis.call("TIME")
+    local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
+    if (now - tonumber(acked_at)) < acked_ttl then
+        return "acked"
+    end
+end
+return ""
+"""
+
 
 class RedisCommandQueue(RunCommandQueue):
     """
@@ -2515,6 +3079,7 @@ class RedisCommandQueue(RunCommandQueue):
         if not namespace or "{" in namespace or "}" in namespace:
             raise ValueError(f"Invalid namespace: {namespace!r}")
         self._redis = redis_client
+        self.namespace = namespace
         self._acked_ttl = max(0.0, float(acked_tombstone_ttl_seconds))
         self._max_acked = max(100, int(max_acked_tombstones))
         self.dead_command_ttl_seconds = (
@@ -2543,6 +3108,12 @@ class RedisCommandQueue(RunCommandQueue):
         self._script_delete_dead = self._redis.register_script(_CMD_DELETE_DEAD_LUA)
         self._script_purge_dead = self._redis.register_script(_CMD_PURGE_DEAD_LUA)
         self._script_stats = self._redis.register_script(_CMD_STATS_LUA)
+        self._script_status = self._redis.register_script(_CMD_STATUS_LUA)
+
+    @property
+    def redis_client(self) -> Any:
+        """Public read-only accessor for the underlying Redis client."""
+        return self._redis
 
     def publish(self, command: RunCommand) -> bool:
         cid = command.command_id
@@ -2810,3 +3381,16 @@ class RedisCommandQueue(RunCommandQueue):
             inflight=int(inflight),
             dead=int(dead),
         )
+
+    def get_command_status(self, command_id: str) -> Optional[CommandStatus]:
+        raw = self._script_status(
+            keys=[self._meta_key, self._acked_key],
+            args=[command_id, self._acked_ttl],
+        )
+        st = _decode_str(raw) if raw else ""
+        if not st:
+            return None
+        try:
+            return CommandStatus(st)
+        except ValueError:
+            return None

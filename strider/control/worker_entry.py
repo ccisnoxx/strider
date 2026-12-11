@@ -136,7 +136,7 @@ def _execute_worker_detailed(
     target_spec: str,
     run_id: str,
     parameters: Dict[str, Any],
-) -> Tuple[int, RunStatus, Optional[str]]:
+) -> Tuple[int, RunStatus, Optional[str], Optional[Dict[str, Any]]]:
     stop_event = threading.Event()
     signal_received = [False]
     active_executor: Dict[str, Optional[Any]] = {"obj": None}
@@ -186,7 +186,7 @@ def _execute_worker_detailed(
     try:
         if stop_event.is_set() or signal_received[0]:
             stop_event.set()
-            return 0, RunStatus.STOPPED, None
+            return 0, RunStatus.STOPPED, None, None
         target = _load_target(target_spec)
         obj = target(run_id=run_id, parameters=parameters, stop_event=stop_event)
         active_executor["obj"] = obj
@@ -195,7 +195,7 @@ def _execute_worker_detailed(
             stop_event.set()
             if obj is not None and hasattr(obj, "stop"):
                 obj.stop()
-            return 0, RunStatus.STOPPED, None
+            return 0, RunStatus.STOPPED, None, None
 
         if isinstance(obj, RuntimeExecutor):
             obj.run_blocking()
@@ -227,11 +227,54 @@ def _execute_worker_detailed(
             except Exception:
                 pass
 
+    raw_result = getattr(obj, "result", None) if obj is not None else None
+    if raw_result is None and obj is not None:
+        inner_exec = getattr(obj, "executor", None)
+        if inner_exec is not None:
+            raw_result = getattr(inner_exec, "result", None)
+    run_result_dict: Optional[Dict[str, Any]] = None
+    if raw_result is not None and hasattr(raw_result, "to_dict"):
+        try:
+            parsed_rr = raw_result.to_dict()
+            if isinstance(parsed_rr, dict):
+                run_result_dict = parsed_rr
+        except Exception:
+            run_result_dict = None
+
     if signal_received[0]:
-        return exit_code, RunStatus.STOPPED, error_msg
+        return exit_code, RunStatus.STOPPED, error_msg, run_result_dict
     if exit_code == 0:
-        return 0, RunStatus.SUCCEEDED, None
-    return exit_code, RunStatus.FAILED, error_msg or f"Worker exited with code {exit_code}"
+        if run_result_dict is not None:
+            delivery_status = str(run_result_dict.get("delivery_status") or "complete")
+            if delivery_status == "complete":
+                return 0, RunStatus.SUCCEEDED, None, run_result_dict
+            exec_ref = obj if isinstance(obj, RuntimeExecutor) else getattr(obj, "executor", None)
+            allow_partial = bool(
+                getattr(
+                    getattr(getattr(exec_ref, "context", None), "config", None),
+                    "allow_partial_success",
+                    False,
+                )
+            )
+            if delivery_status == "partial_failure" and allow_partial:
+                return 0, RunStatus.SUCCEEDED, None, run_result_dict
+            summary = (
+                f"Run delivery {delivery_status} "
+                f"(succeeded={run_result_dict.get('succeeded', 0)}, "
+                f"dead={run_result_dict.get('dead', 0)}, "
+                f"uncertain={run_result_dict.get('uncertain', 0)}, "
+                f"pending_events={run_result_dict.get('pending_events', 0)}, "
+                f"failed_events={run_result_dict.get('failed_events', 0)}, "
+                f"shutdown_incomplete={run_result_dict.get('shutdown_incomplete', False)})"
+            )
+            return 1, RunStatus.FAILED, summary, run_result_dict
+        return 0, RunStatus.SUCCEEDED, None, run_result_dict
+    return (
+        exit_code,
+        RunStatus.FAILED,
+        error_msg or f"Worker exited with code {exit_code}",
+        run_result_dict,
+    )
 
 
 def execute_worker(
@@ -239,7 +282,7 @@ def execute_worker(
     run_id: str,
     parameters: Dict[str, Any],
 ) -> int:
-    exit_code, _, _ = _execute_worker_detailed(target_spec, run_id, parameters)
+    exit_code, _, _, _ = _execute_worker_detailed(target_spec, run_id, parameters)
     return exit_code
 
 
@@ -390,9 +433,10 @@ def main(argv=None) -> None:
     exit_code = 1
     terminal_status = RunStatus.FAILED
     terminal_error: Optional[str] = None
+    run_result_dict: Optional[Dict[str, Any]] = None
     try:
-        exit_code, terminal_status, terminal_error = _execute_worker_detailed(
-            args.target, args.run_id, parameters
+        exit_code, terminal_status, terminal_error, run_result_dict = (
+            _execute_worker_detailed(args.target, args.run_id, parameters)
         )
     finally:
         hb_stop.set()
@@ -400,7 +444,7 @@ def main(argv=None) -> None:
             hb_thread.join(timeout=1.0)
 
         # Persist worker terminal receipt BEFORE exiting so post-crash reconciliation
-        # recovers true exit_code and SUCCEEDED/STOPPED/FAILED status.
+        # recovers true exit_code, SUCCEEDED/STOPPED/FAILED status, and delivery RunResult.
         if worker_store is not None and activation_token:
             try:
                 worker_store.record_worker_terminal(
@@ -410,6 +454,7 @@ def main(argv=None) -> None:
                     status=terminal_status,
                     exit_code=exit_code,
                     error=terminal_error,
+                    run_result=run_result_dict,
                 )
             except Exception as exc:
                 log.warning(
@@ -420,17 +465,17 @@ def main(argv=None) -> None:
 
         if args.receipt_file:
             try:
-                _atomic_write_json(
-                    args.receipt_file,
-                    {
-                        "run_id": args.run_id,
-                        "status": terminal_status.value,
-                        "exit_code": int(exit_code),
-                        "error": terminal_error,
-                        "finished_at": time.time(),
-                        "owner_epoch": owner_epoch,
-                    },
-                )
+                receipt_payload: Dict[str, Any] = {
+                    "run_id": args.run_id,
+                    "status": terminal_status.value,
+                    "exit_code": int(exit_code),
+                    "error": terminal_error,
+                    "finished_at": time.time(),
+                    "owner_epoch": owner_epoch,
+                }
+                if run_result_dict is not None:
+                    receipt_payload["run_result"] = run_result_dict
+                _atomic_write_json(args.receipt_file, receipt_payload)
             except Exception:
                 pass
 

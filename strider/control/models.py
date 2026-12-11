@@ -32,6 +32,18 @@ class CommandStatus(str, Enum):
     DEAD = "dead"
 
 
+class ActivationStage(str, Enum):
+    """Explicit pre-activation / activation lifecycle stage for a RunRecord."""
+
+    UNCLAIMED = "unclaimed"
+    CLAIMED = "claimed"
+    SPAWNED = "spawned"
+    ACTIVATED = "activated"
+
+
+_VALID_ACTIVATION_STAGES = frozenset(st.value for st in ActivationStage)
+
+
 @dataclass
 class RunRecord:
     run_id: str
@@ -56,6 +68,25 @@ class RunRecord:
     execution_backend: str = "local_process"
     execution_ref: Optional[str] = None
     termination_unverified: bool = False
+    activation_stage: str = ActivationStage.UNCLAIMED.value
+
+    def __post_init__(self) -> None:
+        raw_stage = (
+            self.activation_stage.value
+            if isinstance(self.activation_stage, ActivationStage)
+            else str(self.activation_stage or "")
+        )
+        if raw_stage not in _VALID_ACTIVATION_STAGES:
+            raw_stage = ActivationStage.UNCLAIMED.value
+        if raw_stage == ActivationStage.UNCLAIMED.value:
+            if self.pid is not None or self.execution_ref is not None:
+                raw_stage = ActivationStage.ACTIVATED.value
+            elif (
+                self.status in (RunStatus.RUNNING, RunStatus.STOPPING)
+                and int(self.owner_epoch or 0) > 0
+            ):
+                raw_stage = ActivationStage.CLAIMED.value
+        self.activation_stage = raw_stage
 
     def to_internal_dict(self) -> Dict[str, Any]:
         """Full internal persistence representation (includes activation_token & raw parameters)."""
@@ -84,6 +115,9 @@ class RunRecord:
             "execution_backend": str(self.execution_backend or "local_process"),
             "execution_ref": self.execution_ref,
             "termination_unverified": bool(self.termination_unverified),
+            "activation_stage": str(
+                self.activation_stage or ActivationStage.UNCLAIMED.value
+            ),
         }
 
     def to_public_dict(self) -> Dict[str, Any]:
@@ -133,6 +167,9 @@ class RunRecord:
                 "execution_backend": str(self.execution_backend or "local_process"),
                 "execution_ref": self.execution_ref,
                 "termination_unverified": bool(self.termination_unverified),
+                "activation_stage": str(
+                    self.activation_stage or ActivationStage.UNCLAIMED.value
+                ),
                 "terminal_receipt": (
                     redact_value(dict(self.terminal_receipt))
                     if isinstance(self.terminal_receipt, dict)
@@ -174,6 +211,9 @@ class RunRecord:
             execution_backend=str(data.get("execution_backend") or "local_process"),
             execution_ref=data.get("execution_ref"),
             termination_unverified=bool(data.get("termination_unverified", False)),
+            activation_stage=str(
+                data.get("activation_stage") or ActivationStage.UNCLAIMED.value
+            ),
         )
 
 
@@ -188,9 +228,10 @@ class RunCommand:
     max_attempts: int = 5
     last_error: Optional[str] = None
     status: CommandStatus = CommandStatus.PENDING
+    expected_owner_epoch: Optional[int] = None
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        payload: Dict[str, Any] = {
             "command_id": self.command_id,
             "run_id": self.run_id,
             "action": self.action,
@@ -204,6 +245,9 @@ class RunCommand:
                 else str(self.status)
             ),
         }
+        if self.expected_owner_epoch is not None:
+            payload["expected_owner_epoch"] = int(self.expected_owner_epoch)
+        return payload
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "RunCommand":
@@ -212,6 +256,8 @@ class RunCommand:
             parsed_status = CommandStatus(raw_status)
         except ValueError:
             parsed_status = CommandStatus.PENDING
+        raw_epoch = data.get("expected_owner_epoch")
+        expected_epoch = int(raw_epoch) if raw_epoch is not None else None
         return cls(
             command_id=str(data["command_id"]),
             run_id=str(data["run_id"]),
@@ -221,6 +267,7 @@ class RunCommand:
             max_attempts=int(data.get("max_attempts", 5) or 5),
             last_error=data.get("last_error"),
             status=parsed_status,
+            expected_owner_epoch=expected_epoch,
         )
 
 
@@ -272,6 +319,18 @@ class RunHandle:
 
     def status(self) -> str:
         return self._executor.status
+
+    def result(self):
+        return self._executor.result
+
+    def wait_started(self, timeout: float = 5.0) -> bool:
+        return self._executor.wait_started(timeout=timeout)
+
+    def is_idle(self) -> bool:
+        return self._executor.is_idle()
+
+    def stats(self):
+        return self._executor.stats()
 
     def stop(self, graceful: bool = True) -> None:
         self._executor.stop(graceful=graceful)
