@@ -12,7 +12,6 @@ import collections
 import threading
 
 import strider.setting as setting
-import strider.utils.tools as tools
 from strider.core.serialization import safe_dumps
 from strider.db.memorydb import MemoryDB
 from strider.db.redisdb import RedisDB

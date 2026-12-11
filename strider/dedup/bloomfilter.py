@@ -93,6 +93,7 @@ class BloomFilter(object):
             )
         )
         self._setup(error_rate, num_slices, bits_per_slice, capacity)
+        self.bitarray_type = bitarray_type
 
         if bitarray_type == BloomFilter.BASE_MEMORY:
             self.bitarray = bitarray.MemoryBitArray(self.num_bits)

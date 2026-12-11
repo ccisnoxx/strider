@@ -19,7 +19,7 @@ from strider.core.scheduler import Scheduler
 from strider.db.redisdb import RedisDB
 from strider.network.item import Item
 from strider.network.request import Request
-from strider.utils import metrics
+from strider.utils import metrics  # noqa: F401
 from strider.utils.log import log
 
 CONSOLE_PIPELINE_PATH = "strider.pipelines.console_pipeline.ConsolePipeline"
@@ -98,6 +98,7 @@ class Spider(
             self._v2_queue = kwargs.pop("queue", None)
             self._v2_pipelines = kwargs.pop("pipelines", None)
             self._v2_pipeline_factory = kwargs.pop("pipeline_factory", None)
+            self._v2_pipeline_routes = kwargs.pop("pipeline_routes", None)
             self._v2_downloader_factory = kwargs.pop("downloader_factory", None)
             self._v2_render_downloader_factory = kwargs.pop(
                 "render_downloader_factory", None
@@ -107,7 +108,9 @@ class Spider(
             self._v2_queue_governance = kwargs.pop("queue_governance", None)
             self._v2_custom_setting = kwargs.pop("custom_setting", None)
             self._v2_parameters = kwargs.pop("parameters", None)
-            self._v2_strict_callbacks = bool(kwargs.pop("strict_callbacks", False))
+            self._v2_strict_callbacks = bool(kwargs.pop("strict_callbacks", True))
+            self._v2_allowed_callbacks = kwargs.pop("allowed_callbacks", None)
+            self._v2_allowed_midwares = kwargs.pop("allowed_midwares", None)
             self._v2_run_id = kwargs.pop("run_id", None)
             self._v2_worker_group_id = kwargs.pop("worker_group_id", None)
             raw_strict_run_id = kwargs.pop("strict_run_id", None)
@@ -125,6 +128,12 @@ class Spider(
             )
             self._v2_lease_seconds = kwargs.pop("lease_seconds", None)
             self._v2_queue_partitions = int(kwargs.pop("queue_partitions", 1))
+            self._v2_queue_capacity_mode = str(
+                kwargs.pop("queue_capacity_mode", "strict_global")
+            )
+            self._v2_queue_child_affinity = str(
+                kwargs.pop("queue_child_affinity", "hash")
+            )
             self._v2_enable_priority_fairness = bool(
                 kwargs.pop("enable_priority_fairness", False)
             )
@@ -135,7 +144,39 @@ class Spider(
                 kwargs.pop("high_priority_burst_limit", 4)
             )
             self._v2_field_encryptor = kwargs.pop("field_encryptor", None)
+            self._v2_require_queue_encryption = bool(
+                kwargs.pop("require_queue_encryption", False)
+            )
             self._v2_hook_event_sink = kwargs.pop("hook_event_sink", None)
+            self._v2_event_outbox = kwargs.pop("event_outbox", None)
+            self._v2_event_handlers = kwargs.pop("event_handlers", None)
+            self._v2_event_handler_registry = kwargs.pop("event_handler_registry", None)
+            self._v2_require_idempotent_sinks = bool(
+                kwargs.pop("require_idempotent_sinks", False)
+            )
+            self._v2_allow_legacy_item_pipelines = bool(
+                kwargs.pop("allow_legacy_item_pipelines", False)
+            )
+            self._v2_sink_concurrency = int(kwargs.pop("sink_concurrency", 1))
+            self._v2_sink_timeout_seconds = float(
+                kwargs.pop("sink_timeout_seconds", 30.0)
+            )
+            self._v2_allow_non_durable_callbacks = bool(
+                kwargs.pop("allow_non_durable_callbacks", False)
+            )
+            self._v2_allow_degraded_queue_capabilities = bool(
+                kwargs.pop("allow_degraded_queue_capabilities", False)
+            )
+            self._v2_require_atomic_child_enqueue = kwargs.pop(
+                "require_atomic_child_enqueue", None
+            )
+            self._v2_allow_in_memory_item_dedup = bool(
+                kwargs.pop("allow_in_memory_item_dedup", False)
+            )
+            self._v2_item_dedup_backend = str(kwargs.pop("item_dedup_backend", "auto"))
+            self._v2_item_dedup_ttl_seconds = kwargs.pop(
+                "item_dedup_ttl_seconds", 86400.0 * 7
+            )
 
             validate_v2_migration_args(
                 spider_cls=self.__class__.__name__,
@@ -147,13 +188,15 @@ class Spider(
             )
 
             merged_v2 = _merged_setting_dict(self, custom_setting=self._v2_custom_setting)
-            effective_shared_queue_id = self._v2_explicit_redis_key or merged_v2["REDIS_KEY"]
+            # D19: Legacy redis_key only migrates queue namespace; NEVER implicitly relax strict_run_id.
             if raw_strict_run_id is not None:
                 self._v2_strict_run_id = bool(raw_strict_run_id)
-            elif effective_shared_queue_id and self._v2_run_id is None:
-                # Shared `redis_key` / `REDIS_KEY` without pinned `run_id` implies multi-process
-                # sharing or restart-resume; avoid dead-lettering tasks from sibling runs.
-                self._v2_strict_run_id = False
+                if not self._v2_strict_run_id:
+                    log.warning(
+                        "%s initialized with strict_run_id=False; cross-run task consumption "
+                        "is enabled. Prefer sharing an explicit run_id across cooperating workers.",
+                        self.__class__.__name__,
+                    )
             else:
                 self._v2_strict_run_id = True
 
@@ -168,12 +211,28 @@ class Spider(
                 custom_setting=self._v2_custom_setting,
                 parameters=self._v2_parameters,
                 queue_governance=self._v2_queue_governance,
+                worker_group_id=self._v2_worker_group_id,
                 strict_run_id=self._v2_strict_run_id,
+                result_conflict_policy=self._v2_result_conflict_policy,
+                persist_task_result=self._v2_persist_task_result,
                 fail_on_start_callback_error=self._v2_fail_on_start_callback_error,
                 queue_partitions=self._v2_queue_partitions,
+                queue_capacity_mode=self._v2_queue_capacity_mode,
+                queue_child_affinity=self._v2_queue_child_affinity,
                 enable_priority_fairness=self._v2_enable_priority_fairness,
                 high_priority_threshold=self._v2_high_priority_threshold,
                 high_priority_burst_limit=self._v2_high_priority_burst_limit,
+                require_queue_encryption=self._v2_require_queue_encryption,
+                require_idempotent_sinks=self._v2_require_idempotent_sinks,
+                allow_legacy_item_pipelines=self._v2_allow_legacy_item_pipelines,
+                sink_concurrency=self._v2_sink_concurrency,
+                sink_timeout_seconds=self._v2_sink_timeout_seconds,
+                allow_non_durable_callbacks=self._v2_allow_non_durable_callbacks,
+                allow_degraded_queue_capabilities=self._v2_allow_degraded_queue_capabilities,
+                require_atomic_child_enqueue=self._v2_require_atomic_child_enqueue,
+                allow_in_memory_item_dedup=self._v2_allow_in_memory_item_dedup,
+                item_dedup_backend=self._v2_item_dedup_backend,
+                item_dedup_ttl_seconds=self._v2_item_dedup_ttl_seconds,
             )
             self._redis_key = preview_cfg.queue_id
             self._thread_count = preview_cfg.thread_count
@@ -210,6 +269,7 @@ class Spider(
         if getattr(self, "_use_runtime_v2", False):
             adapter = self._ensure_runtime_adapter()
             try:
+                adapter.executor.ensure_parsers_started()
                 while not getattr(self, "_v2_stop_requested", False):
                     stats = adapter.context.queue.stats()
                     if stats.active < self._min_task_count:
@@ -224,8 +284,10 @@ class Spider(
                     time.sleep(self._check_task_interval)
             finally:
                 if self._v2_queue is None:
-                    adapter.context.close()
+                    adapter.executor._finalize_run_resources()
                     self._runtime_adapter = None
+                else:
+                    adapter.executor._finish_and_close_parsers()
             return
 
         if not self.is_reach_next_spider_time():
@@ -351,12 +413,15 @@ class Spider(
             queue=self._v2_queue,
             pipelines=self._v2_pipelines,
             pipeline_factory=self._v2_pipeline_factory,
+            pipeline_routes=self._v2_pipeline_routes,
             downloader_factory=self._v2_downloader_factory,
             render_downloader_factory=self._v2_render_downloader_factory,
             receipt_store=self._v2_receipt_store,
             item_dedup=self._v2_item_dedup,
             extra_parsers=extras,
             strict_callbacks=self._v2_strict_callbacks,
+            allowed_callbacks=self._v2_allowed_callbacks,
+            allowed_midwares=self._v2_allowed_midwares,
             queue_governance=self._v2_queue_governance,
             run_id=self._v2_run_id,
             worker_group_id=self._v2_worker_group_id,
@@ -365,11 +430,27 @@ class Spider(
             persist_task_result=self._v2_persist_task_result,
             fail_on_start_callback_error=self._v2_fail_on_start_callback_error,
             queue_partitions=self._v2_queue_partitions,
+            queue_capacity_mode=self._v2_queue_capacity_mode,
+            queue_child_affinity=self._v2_queue_child_affinity,
             enable_priority_fairness=self._v2_enable_priority_fairness,
             high_priority_threshold=self._v2_high_priority_threshold,
             high_priority_burst_limit=self._v2_high_priority_burst_limit,
             field_encryptor=self._v2_field_encryptor,
+            require_queue_encryption=self._v2_require_queue_encryption,
             hook_event_sink=self._v2_hook_event_sink,
+            event_outbox=self._v2_event_outbox,
+            event_handlers=self._v2_event_handlers,
+            event_handler_registry=self._v2_event_handler_registry,
+            require_idempotent_sinks=self._v2_require_idempotent_sinks,
+            allow_legacy_item_pipelines=self._v2_allow_legacy_item_pipelines,
+            sink_concurrency=self._v2_sink_concurrency,
+            sink_timeout_seconds=self._v2_sink_timeout_seconds,
+            allow_non_durable_callbacks=self._v2_allow_non_durable_callbacks,
+            allow_degraded_queue_capabilities=self._v2_allow_degraded_queue_capabilities,
+            require_atomic_child_enqueue=self._v2_require_atomic_child_enqueue,
+            allow_in_memory_item_dedup=self._v2_allow_in_memory_item_dedup,
+            item_dedup_backend=self._v2_item_dedup_backend,
+            item_dedup_ttl_seconds=self._v2_item_dedup_ttl_seconds,
         )
         return self._runtime_adapter
 

@@ -9,30 +9,77 @@ Queue V2 kernel without owning a separate legacy Scheduler or reading global
 
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field
+from contextlib import nullcontext
+from dataclasses import dataclass, replace
 import datetime
 import hashlib
+import inspect
+import json
 import re
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 import uuid
+import warnings
 
+from strider.core.events import (
+    EventHandlerRegistry,
+    EventOutboxStore,
+    RuntimeEvent,
+    TASK_STATE_EVENT_HANDLER,
+    bind_runtime_event_with_task_context,
+)
+from strider.core.exceptions import MigrationError
 from strider.core.runtime import (
     MysqlConfig,
     RedisConfig,
     RuntimeConfig,
     RuntimeContext,
     RuntimeExecutor,
-    _execute_pipelines_for_items,
+    SinkCommitUncertaintyError,
+    _buckets_from_item_events,
+    _normalize_items_into_buckets,
 )
-from strider.core.serialization import ParserRegistry, safe_dumps, safe_loads
+from strider.core.schema_limits import (
+    MAX_BATCH_NAME_LENGTH,
+    MAX_CLAIM_OWNER_LENGTH,
+    MAX_CLAIM_TOKEN_LENGTH,
+    MAX_ERROR_MESSAGE_LENGTH,
+    MAX_REQUEST_ID_LENGTH,
+    MAX_TASK_ID_LENGTH,
+    validate_bounded_identifier,
+)
+from strider.core.serialization import (
+    ParserRegistry,
+    safe_dumps,
+    safe_loads,
+    serialize_request_v2,
+)
+from strider.core.task_dispatch import (
+    InMemoryTaskDispatchStore,
+    MysqlTaskDispatchStore,
+    RedisTaskDispatchStore,
+    TaskDispatchDuplicateConflictError,
+    TaskDispatchRecord,
+    TaskDispatchStatus,
+    TaskDispatchStore,
+    TaskExecutionContext,
+    TreeCompletionDecision,
+    TreeNodeStatus,
+    _extract_redis_slot_prefix,
+    compute_deterministic_dispatch_id,
+    compute_deterministic_seed_request_id,
+    compute_deterministic_task_request_id,
+    get_task_execution_context,  # noqa: F401 (re-exported for compat)
+    make_bounded_stable_key,
+    task_execution_context,
+)
 from strider.network.downloader.base import Downloader
 from strider.network.item import Item
 from strider.network.request import Request
-from strider.pipelines import BasePipeline
+from strider.pipelines import BasePipeline, DELIVERY_GUARANTEE_AT_LEAST_ONCE
 from strider.pipelines.receipt import SinkReceiptStore
-from strider.queue.base import QueueBackend, QueueDuplicateError
+from strider.queue.base import QueueBackend, QueueState
 from strider.utils.log import log
 from strider.utils.perfect_dict import PerfectDict
 from strider.utils.redact import QueueFieldEncryptor, redact_exception, redact_text
@@ -64,7 +111,13 @@ def _format_batch_datetime(ts: float, interval_seconds: float) -> Tuple[str, str
         return dt.strftime("%Y-%m-%d"), dt.strftime("%Y-%m-%d 00:00:00")
     if interval_seconds >= 3600.0:
         return dt.strftime("%Y-%m-%d %H"), dt.strftime("%Y-%m-%d %H:00:00")
-    return dt.strftime("%Y-%m-%d %H:%M"), dt.strftime("%Y-%m-%d %H:%M:00")
+    if interval_seconds >= 60.0:
+        return dt.strftime("%Y-%m-%d %H:%M"), dt.strftime("%Y-%m-%d %H:%M:00")
+    if interval_seconds >= 1.0:
+        return dt.strftime("%Y-%m-%d %H:%M:%S"), dt.strftime("%Y-%m-%d %H:%M:%S")
+    # Sub-second interval (e.g. interval=0 in rapid reruns): include microseconds (26 chars <= VARCHAR(32))
+    text = dt.strftime("%Y-%m-%d %H:%M:%S.%f")
+    return text, text
 
 
 def _format_batch_date_value(val: Any, interval_seconds: float) -> str:
@@ -72,16 +125,22 @@ def _format_batch_date_value(val: Any, interval_seconds: float) -> str:
         fmt = "%Y-%m-%d"
     elif interval_seconds >= 3600.0:
         fmt = "%Y-%m-%d %H"
-    else:
+    elif interval_seconds >= 60.0:
         fmt = "%Y-%m-%d %H:%M"
+    elif interval_seconds >= 1.0:
+        fmt = "%Y-%m-%d %H:%M:%S"
+    else:
+        fmt = "%Y-%m-%d %H:%M:%S.%f"
     if isinstance(val, (datetime.datetime, datetime.date)):
         return val.strftime(fmt)
     text = str(val)
-    try:
-        parsed = datetime.datetime.strptime(text, "%Y-%m-%d %H:%M:%S")
-        return parsed.strftime(fmt)
-    except ValueError:
-        return text
+    for parse_fmt in ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S"):
+        try:
+            parsed = datetime.datetime.strptime(text, parse_fmt)
+            return parsed.strftime(fmt)
+        except ValueError:
+            continue
+    return text
 
 
 def _fetch_one_drained(cursor: Any) -> Any:
@@ -94,7 +153,7 @@ def _fetch_one_drained(cursor: Any) -> Any:
 
 @dataclass(frozen=True)
 class TaskRecord:
-    """Single task unit claimed from a TaskSource."""
+    """Single task unit claimed from a TaskSource with durable lease metadata."""
 
     task_id: str
     data: Dict[str, Any]
@@ -102,6 +161,10 @@ class TaskRecord:
     lease_token: str = ""
     attempt: int = 1
     stable_key: str = ""
+    claim_owner: str = ""
+    claimed_at: float = 0.0
+    lease_expires_at: float = 0.0
+    batch_id: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -120,17 +183,38 @@ class BatchInfo:
 
 
 class TaskSource(ABC):
-    """Formal task-seeding source protocol for Runtime V2 TaskSpider / BatchSpider."""
+    """Formal durable-lease task-seeding source protocol for Runtime V2 TaskSpider / BatchSpider."""
 
     @abstractmethod
     def claim_tasks(
-        self, limit: int = 100, *, batch_id: Optional[str] = None
+        self,
+        limit: int = 100,
+        *,
+        batch_id: Optional[str] = None,
+        owner_id: str = "",
+        lease_seconds: Optional[float] = None,
     ) -> List[TaskRecord]:
-        """Atomically claim up to `limit` pending tasks and mark them in-progress."""
+        """Atomically claim up to `limit` pending tasks and persist lease ownership."""
+
+    def renew_task(
+        self,
+        task_id: str,
+        *,
+        lease_token: str,
+        lease_seconds: Optional[float] = None,
+    ) -> bool:
+        """Extend an active task lease only if `lease_token` still owns `task_id`."""
+        return False
 
     @abstractmethod
-    def ack_task(self, task_id: str, *, lease_token: str = "") -> bool:
-        """Mark `task_id` completed (state=1)."""
+    def ack_task(
+        self,
+        task_id: str,
+        *,
+        lease_token: str = "",
+        allow_unguarded: bool = False,
+    ) -> bool:
+        """Mark `task_id` completed (state=1) fenced by `lease_token`."""
 
     @abstractmethod
     def nack_task(
@@ -140,8 +224,21 @@ class TaskSource(ABC):
         lease_token: str = "",
         error: str = "",
         permanent: bool = False,
+        allow_unguarded: bool = False,
     ) -> bool:
-        """Release `task_id` back to pending (state=0) or mark permanently failed (state=-1)."""
+        """Release `task_id` back to pending (state=0) or mark dead (state=-1) fenced by `lease_token`."""
+
+    def reap_expired_tasks(self, *, limit: int = 100) -> Tuple[int, int]:
+        """Reclaim expired leased tasks back to pending or dead. Returns (requeued, dead)."""
+        return 0, 0
+
+    def ensure_schema(self) -> None:
+        """Ensure backing store schema (e.g. lease columns/indexes) is initialized."""
+        return None
+
+    def create_default_dispatch_store(self) -> Optional[Any]:
+        """Create a default TaskDispatchStore co-located with this TaskSource, if supported."""
+        return None
 
     def pending_count(self) -> int:
         return int(self.task_counts().get("todo", 0))
@@ -162,8 +259,17 @@ class BatchCoordinator(ABC):
     """Formal batch lifecycle protocol for Runtime V2 BatchSpider."""
 
     @abstractmethod
-    def open_batch(self, *, now: Optional[float] = None) -> Optional[BatchInfo]:
-        """Return active unfinished batch, open a new batch if due, or return None if waiting."""
+    def open_batch(
+        self,
+        *,
+        now: Optional[float] = None,
+        on_new_batch: Optional[Callable[[], Any]] = None,
+    ) -> Optional[BatchInfo]:
+        """
+        Return active unfinished batch, or under the coordinator lock run optional
+        `on_new_batch()` (e.g. `task_source.reset_for_new_batch()`) and open a new batch
+        if due, or return None if waiting.
+        """
 
     @abstractmethod
     def close_batch(
@@ -195,16 +301,26 @@ class BatchCoordinator(ABC):
 
 
 class InMemoryTaskSource(TaskSource):
-    """Thread-safe in-memory TaskSource with lease-token verification and batch reset."""
+    """Thread-safe in-memory TaskSource with durable lease-token verification, expiry reap, and batch reset."""
 
     def __init__(
         self,
         initial_tasks: Optional[Iterable[Mapping[str, Any]]] = None,
         *,
         max_retries: int = 3,
+        lease_seconds: float = 300.0,
+        owner_id: Optional[str] = None,
+        clock: Callable[[], float] = time.time,
     ):
         self._lock = threading.Lock()
         self._max_retries = max(0, int(max_retries))
+        self._lease_seconds = max(0.05, float(lease_seconds))
+        self._owner_id = validate_bounded_identifier(
+            owner_id or f"mem_{uuid.uuid4().hex[:12]}",
+            "claim_owner",
+            MAX_CLAIM_OWNER_LENGTH,
+        )
+        self._clock = clock
         self._order: List[str] = []
         self._tasks: Dict[str, Dict[str, Any]] = {}
         if initial_tasks:
@@ -223,6 +339,7 @@ class InMemoryTaskSource(TaskSource):
             if task_id is not None
             else payload.get("id", f"task_{uuid.uuid4().hex[:12]}")
         )
+        validate_bounded_identifier(tid, "task_id", MAX_TASK_ID_LENGTH)
         payload.setdefault("id", tid)
         pname = parser_name or payload.get("parser_name")
         with self._lock:
@@ -234,6 +351,9 @@ class InMemoryTaskSource(TaskSource):
                 "parser_name": str(pname) if pname else None,
                 "state": 0,
                 "lease_token": "",
+                "claim_owner": "",
+                "claimed_at": None,
+                "lease_expires_at": None,
                 "attempt": 0,
                 "last_error": None,
             }
@@ -253,11 +373,24 @@ class InMemoryTaskSource(TaskSource):
             return dict(entry) if entry is not None else None
 
     def claim_tasks(
-        self, limit: int = 100, *, batch_id: Optional[str] = None
+        self,
+        limit: int = 100,
+        *,
+        batch_id: Optional[str] = None,
+        owner_id: str = "",
+        lease_seconds: Optional[float] = None,
     ) -> List[TaskRecord]:
         cap = max(0, int(limit))
         if cap == 0:
             return []
+        eff_lease = max(
+            0.05, float(lease_seconds if lease_seconds is not None else self._lease_seconds)
+        )
+        eff_owner = validate_bounded_identifier(
+            owner_id or self._owner_id, "claim_owner", MAX_CLAIM_OWNER_LENGTH
+        )
+        now = float(self._clock())
+        expires_at = now + eff_lease
         claimed: List[TaskRecord] = []
         with self._lock:
             for tid in self._order:
@@ -269,6 +402,9 @@ class InMemoryTaskSource(TaskSource):
                 token = uuid.uuid4().hex
                 entry["state"] = 2
                 entry["lease_token"] = token
+                entry["claim_owner"] = eff_owner
+                entry["claimed_at"] = now
+                entry["lease_expires_at"] = expires_at
                 entry["attempt"] += 1
                 claimed.append(
                     TaskRecord(
@@ -277,20 +413,69 @@ class InMemoryTaskSource(TaskSource):
                         parser_name=entry["parser_name"],
                         lease_token=token,
                         attempt=entry["attempt"],
+                        stable_key=make_bounded_stable_key("mem", tid),
+                        claim_owner=eff_owner,
+                        claimed_at=now,
+                        lease_expires_at=expires_at,
+                        batch_id=batch_id,
                     )
                 )
         return claimed
 
-    def ack_task(self, task_id: str, *, lease_token: str = "") -> bool:
+    def renew_task(
+        self,
+        task_id: str,
+        *,
+        lease_token: str,
+        lease_seconds: Optional[float] = None,
+    ) -> bool:
+        if not lease_token:
+            return False
         tid = str(task_id)
+        eff_lease = max(
+            0.05, float(lease_seconds if lease_seconds is not None else self._lease_seconds)
+        )
+        now = float(self._clock())
+        with self._lock:
+            entry = self._tasks.get(tid)
+            if (
+                entry is None
+                or entry["state"] != 2
+                or entry["lease_token"] != lease_token
+            ):
+                return False
+            entry["lease_expires_at"] = now + eff_lease
+            return True
+
+    def ack_task(
+        self,
+        task_id: str,
+        *,
+        lease_token: str = "",
+        allow_unguarded: bool = False,
+    ) -> bool:
+        tid = str(task_id)
+        if not lease_token:
+            if not allow_unguarded:
+                return False
+            warnings.warn(
+                "Calling ack_task() without lease_token is deprecated and bypasses lease fencing; "
+                "pass lease_token explicitly (planned for removal in 1.0.0).",
+                DeprecationWarning,
+                stacklevel=2,
+            )
         with self._lock:
             entry = self._tasks.get(tid)
             if entry is None:
                 return False
-            if lease_token and entry["lease_token"] != lease_token:
+            if not allow_unguarded:
+                if entry["state"] != 2 or entry["lease_token"] != lease_token:
+                    return False
+            elif lease_token and entry["lease_token"] != lease_token:
                 return False
             entry["state"] = 1
             entry["lease_token"] = ""
+            entry["lease_expires_at"] = None
             return True
 
     def nack_task(
@@ -300,37 +485,94 @@ class InMemoryTaskSource(TaskSource):
         lease_token: str = "",
         error: str = "",
         permanent: bool = False,
+        allow_unguarded: bool = False,
     ) -> bool:
         tid = str(task_id)
+        if not lease_token:
+            if not allow_unguarded:
+                return False
+            warnings.warn(
+                "Calling nack_task() without lease_token is deprecated and bypasses lease fencing; "
+                "pass lease_token explicitly (planned for removal in 1.0.0).",
+                DeprecationWarning,
+                stacklevel=2,
+            )
         with self._lock:
             entry = self._tasks.get(tid)
             if entry is None:
                 return False
-            if lease_token and entry["lease_token"] != lease_token:
+            if not allow_unguarded:
+                if entry["state"] != 2 or entry["lease_token"] != lease_token:
+                    return False
+            elif lease_token and entry["lease_token"] != lease_token:
                 return False
             entry["lease_token"] = ""
+            entry["lease_expires_at"] = None
             if error:
-                entry["last_error"] = redact_text(error, max_len=512)
+                entry["last_error"] = redact_text(error, max_len=MAX_ERROR_MESSAGE_LENGTH)
             if permanent or entry["attempt"] > self._max_retries:
                 entry["state"] = -1
             else:
                 entry["state"] = 0
             return True
 
+    def reap_expired_tasks(self, *, limit: int = 100) -> Tuple[int, int]:
+        cap = max(0, int(limit))
+        if cap == 0:
+            return 0, 0
+        now = float(self._clock())
+        requeued = 0
+        dead = 0
+        with self._lock:
+            for tid in self._order:
+                if requeued + dead >= cap:
+                    break
+                entry = self._tasks[tid]
+                if entry["state"] != 2:
+                    continue
+                exp = entry.get("lease_expires_at")
+                if exp is None or exp > now:
+                    continue
+                entry["lease_token"] = ""
+                entry["lease_expires_at"] = None
+                if entry["attempt"] > self._max_retries:
+                    entry["state"] = -1
+                    entry["last_error"] = "task lease expired and max_retries exhausted"
+                    dead += 1
+                else:
+                    entry["state"] = 0
+                    entry["last_error"] = "task lease expired; requeued"
+                    requeued += 1
+        return requeued, dead
+
     def reset_for_new_batch(self) -> int:
         count = 0
         with self._lock:
             for entry in self._tasks.values():
-                if entry["state"] != 0:
+                if (
+                    entry["state"] != 0
+                    or entry["lease_token"]
+                    or entry["attempt"] != 0
+                ):
                     entry["state"] = 0
                     entry["lease_token"] = ""
+                    entry["claim_owner"] = ""
+                    entry["claimed_at"] = None
+                    entry["lease_expires_at"] = None
                     entry["attempt"] = 0
                     entry["last_error"] = None
                     count += 1
         return count
 
     def task_counts(self) -> Dict[str, int]:
-        counts = {"total": 0, "done": 0, "failed": 0, "doing": 0, "todo": 0}
+        counts = {
+            "total": 0,
+            "done": 0,
+            "succeeded": 0,
+            "failed": 0,
+            "doing": 0,
+            "todo": 0,
+        }
         with self._lock:
             counts["total"] = len(self._tasks)
             for entry in self._tasks.values():
@@ -340,15 +582,35 @@ class InMemoryTaskSource(TaskSource):
                 elif st == 2:
                     counts["doing"] += 1
                 elif st == 1:
+                    counts["succeeded"] += 1
                     counts["done"] += 1
                 elif st == -1:
                     counts["failed"] += 1
                     counts["done"] += 1
         return counts
 
+    def create_default_dispatch_store(self) -> Optional[Any]:
+        from strider.core.task_dispatch import InMemoryTaskDispatchStore
+
+        return InMemoryTaskDispatchStore(clock=self._clock)
+
 
 class MysqlTaskSource(TaskSource):
-    """MySQL-backed TaskSource using explicit MysqlConfig/MysqlDB (never global setting)."""
+    """
+    MySQL-backed TaskSource with durable per-row lease fencing (`claim_token`,
+    `claim_owner`, `claim_attempt`, `claimed_at`, `claim_expires_at`, `last_error`),
+    MySQL server-time lease expiry reaping, and explicit schema verification/migration.
+    """
+
+    LEASE_COLUMN_DEFS: Tuple[Tuple[str, str], ...] = (
+        ("claim_token", f"VARCHAR({MAX_CLAIM_TOKEN_LENGTH}) NOT NULL DEFAULT ''"),
+        ("claim_owner", f"VARCHAR({MAX_CLAIM_OWNER_LENGTH}) NOT NULL DEFAULT ''"),
+        ("claim_attempt", "INT NOT NULL DEFAULT 0"),
+        ("claimed_at", "DOUBLE NULL DEFAULT NULL"),
+        ("claim_expires_at", "DOUBLE NULL DEFAULT NULL"),
+        ("last_error", f"VARCHAR({MAX_ERROR_MESSAGE_LENGTH}) NULL DEFAULT NULL"),
+    )
+    LEASE_COLUMNS: Tuple[str, ...] = tuple(col for col, _ in LEASE_COLUMN_DEFS)
 
     def __init__(
         self,
@@ -360,6 +622,11 @@ class MysqlTaskSource(TaskSource):
         task_order_by: str = "",
         mysqldb: Optional[Any] = None,
         mysql_config: Optional[MysqlConfig] = None,
+        lease_seconds: float = 300.0,
+        max_attempts: int = 3,
+        owner_id: Optional[str] = None,
+        auto_migrate_schema: bool = False,
+        legacy_unleased_mode: bool = False,
     ):
         self._task_table = _validate_sql_ident(task_table, "task_table")
         self._task_state = _validate_sql_ident(task_state, "task_state")
@@ -372,6 +639,19 @@ class MysqlTaskSource(TaskSource):
             self._select_keys = list(self._task_keys)
         self._task_condition = (task_condition or "").strip()
         self._task_order_by = (task_order_by or "").strip()
+        self._lease_seconds = max(0.05, float(lease_seconds))
+        self._max_attempts = max(1, int(max_attempts))
+        self._owner_id = validate_bounded_identifier(
+            owner_id or f"mysql_{uuid.uuid4().hex[:12]}",
+            "claim_owner",
+            MAX_CLAIM_OWNER_LENGTH,
+        )
+        self._auto_migrate_schema = bool(auto_migrate_schema)
+        self._legacy_unleased_mode = bool(legacy_unleased_mode)
+        self._schema_lock = threading.Lock()
+        self._schema_verified = False
+        self._use_leased_sql = not self._legacy_unleased_mode
+
         self._owns_db = mysqldb is None
         if mysqldb is not None:
             self._db = mysqldb
@@ -395,6 +675,133 @@ class MysqlTaskSource(TaskSource):
                 max_retries=mysql_config.max_retries,
             )
 
+    @property
+    def db(self) -> Any:
+        return self._db
+
+    @property
+    def task_table(self) -> str:
+        return self._task_table
+
+    @property
+    def task_state(self) -> str:
+        return self._task_state
+
+    def migration_sql(self, missing_columns: Optional[Sequence[str]] = None) -> str:
+        """Build exact ALTER TABLE SQL needed to add missing lease columns & index."""
+        target = set(missing_columns) if missing_columns is not None else set(self.LEASE_COLUMNS)
+        parts = [
+            f"ADD COLUMN `{col}` {col_def}"
+            for col, col_def in self.LEASE_COLUMN_DEFS
+            if col in target
+        ]
+        parts.append(
+            f"ADD INDEX `idx_strider_claim_lease` (`{self._task_state}`, `claim_expires_at`)"
+        )
+        return f"ALTER TABLE `{self._task_table}` " + ", ".join(parts) + ";"
+
+    def _inspect_columns(self, cursor: Any) -> Set[str]:
+        cursor.execute(
+            "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS "
+            "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = %s",
+            (self._task_table,),
+        )
+        rows = cursor.fetchall() or ()
+        return {str(r[0]).lower() for r in rows if r}
+
+    def _has_lease_index(self, cursor: Any) -> bool:
+        cursor.execute(
+            "SELECT INDEX_NAME FROM INFORMATION_SCHEMA.STATISTICS "
+            "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = %s "
+            "AND INDEX_NAME = 'idx_strider_claim_lease'",
+            (self._task_table,),
+        )
+        rows = cursor.fetchall() or ()
+        return bool(rows)
+
+    def ensure_schema(self) -> None:
+        """Idempotently add missing lease columns and lease-expiry index to the task table."""
+        with self._schema_lock:
+            conn, cursor = self._db.get_connection()
+            try:
+                existing = self._inspect_columns(cursor)
+                for col, col_def in self.LEASE_COLUMN_DEFS:
+                    if col.lower() not in existing:
+                        try:
+                            cursor.execute(
+                                f"ALTER TABLE `{self._task_table}` ADD COLUMN `{col}` {col_def}"
+                            )
+                        except Exception as exc:
+                            errno = exc.args[0] if getattr(exc, "args", None) else None
+                            if errno != 1060:  # Duplicate column name
+                                raise
+                if not self._has_lease_index(cursor):
+                    try:
+                        cursor.execute(
+                            f"CREATE INDEX `idx_strider_claim_lease` "
+                            f"ON `{self._task_table}` (`{self._task_state}`, `claim_expires_at`)"
+                        )
+                    except Exception as exc:
+                        errno = exc.args[0] if getattr(exc, "args", None) else None
+                        if errno != 1061:  # Duplicate key name
+                            raise
+                conn.commit()
+                self._schema_verified = True
+                self._use_leased_sql = True
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                raise
+            finally:
+                self._db.close_connection(conn, cursor)
+
+    def _ensure_schema_validated(self) -> None:
+        if self._schema_verified:
+            return
+        with self._schema_lock:
+            if self._schema_verified:
+                return
+            if self._legacy_unleased_mode:
+                warnings.warn(
+                    f"MysqlTaskSource({self._task_table!r}) is running in deprecated "
+                    "legacy_unleased_mode=True without durable lease fencing or expiry reaping "
+                    "(planned for removal in 1.0.0). Run ensure_schema() or migrate lease columns.",
+                    DeprecationWarning,
+                    stacklevel=3,
+                )
+                self._use_leased_sql = False
+                self._schema_verified = True
+                return
+
+            conn, cursor = self._db.get_connection()
+            try:
+                existing = self._inspect_columns(cursor)
+                conn.commit()
+            finally:
+                self._db.close_connection(conn, cursor)
+
+            missing = [c for c in self.LEASE_COLUMNS if c.lower() not in existing]
+            if not missing:
+                self._use_leased_sql = True
+                self._schema_verified = True
+                return
+
+            if self._auto_migrate_schema:
+                # Release lock before ensure_schema acquires it (re-enter cleanly below)
+                pass
+            else:
+                raise MigrationError(
+                    f"MysqlTaskSource table `{self._task_table}` is missing durable lease columns "
+                    f"{missing}. Apply schema migration:\n  {self.migration_sql(missing)}\n"
+                    "Or pass auto_migrate_schema=True / call ensure_schema(), or set "
+                    "legacy_unleased_mode=True temporarily during migration."
+                )
+        # Perform auto-migration outside inner lock branch
+        if self._auto_migrate_schema:
+            self.ensure_schema()
+
     def _cond_and(self) -> str:
         return f" AND ({self._task_condition})" if self._task_condition else ""
 
@@ -405,23 +812,100 @@ class MysqlTaskSource(TaskSource):
         return f" ORDER BY {self._task_order_by}" if self._task_order_by else ""
 
     def claim_tasks(
-        self, limit: int = 100, *, batch_id: Optional[str] = None
+        self,
+        limit: int = 100,
+        *,
+        batch_id: Optional[str] = None,
+        owner_id: str = "",
+        lease_seconds: Optional[float] = None,
     ) -> List[TaskRecord]:
         cap = max(0, int(limit))
         if cap == 0:
             return []
-        cols_sql = ", ".join(f"`{k}`" for k in self._select_keys)
+        self._ensure_schema_validated()
+        eff_lease = max(
+            0.05, float(lease_seconds if lease_seconds is not None else self._lease_seconds)
+        )
+        eff_owner = validate_bounded_identifier(
+            owner_id or self._owner_id, "claim_owner", MAX_CLAIM_OWNER_LENGTH
+        )
+
         # Escape literal `%` inside task_condition / task_order_by (e.g. `LIKE '%foo%'`)
         # so PyMySQL parameterized `query % args` never fails on user SQL wildcards.
         cond_sql = self._cond_and().replace("%", "%%")
         order_sql = self._order_clause().replace("%", "%%")
+
+        if not self._use_leased_sql:
+            cols_sql = ", ".join(f"`{k}`" for k in self._select_keys)
+            base_select = (
+                f"SELECT {cols_sql} FROM `{self._task_table}` "
+                f"WHERE `{self._task_state}` = 0{cond_sql}{order_sql} "
+                f"LIMIT %s"
+            )
+            conn, cursor = self._db.get_connection()
+            rows: Sequence[Tuple[Any, ...]] = ()
+            try:
+                try:
+                    cursor.execute(base_select + " FOR UPDATE SKIP LOCKED", (cap,))
+                except Exception:
+                    cursor.execute(base_select + " FOR UPDATE", (cap,))
+                rows = cursor.fetchall() or ()
+                if not rows:
+                    conn.commit()
+                    return []
+                id_idx = self._select_keys.index("id")
+                ids = [r[id_idx] for r in rows]
+                placeholders = ", ".join(["%s"] * len(ids))
+                update_sql = (
+                    f"UPDATE `{self._task_table}` SET `{self._task_state}` = 2 "
+                    f"WHERE `id` IN ({placeholders}) AND `{self._task_state}` = 0"
+                )
+                cursor.execute(update_sql, tuple(ids))
+                conn.commit()
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                raise
+            finally:
+                self._db.close_connection(conn, cursor)
+
+            claimed_legacy: List[TaskRecord] = []
+            for row in rows:
+                row_dict = dict(zip(self._select_keys, row))
+                tid = str(row_dict["id"])
+                data = {k: row_dict[k] for k in self._task_keys}
+                data.setdefault("id", row_dict["id"])
+                pname = row_dict.get("parser_name")
+                claimed_legacy.append(
+                    TaskRecord(
+                        task_id=tid,
+                        data=data,
+                        parser_name=str(pname) if pname else None,
+                        lease_token=uuid.uuid4().hex,
+                        stable_key=make_bounded_stable_key("mysql", self._task_table, tid),
+                        claim_owner=eff_owner,
+                        batch_id=batch_id,
+                    )
+                )
+            return claimed_legacy
+
+        select_cols = list(self._select_keys)
+        has_attempt_col = "claim_attempt" in select_cols
+        cols_sql = ", ".join(f"`{k}`" for k in select_cols)
+        extra_sql = (
+            ", UNIX_TIMESTAMP(NOW(6))"
+            if has_attempt_col
+            else ", COALESCE(`claim_attempt`, 0), UNIX_TIMESTAMP(NOW(6))"
+        )
         base_select = (
-            f"SELECT {cols_sql} FROM `{self._task_table}` "
+            f"SELECT {cols_sql}{extra_sql} FROM `{self._task_table}` "
             f"WHERE `{self._task_state}` = 0{cond_sql}{order_sql} "
             f"LIMIT %s"
         )
         conn, cursor = self._db.get_connection()
-        rows: Sequence[Tuple[Any, ...]] = ()
+        claimed: List[TaskRecord] = []
         try:
             try:
                 cursor.execute(base_select + " FOR UPDATE SKIP LOCKED", (cap,))
@@ -432,14 +916,51 @@ class MysqlTaskSource(TaskSource):
                 conn.commit()
                 return []
 
-            id_idx = self._select_keys.index("id")
-            ids = [r[id_idx] for r in rows]
-            placeholders = ", ".join(["%s"] * len(ids))
             update_sql = (
-                f"UPDATE `{self._task_table}` SET `{self._task_state}` = 2 "
-                f"WHERE `id` IN ({placeholders}) AND `{self._task_state}` = 0"
+                f"UPDATE `{self._task_table}` "
+                f"SET `{self._task_state}` = 2, "
+                "`claim_token` = %s, "
+                "`claim_owner` = %s, "
+                "`claim_attempt` = COALESCE(`claim_attempt`, 0) + 1, "
+                "`claimed_at` = UNIX_TIMESTAMP(NOW(6)), "
+                "`claim_expires_at` = UNIX_TIMESTAMP(NOW(6)) + %s "
+                f"WHERE `id` = %s AND `{self._task_state}` = 0"
             )
-            cursor.execute(update_sql, tuple(ids))
+            num_select = len(select_cols)
+            for row in rows:
+                row_dict = dict(zip(select_cols, row[:num_select]))
+                if has_attempt_col:
+                    prev_attempt = int(row_dict.get("claim_attempt") or 0)
+                    server_now = float(row[num_select] or time.time())
+                else:
+                    prev_attempt = int(row[num_select] or 0)
+                    server_now = float(row[num_select + 1] or time.time())
+
+                raw_id = row_dict["id"]
+                tid = str(raw_id)
+                token = uuid.uuid4().hex
+                affected = cursor.execute(
+                    update_sql, (token, eff_owner, eff_lease, raw_id)
+                )
+                if not affected:
+                    continue
+                data = {k: row_dict[k] for k in self._task_keys}
+                data.setdefault("id", raw_id)
+                pname = row_dict.get("parser_name")
+                claimed.append(
+                    TaskRecord(
+                        task_id=tid,
+                        data=data,
+                        parser_name=str(pname) if pname else None,
+                        lease_token=token,
+                        attempt=prev_attempt + 1,
+                        stable_key=make_bounded_stable_key("mysql", self._task_table, tid),
+                        claim_owner=eff_owner,
+                        claimed_at=server_now,
+                        lease_expires_at=server_now + eff_lease,
+                        batch_id=batch_id,
+                    )
+                )
             conn.commit()
         except Exception:
             try:
@@ -449,32 +970,31 @@ class MysqlTaskSource(TaskSource):
             raise
         finally:
             self._db.close_connection(conn, cursor)
-
-        claimed: List[TaskRecord] = []
-        for row in rows:
-            row_dict = dict(zip(self._select_keys, row))
-            tid = str(row_dict["id"])
-            data = {k: row_dict[k] for k in self._task_keys}
-            data.setdefault("id", row_dict["id"])
-            pname = row_dict.get("parser_name")
-            claimed.append(
-                TaskRecord(
-                    task_id=tid,
-                    data=data,
-                    parser_name=str(pname) if pname else None,
-                    lease_token=uuid.uuid4().hex,
-                )
-            )
         return claimed
 
-    def _update_state(self, task_id: str, new_state: int) -> bool:
+    def renew_task(
+        self,
+        task_id: str,
+        *,
+        lease_token: str,
+        lease_seconds: Optional[float] = None,
+    ) -> bool:
+        if not lease_token:
+            return False
+        self._ensure_schema_validated()
+        if not self._use_leased_sql:
+            return True
+        eff_lease = max(
+            0.05, float(lease_seconds if lease_seconds is not None else self._lease_seconds)
+        )
         sql = (
-            f"UPDATE `{self._task_table}` SET `{self._task_state}` = %s "
-            f"WHERE `id` = %s"
+            f"UPDATE `{self._task_table}` "
+            "SET `claim_expires_at` = UNIX_TIMESTAMP(NOW(6)) + %s "
+            f"WHERE `id` = %s AND `{self._task_state}` = 2 AND `claim_token` = %s"
         )
         conn, cursor = self._db.get_connection()
         try:
-            affected = cursor.execute(sql, (int(new_state), task_id))
+            affected = cursor.execute(sql, (eff_lease, task_id, lease_token))
             conn.commit()
             return bool(affected)
         except Exception:
@@ -486,8 +1006,76 @@ class MysqlTaskSource(TaskSource):
         finally:
             self._db.close_connection(conn, cursor)
 
-    def ack_task(self, task_id: str, *, lease_token: str = "") -> bool:
-        return self._update_state(task_id, 1)
+    def _update_state_unguarded(
+        self, task_id: str, new_state: int, error: Optional[str] = None
+    ) -> bool:
+        if self._use_leased_sql:
+            sql = (
+                f"UPDATE `{self._task_table}` "
+                f"SET `{self._task_state}` = %s, `claim_token` = '', "
+                "`claim_expires_at` = NULL, `last_error` = COALESCE(%s, `last_error`) "
+                "WHERE `id` = %s"
+            )
+            params: Tuple[Any, ...] = (int(new_state), error, task_id)
+        else:
+            sql = (
+                f"UPDATE `{self._task_table}` SET `{self._task_state}` = %s "
+                "WHERE `id` = %s"
+            )
+            params = (int(new_state), task_id)
+        conn, cursor = self._db.get_connection()
+        try:
+            affected = cursor.execute(sql, params)
+            conn.commit()
+            return bool(affected)
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
+        finally:
+            self._db.close_connection(conn, cursor)
+
+    def ack_task(
+        self,
+        task_id: str,
+        *,
+        lease_token: str = "",
+        allow_unguarded: bool = False,
+    ) -> bool:
+        self._ensure_schema_validated()
+        if not self._use_leased_sql:
+            return self._update_state_unguarded(task_id, 1)
+        if not lease_token:
+            if not allow_unguarded:
+                return False
+            warnings.warn(
+                "MysqlTaskSource.ack_task() called without lease_token under allow_unguarded=True; "
+                "pass lease_token explicitly (planned for removal in 1.0.0).",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            return self._update_state_unguarded(task_id, 1)
+
+        sql = (
+            f"UPDATE `{self._task_table}` "
+            f"SET `{self._task_state}` = 1, `claim_token` = '', `claim_expires_at` = NULL "
+            f"WHERE `id` = %s AND `{self._task_state}` = 2 AND `claim_token` = %s"
+        )
+        conn, cursor = self._db.get_connection()
+        try:
+            affected = cursor.execute(sql, (task_id, lease_token))
+            conn.commit()
+            return bool(affected)
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
+        finally:
+            self._db.close_connection(conn, cursor)
 
     def nack_task(
         self,
@@ -496,14 +1084,143 @@ class MysqlTaskSource(TaskSource):
         lease_token: str = "",
         error: str = "",
         permanent: bool = False,
+        allow_unguarded: bool = False,
     ) -> bool:
-        return self._update_state(task_id, -1 if permanent else 0)
+        self._ensure_schema_validated()
+        cleaned_err = (
+            redact_text(error, max_len=MAX_ERROR_MESSAGE_LENGTH) if error else None
+        )
+        if not self._use_leased_sql:
+            return self._update_state_unguarded(task_id, -1 if permanent else 0, cleaned_err)
+        if not lease_token:
+            if not allow_unguarded:
+                return False
+            warnings.warn(
+                "MysqlTaskSource.nack_task() called without lease_token under allow_unguarded=True; "
+                "pass lease_token explicitly (planned for removal in 1.0.0).",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            return self._update_state_unguarded(task_id, -1 if permanent else 0, cleaned_err)
+
+        sql = (
+            f"UPDATE `{self._task_table}` "
+            f"SET `{self._task_state}` = CASE "
+            "WHEN %s = 1 OR COALESCE(`claim_attempt`, 0) >= %s THEN -1 ELSE 0 END, "
+            "`claim_token` = '', "
+            "`claim_expires_at` = NULL, "
+            "`last_error` = COALESCE(%s, `last_error`) "
+            f"WHERE `id` = %s AND `{self._task_state}` = 2 AND `claim_token` = %s"
+        )
+        conn, cursor = self._db.get_connection()
+        try:
+            affected = cursor.execute(
+                sql,
+                (1 if permanent else 0, self._max_attempts, cleaned_err, task_id, lease_token),
+            )
+            conn.commit()
+            return bool(affected)
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
+        finally:
+            self._db.close_connection(conn, cursor)
+
+    def reap_expired_tasks(self, *, limit: int = 100) -> Tuple[int, int]:
+        cap = max(0, int(limit))
+        if cap == 0:
+            return 0, 0
+        self._ensure_schema_validated()
+        if not self._use_leased_sql:
+            return 0, 0
+
+        cond_sql = self._cond_and().replace("%", "%%")
+        select_sql = (
+            f"SELECT `id`, COALESCE(`claim_attempt`, 0) FROM `{self._task_table}` "
+            f"WHERE `{self._task_state}` = 2 "
+            "AND `claim_expires_at` IS NOT NULL "
+            f"AND `claim_expires_at` <= UNIX_TIMESTAMP(NOW(6)){cond_sql} "
+            "LIMIT %s"
+        )
+        conn, cursor = self._db.get_connection()
+        requeued = 0
+        dead = 0
+        try:
+            try:
+                cursor.execute(select_sql + " FOR UPDATE SKIP LOCKED", (cap,))
+            except Exception:
+                cursor.execute(select_sql + " FOR UPDATE", (cap,))
+            rows = cursor.fetchall() or ()
+            if not rows:
+                conn.commit()
+                return 0, 0
+
+            to_requeue: List[Any] = []
+            to_dead: List[Any] = []
+            for row_id, attempt_val in rows:
+                if int(attempt_val or 0) >= self._max_attempts:
+                    to_dead.append(row_id)
+                else:
+                    to_requeue.append(row_id)
+
+            if to_requeue:
+                ph = ", ".join(["%s"] * len(to_requeue))
+                requeued = int(
+                    cursor.execute(
+                        f"UPDATE `{self._task_table}` "
+                        f"SET `{self._task_state}` = 0, `claim_token` = '', "
+                        "`claim_expires_at` = NULL, "
+                        "`last_error` = 'task lease expired; requeued' "
+                        f"WHERE `id` IN ({ph}) AND `{self._task_state}` = 2 "
+                        "AND `claim_expires_at` <= UNIX_TIMESTAMP(NOW(6))",
+                        tuple(to_requeue),
+                    )
+                    or 0
+                )
+            if to_dead:
+                ph = ", ".join(["%s"] * len(to_dead))
+                dead = int(
+                    cursor.execute(
+                        f"UPDATE `{self._task_table}` "
+                        f"SET `{self._task_state}` = -1, `claim_token` = '', "
+                        "`claim_expires_at` = NULL, "
+                        "`last_error` = 'task lease expired and max_attempts exhausted' "
+                        f"WHERE `id` IN ({ph}) AND `{self._task_state}` = 2 "
+                        "AND `claim_expires_at` <= UNIX_TIMESTAMP(NOW(6))",
+                        tuple(to_dead),
+                    )
+                    or 0
+                )
+            conn.commit()
+            return requeued, dead
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
+        finally:
+            self._db.close_connection(conn, cursor)
 
     def reset_for_new_batch(self) -> int:
-        sql = (
-            f"UPDATE `{self._task_table}` SET `{self._task_state}` = 0 "
-            f"WHERE `{self._task_state}` != 0{self._cond_and()}"
-        )
+        self._ensure_schema_validated()
+        if self._use_leased_sql:
+            sql = (
+                f"UPDATE `{self._task_table}` "
+                f"SET `{self._task_state}` = 0, `claim_token` = '', `claim_owner` = '', "
+                "`claim_attempt` = 0, `claimed_at` = NULL, `claim_expires_at` = NULL, "
+                "`last_error` = NULL "
+                f"WHERE (`{self._task_state}` != 0 OR `claim_token` != '' OR `claim_attempt` != 0)"
+                f"{self._cond_and()}"
+            )
+        else:
+            sql = (
+                f"UPDATE `{self._task_table}` SET `{self._task_state}` = 0 "
+                f"WHERE `{self._task_state}` != 0{self._cond_and()}"
+            )
         conn, cursor = self._db.get_connection()
         try:
             affected = cursor.execute(sql)
@@ -524,7 +1241,14 @@ class MysqlTaskSource(TaskSource):
             f"{self._cond_where()} GROUP BY `{self._task_state}`"
         )
         rows = self._db.find(sql) or ()
-        counts = {"total": 0, "done": 0, "failed": 0, "doing": 0, "todo": 0}
+        counts = {
+            "total": 0,
+            "done": 0,
+            "succeeded": 0,
+            "failed": 0,
+            "doing": 0,
+            "todo": 0,
+        }
         for state, cnt in rows:
             n = int(cnt or 0)
             counts["total"] += n
@@ -533,11 +1257,22 @@ class MysqlTaskSource(TaskSource):
             elif state == 2:
                 counts["doing"] += n
             elif state == 1:
+                counts["succeeded"] += n
                 counts["done"] += n
             elif state == -1:
                 counts["failed"] += n
                 counts["done"] += n
         return counts
+
+    def create_default_dispatch_store(self) -> Optional[Any]:
+        store = MysqlTaskDispatchStore(
+            self._db,
+            task_table=self._task_table,
+            task_state=self._task_state,
+            fenced_with_task_table=self._use_leased_sql,
+        )
+        store.ensure_schema()
+        return store
 
     def close(self) -> None:
         if self._owns_db and hasattr(self._db, "close"):
@@ -547,49 +1282,346 @@ class MysqlTaskSource(TaskSource):
                 pass
 
 
-_REDIS_TASK_CLAIM_LUA = """
-local zkey = KEYS[1]
-local proc_key = KEYS[2]
-local limit = tonumber(ARGV[1])
-local prefix = ARGV[2]
+_REDIS_TASK_ADD_LUA = """
+local pending_key = KEYS[1]
+local payloads_key = KEYS[2]
+local seed_key = KEYS[3]
 
-local popped = redis.call('ZPOPMIN', zkey, limit)
+local score = tonumber(ARGV[1]) or 0
+local retain_seed = tonumber(ARGV[2]) or 0
+local entries = cjson.decode(ARGV[3])
+
+local added = 0
+for _, item in ipairs(entries) do
+    local tid = item[1]
+    local payload = item[2]
+    redis.call('HSET', payloads_key, tid, payload)
+    added = added + tonumber(redis.call('ZADD', pending_key, score, tid))
+    if retain_seed == 1 then
+        redis.call('HSET', seed_key, tid, cjson.encode({payload = payload, score = score}))
+    end
+end
+return added
+"""
+
+_REDIS_TASK_CLAIM_LUA = """
+if redis.replicate_commands then
+    pcall(redis.replicate_commands)
+end
+local pending_key = KEYS[1]
+local payloads_key = KEYS[2]
+local leased_key = KEYS[3]
+local meta_key = KEYS[4]
+local attempt_key = KEYS[5]
+
+local limit = tonumber(ARGV[1]) or 0
+local token_prefix = ARGV[2]
+local owner_id = ARGV[3]
+local lease_seconds = tonumber(ARGV[4]) or 300
+
+if limit <= 0 then
+    return {}
+end
+
+local t = redis.call('TIME')
+local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
+local expires_at = now + lease_seconds
+
+local popped = redis.call('ZPOPMIN', pending_key, limit)
 local out = {}
+local seq = 0
 for i = 1, #popped, 2 do
+    seq = seq + 1
     local member = popped[i]
-    local score = popped[i + 1]
-    local tid = prefix .. ':' .. tostring(i)
-    redis.call('HSET', proc_key, tid, member)
+    local score = tonumber(popped[i + 1]) or 0
+    local payload = redis.call('HGET', payloads_key, member)
+    local tid = member
+    if not payload then
+        -- Legacy raw JSON member pushed directly into pending ZSET
+        tid = 'leg_' .. token_prefix .. '_' .. tostring(seq)
+        payload = member
+        redis.call('HSET', payloads_key, tid, payload)
+    end
+    local attempt = tonumber(redis.call('HINCRBY', attempt_key, tid, 1))
+    local claim_token = token_prefix .. ':' .. tostring(attempt) .. ':' .. tostring(seq)
+    redis.call('ZADD', leased_key, expires_at, tid)
+    redis.call('HSET', meta_key, tid, cjson.encode({
+        claim_token = claim_token,
+        owner = owner_id,
+        attempt = attempt,
+        claimed_at = now,
+        expires_at = expires_at,
+        score = score,
+    }))
     table.insert(out, tid)
-    table.insert(out, member)
-    table.insert(out, score)
+    table.insert(out, payload)
+    table.insert(out, claim_token)
+    table.insert(out, tostring(attempt))
+    table.insert(out, tostring(now))
+    table.insert(out, tostring(expires_at))
 end
 return out
 """
 
-_REDIS_TASK_NACK_LUA = """
-local zkey = KEYS[1]
-local proc_key = KEYS[2]
-local dead_key = KEYS[3]
-local tid = ARGV[1]
-local permanent = tonumber(ARGV[2])
+_REDIS_TASK_RENEW_LUA = """
+if redis.replicate_commands then
+    pcall(redis.replicate_commands)
+end
+local leased_key = KEYS[1]
+local meta_key = KEYS[2]
 
-local member = redis.call('HGET', proc_key, tid)
-if not member then
+local tid = ARGV[1]
+local claim_token = ARGV[2]
+local lease_seconds = tonumber(ARGV[3]) or 300
+
+if not claim_token or claim_token == '' then
     return 0
 end
-redis.call('HDEL', proc_key, tid)
-if permanent == 1 then
-    redis.call('HSET', dead_key, tid, member)
-else
-    redis.call('ZADD', zkey, 0, member)
+if not redis.call('ZSCORE', leased_key, tid) then
+    return 0
+end
+local meta_raw = redis.call('HGET', meta_key, tid)
+if not meta_raw then
+    return 0
+end
+local meta = cjson.decode(meta_raw)
+if meta.claim_token ~= claim_token then
+    return 0
+end
+local t = redis.call('TIME')
+local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
+local expires_at = now + lease_seconds
+meta.expires_at = expires_at
+redis.call('ZADD', leased_key, expires_at, tid)
+redis.call('HSET', meta_key, tid, cjson.encode(meta))
+return 1
+"""
+
+_REDIS_TASK_ACK_LUA = """
+if redis.replicate_commands then
+    pcall(redis.replicate_commands)
+end
+local leased_key = KEYS[1]
+local meta_key = KEYS[2]
+local done_key = KEYS[3]
+local payloads_key = KEYS[4]
+local seed_key = KEYS[5]
+local dead_key = KEYS[6]
+local pending_key = KEYS[7]
+local attempt_key = KEYS[8]
+
+local tid = ARGV[1]
+local claim_token = ARGV[2] or ''
+local allow_unguarded = tonumber(ARGV[3]) or 0
+local retain_seed = tonumber(ARGV[4]) or 0
+local done_ttl = tonumber(ARGV[5]) or 0
+local max_done = tonumber(ARGV[6]) or 0
+
+if not redis.call('ZSCORE', leased_key, tid) then
+    return 0
+end
+local meta_raw = redis.call('HGET', meta_key, tid)
+if allow_unguarded ~= 1 then
+    if claim_token == '' or not meta_raw then
+        return 0
+    end
+    local meta = cjson.decode(meta_raw)
+    if meta.claim_token ~= claim_token then
+        return 0
+    end
+elseif claim_token ~= '' and meta_raw then
+    local meta = cjson.decode(meta_raw)
+    if meta.claim_token ~= claim_token then
+        return 0
+    end
+end
+
+local t = redis.call('TIME')
+local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
+
+redis.call('ZREM', leased_key, tid)
+redis.call('HDEL', meta_key, tid)
+redis.call('HDEL', attempt_key, tid)
+redis.call('ZADD', done_key, now, tid)
+
+if retain_seed ~= 1 then
+    local function maybe_purge_payload(candidate_id)
+        if not redis.call('ZSCORE', pending_key, candidate_id)
+            and not redis.call('ZSCORE', leased_key, candidate_id)
+            and redis.call('HEXISTS', dead_key, candidate_id) == 0
+            and redis.call('HEXISTS', seed_key, candidate_id) == 0 then
+            redis.call('HDEL', payloads_key, candidate_id)
+        end
+    end
+    if done_ttl > 0 then
+        local expired = redis.call('ZRANGEBYSCORE', done_key, '-inf', now - done_ttl, 'LIMIT', 0, 200)
+        for _, eid in ipairs(expired) do
+            redis.call('ZREM', done_key, eid)
+            maybe_purge_payload(eid)
+        end
+    end
+    if max_done > 0 then
+        local total_done = tonumber(redis.call('ZCARD', done_key)) or 0
+        if total_done > max_done then
+            local excess = total_done - max_done
+            local oldest = redis.call('ZRANGE', done_key, 0, excess - 1)
+            for _, oid in ipairs(oldest) do
+                redis.call('ZREM', done_key, oid)
+                maybe_purge_payload(oid)
+            end
+        end
+    end
 end
 return 1
 """
 
+_REDIS_TASK_NACK_LUA = """
+if redis.replicate_commands then
+    pcall(redis.replicate_commands)
+end
+local pending_key = KEYS[1]
+local leased_key = KEYS[2]
+local meta_key = KEYS[3]
+local dead_key = KEYS[4]
+local payloads_key = KEYS[5]
+local attempt_key = KEYS[6]
+
+local tid = ARGV[1]
+local claim_token = ARGV[2] or ''
+local permanent = tonumber(ARGV[3]) or 0
+local err_msg = ARGV[4] or ''
+local max_attempts = tonumber(ARGV[5]) or 0
+local allow_unguarded = tonumber(ARGV[6]) or 0
+
+if not redis.call('ZSCORE', leased_key, tid) then
+    return 0
+end
+local meta_raw = redis.call('HGET', meta_key, tid)
+local meta = nil
+if meta_raw then
+    meta = cjson.decode(meta_raw)
+end
+if allow_unguarded ~= 1 then
+    if claim_token == '' or not meta or meta.claim_token ~= claim_token then
+        return 0
+    end
+elseif claim_token ~= '' and meta and meta.claim_token ~= claim_token then
+    return 0
+end
+
+local t = redis.call('TIME')
+local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
+local score = (meta and tonumber(meta.score)) or 0
+local attempt = (meta and tonumber(meta.attempt)) or tonumber(redis.call('HGET', attempt_key, tid)) or 1
+
+redis.call('ZREM', leased_key, tid)
+redis.call('HDEL', meta_key, tid)
+
+if permanent == 1 or (max_attempts > 0 and attempt >= max_attempts) then
+    local payload = redis.call('HGET', payloads_key, tid) or ''
+    redis.call('HSET', dead_key, tid, cjson.encode({
+        payload = payload,
+        attempts = attempt,
+        last_error = err_msg,
+        failed_at = now,
+        score = score,
+    }))
+    return 2
+end
+
+redis.call('ZADD', pending_key, score, tid)
+return 1
+"""
+
+_REDIS_TASK_REAP_LUA = """
+if redis.replicate_commands then
+    pcall(redis.replicate_commands)
+end
+local pending_key = KEYS[1]
+local leased_key = KEYS[2]
+local meta_key = KEYS[3]
+local dead_key = KEYS[4]
+local payloads_key = KEYS[5]
+local attempt_key = KEYS[6]
+
+local limit = tonumber(ARGV[1]) or 100
+local max_attempts = tonumber(ARGV[2]) or 0
+
+if limit <= 0 then
+    return {0, 0}
+end
+
+local t = redis.call('TIME')
+local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
+local expired = redis.call('ZRANGEBYSCORE', leased_key, '-inf', now, 'LIMIT', 0, limit)
+local requeued = 0
+local dead = 0
+
+for _, tid in ipairs(expired) do
+    local meta_raw = redis.call('HGET', meta_key, tid)
+    local meta = meta_raw and cjson.decode(meta_raw) or nil
+    local score = (meta and tonumber(meta.score)) or 0
+    local attempt = (meta and tonumber(meta.attempt)) or tonumber(redis.call('HGET', attempt_key, tid)) or 1
+    redis.call('ZREM', leased_key, tid)
+    redis.call('HDEL', meta_key, tid)
+    if max_attempts > 0 and attempt >= max_attempts then
+        local payload = redis.call('HGET', payloads_key, tid) or ''
+        redis.call('HSET', dead_key, tid, cjson.encode({
+            payload = payload,
+            attempts = attempt,
+            last_error = 'task lease expired and max_attempts exhausted',
+            failed_at = now,
+            score = score,
+        }))
+        dead = dead + 1
+    else
+        redis.call('ZADD', pending_key, score, tid)
+        requeued = requeued + 1
+    end
+end
+return {requeued, dead}
+"""
+
+_REDIS_TASK_RESET_BATCH_LUA = """
+local pending_key = KEYS[1]
+local payloads_key = KEYS[2]
+local leased_key = KEYS[3]
+local meta_key = KEYS[4]
+local done_key = KEYS[5]
+local dead_key = KEYS[6]
+local attempt_key = KEYS[7]
+local seed_key = KEYS[8]
+
+redis.call('DEL', pending_key, payloads_key, leased_key, meta_key, done_key, dead_key, attempt_key)
+
+local seeds = redis.call('HGETALL', seed_key)
+local restored = 0
+for i = 1, #seeds, 2 do
+    local tid = seeds[i]
+    local seed_obj = cjson.decode(seeds[i + 1])
+    local payload = seed_obj.payload or ''
+    local score = tonumber(seed_obj.score) or 0
+    redis.call('HSET', payloads_key, tid, payload)
+    redis.call('ZADD', pending_key, score, tid)
+    restored = restored + 1
+end
+return restored
+"""
+
 
 class RedisTaskSource(TaskSource):
-    """Redis ZSET TaskSource with atomic Lua claim -> processing hash -> ack/nack."""
+    """
+    Redis Cluster-safe 5-state TaskSource powered by atomic Lua scripts and Redis server TIME.
+
+    States (all co-located in the same Redis Cluster hash-tag slot):
+    - pending ZSET (`task_key`): ready task_ids
+    - payloads HASH: durable task_id -> JSON payload
+    - leased ZSET + meta HASH: active leases scored by server-time expires_at + claim_token fencing
+    - done ZSET: completed task_ids (bounded by TTL/max_done_entries when retain_seed=False)
+    - dead HASH: permanently failed task entries
+    - attempt HASH: per-task claim attempt counter
+    - seed HASH (optional, enabled via retain_seed=True for BatchSpider): canonical batch seed set
+    """
 
     def __init__(
         self,
@@ -597,20 +1629,40 @@ class RedisTaskSource(TaskSource):
         *,
         redis_client: Optional[Any] = None,
         redis_config: Optional[RedisConfig] = None,
+        lease_seconds: float = 300.0,
+        max_attempts: int = 3,
+        owner_id: Optional[str] = None,
+        retain_seed: bool = False,
+        done_ttl_seconds: float = 86400.0,
+        max_done_entries: int = 100_000,
     ):
         import redis
 
         self._task_key = str(task_key)
-        # Preserve Redis Cluster hash tag if caller already included {...}
-        lbrace = self._task_key.find("{")
-        rbrace = self._task_key.find("}", lbrace + 1) if lbrace >= 0 else -1
-        if lbrace >= 0 and rbrace > lbrace + 1:
-            slot_prefix = self._task_key[lbrace : rbrace + 1]
-        else:
-            slot_prefix = f"{{{self._task_key}}}"
+        slot_prefix = _extract_redis_slot_prefix(self._task_key)
+        self._slot_prefix = slot_prefix
         self._zset_key = self._task_key
-        self._proc_key = f"{slot_prefix}:{self._task_key}:processing"
+        self._payloads_key = f"{slot_prefix}:{self._task_key}:payloads"
+        self._leased_key = f"{slot_prefix}:{self._task_key}:leased"
+        # Alias for backward observability references
+        self._proc_key = self._leased_key
+        self._meta_key = f"{slot_prefix}:{self._task_key}:meta"
+        self._done_key = f"{slot_prefix}:{self._task_key}:done"
         self._dead_key = f"{slot_prefix}:{self._task_key}:dead"
+        self._attempt_key = f"{slot_prefix}:{self._task_key}:attempt"
+        self._seed_key = f"{slot_prefix}:{self._task_key}:seed"
+
+        self._lease_seconds = max(0.05, float(lease_seconds))
+        self._max_attempts = max(1, int(max_attempts))
+        self._owner_id = validate_bounded_identifier(
+            owner_id or f"redis_{uuid.uuid4().hex[:12]}",
+            "claim_owner",
+            MAX_CLAIM_OWNER_LENGTH,
+        )
+        self._retain_seed = bool(retain_seed)
+        self._done_ttl_seconds = max(0.0, float(done_ttl_seconds))
+        self._max_done_entries = max(0, int(max_done_entries))
+
         self._owns_client = redis_client is None
         if redis_client is not None:
             self._redis = redis_client
@@ -628,86 +1680,185 @@ class RedisTaskSource(TaskSource):
         else:
             raise ValueError("RedisTaskSource requires explicit redis_client or redis_config")
 
+        self._script_add = self._redis.register_script(_REDIS_TASK_ADD_LUA)
         self._script_claim = self._redis.register_script(_REDIS_TASK_CLAIM_LUA)
+        self._script_renew = self._redis.register_script(_REDIS_TASK_RENEW_LUA)
+        self._script_ack = self._redis.register_script(_REDIS_TASK_ACK_LUA)
         self._script_nack = self._redis.register_script(_REDIS_TASK_NACK_LUA)
-        self._alias_lock = threading.Lock()
-        self._id_aliases: Dict[str, str] = {}
+        self._script_reap = self._redis.register_script(_REDIS_TASK_REAP_LUA)
+        self._script_reset_batch = self._redis.register_script(_REDIS_TASK_RESET_BATCH_LUA)
 
-    def _resolve_proc_id(self, task_id: str, *, pop_alias: bool = False) -> str:
-        with self._alias_lock:
-            mapped = (
-                self._id_aliases.pop(task_id, None)
-                if pop_alias
-                else self._id_aliases.get(task_id)
-            )
-            if mapped is not None:
-                return mapped
-            if pop_alias:
-                for alias_k, target_v in list(self._id_aliases.items()):
-                    if target_v == task_id:
-                        self._id_aliases.pop(alias_k, None)
-        return task_id
+    @property
+    def retain_seed(self) -> bool:
+        return self._retain_seed
 
     def add_tasks(self, tasks: Iterable[Mapping[str, Any]], *, score: float = 0.0) -> int:
-        mapping = {safe_dumps(dict(t)): float(score) for t in tasks}
-        if not mapping:
+        entries: List[Tuple[str, str]] = []
+        for task in tasks:
+            task_dict = dict(task)
+            payload = safe_dumps(task_dict)
+            raw_id = task_dict.get("id")
+            if raw_id is not None and str(raw_id).strip():
+                tid = str(raw_id)
+            else:
+                tid = f"rt_{hashlib.blake2b(payload.encode('utf-8'), digest_size=12).hexdigest()}"
+            validate_bounded_identifier(tid, "task_id", MAX_TASK_ID_LENGTH)
+            entries.append((tid, payload))
+        if not entries:
             return 0
-        return int(self._redis.zadd(self._zset_key, mapping))
+
+        score_val = float(score)
+        added = 0
+        chunk_size = 500
+        for start in range(0, len(entries), chunk_size):
+            batch = [[tid, payload] for tid, payload in entries[start : start + chunk_size]]
+            res = self._script_add(
+                keys=[self._zset_key, self._payloads_key, self._seed_key],
+                args=[
+                    score_val,
+                    1 if self._retain_seed else 0,
+                    json.dumps(batch, separators=(",", ":")),
+                ],
+            )
+            added += int(res or 0)
+        return added
 
     def claim_tasks(
-        self, limit: int = 100, *, batch_id: Optional[str] = None
+        self,
+        limit: int = 100,
+        *,
+        batch_id: Optional[str] = None,
+        owner_id: str = "",
+        lease_seconds: Optional[float] = None,
     ) -> List[TaskRecord]:
         cap = max(0, int(limit))
         if cap == 0:
             return []
-        prefix = uuid.uuid4().hex[:12]
+        eff_lease = max(
+            0.05, float(lease_seconds if lease_seconds is not None else self._lease_seconds)
+        )
+        eff_owner = validate_bounded_identifier(
+            owner_id or self._owner_id, "claim_owner", MAX_CLAIM_OWNER_LENGTH
+        )
+        token_prefix = uuid.uuid4().hex[:16]
         raw = self._script_claim(
-            keys=[self._zset_key, self._proc_key], args=[cap, prefix]
+            keys=[
+                self._zset_key,
+                self._payloads_key,
+                self._leased_key,
+                self._meta_key,
+                self._attempt_key,
+            ],
+            args=[cap, token_prefix, eff_owner, eff_lease],
         )
         records: List[TaskRecord] = []
-        for idx in range(0, len(raw), 3):
+        for idx in range(0, len(raw), 6):
             tid = raw[idx].decode("utf-8") if isinstance(raw[idx], bytes) else str(raw[idx])
-            member = (
+            payload = (
                 raw[idx + 1].decode("utf-8")
                 if isinstance(raw[idx + 1], bytes)
                 else str(raw[idx + 1])
             )
+            claim_token = (
+                raw[idx + 2].decode("utf-8")
+                if isinstance(raw[idx + 2], bytes)
+                else str(raw[idx + 2])
+            )
+            attempt = int(raw[idx + 3])
+            claimed_at = float(raw[idx + 4])
+            expires_at = float(raw[idx + 5])
             try:
-                parsed = safe_loads(member, allow_legacy_literal=True)
+                parsed = safe_loads(payload, allow_legacy_literal=True)
             except Exception as exc:
                 log.error(
                     "RedisTaskSource failed parsing task_id=%s; routing to dead-letter: %s",
                     tid,
                     redact_exception(exc),
                 )
-                self.nack_task(tid, permanent=True, error=redact_exception(exc))
+                self.nack_task(
+                    tid,
+                    lease_token=claim_token,
+                    permanent=True,
+                    error=redact_exception(exc),
+                )
                 continue
             data = dict(parsed) if isinstance(parsed, Mapping) else {"value": parsed}
-            if "id" in data and data["id"] is not None:
-                user_id_str = str(data["id"])
-                if user_id_str != tid:
-                    with self._alias_lock:
-                        self._id_aliases[user_id_str] = tid
-            else:
-                data["id"] = tid
+            data.setdefault("id", tid)
             pname = data.get("parser_name")
             stable_key = (
-                f"redis:{hashlib.blake2b(member.encode('utf-8'), digest_size=12).hexdigest()}"
+                f"redis:{hashlib.blake2b(payload.encode('utf-8'), digest_size=12).hexdigest()}"
             )
             records.append(
                 TaskRecord(
                     task_id=tid,
                     data=data,
                     parser_name=str(pname) if pname else None,
-                    lease_token=tid,
+                    lease_token=claim_token,
+                    attempt=attempt,
                     stable_key=stable_key,
+                    claim_owner=eff_owner,
+                    claimed_at=claimed_at,
+                    lease_expires_at=expires_at,
+                    batch_id=batch_id,
                 )
             )
         return records
 
-    def ack_task(self, task_id: str, *, lease_token: str = "") -> bool:
-        proc_id = self._resolve_proc_id(str(task_id), pop_alias=True)
-        return bool(self._redis.hdel(self._proc_key, proc_id))
+    def renew_task(
+        self,
+        task_id: str,
+        *,
+        lease_token: str,
+        lease_seconds: Optional[float] = None,
+    ) -> bool:
+        if not lease_token:
+            return False
+        eff_lease = max(
+            0.05, float(lease_seconds if lease_seconds is not None else self._lease_seconds)
+        )
+        res = self._script_renew(
+            keys=[self._leased_key, self._meta_key],
+            args=[str(task_id), str(lease_token), eff_lease],
+        )
+        return int(res or 0) == 1
+
+    def ack_task(
+        self,
+        task_id: str,
+        *,
+        lease_token: str = "",
+        allow_unguarded: bool = False,
+    ) -> bool:
+        if not lease_token:
+            if not allow_unguarded:
+                return False
+            warnings.warn(
+                "RedisTaskSource.ack_task() called without lease_token under allow_unguarded=True; "
+                "pass lease_token explicitly (planned for removal in 1.0.0).",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+        res = self._script_ack(
+            keys=[
+                self._leased_key,
+                self._meta_key,
+                self._done_key,
+                self._payloads_key,
+                self._seed_key,
+                self._dead_key,
+                self._zset_key,
+                self._attempt_key,
+            ],
+            args=[
+                str(task_id),
+                str(lease_token or ""),
+                1 if allow_unguarded else 0,
+                1 if self._retain_seed else 0,
+                self._done_ttl_seconds,
+                self._max_done_entries,
+            ],
+        )
+        return int(res or 0) == 1
 
     def nack_task(
         self,
@@ -716,26 +1867,111 @@ class RedisTaskSource(TaskSource):
         lease_token: str = "",
         error: str = "",
         permanent: bool = False,
+        allow_unguarded: bool = False,
     ) -> bool:
-        proc_id = self._resolve_proc_id(str(task_id), pop_alias=True)
-        return bool(
-            self._script_nack(
-                keys=[self._zset_key, self._proc_key, self._dead_key],
-                args=[proc_id, 1 if permanent else 0],
+        if not lease_token:
+            if not allow_unguarded:
+                return False
+            warnings.warn(
+                "RedisTaskSource.nack_task() called without lease_token under allow_unguarded=True; "
+                "pass lease_token explicitly (planned for removal in 1.0.0).",
+                DeprecationWarning,
+                stacklevel=2,
             )
+        cleaned_err = redact_text(error, max_len=MAX_ERROR_MESSAGE_LENGTH) if error else ""
+        res = self._script_nack(
+            keys=[
+                self._zset_key,
+                self._leased_key,
+                self._meta_key,
+                self._dead_key,
+                self._payloads_key,
+                self._attempt_key,
+            ],
+            args=[
+                str(task_id),
+                str(lease_token or ""),
+                1 if permanent else 0,
+                cleaned_err,
+                self._max_attempts,
+                1 if allow_unguarded else 0,
+            ],
         )
+        return int(res or 0) in (1, 2)
+
+    def reap_expired_tasks(self, *, limit: int = 100) -> Tuple[int, int]:
+        cap = max(0, int(limit))
+        if cap == 0:
+            return 0, 0
+        res = self._script_reap(
+            keys=[
+                self._zset_key,
+                self._leased_key,
+                self._meta_key,
+                self._dead_key,
+                self._payloads_key,
+                self._attempt_key,
+            ],
+            args=[cap, self._max_attempts],
+        )
+        if not res or len(res) < 2:
+            return 0, 0
+        return int(res[0] or 0), int(res[1] or 0)
+
+    def reset_for_new_batch(self) -> int:
+        if not self._retain_seed:
+            raise RuntimeError(
+                "RedisTaskSource.reset_for_new_batch() requires retain_seed=True so seed tasks "
+                "are durably preserved across batches."
+            )
+        res = self._script_reset_batch(
+            keys=[
+                self._zset_key,
+                self._payloads_key,
+                self._leased_key,
+                self._meta_key,
+                self._done_key,
+                self._dead_key,
+                self._attempt_key,
+                self._seed_key,
+            ],
+            args=[],
+        )
+        return int(res or 0)
 
     def task_counts(self) -> Dict[str, int]:
-        todo = int(self._redis.zcard(self._zset_key) or 0)
-        doing = int(self._redis.hlen(self._proc_key) or 0)
-        failed = int(self._redis.hlen(self._dead_key) or 0)
+        pipe = self._redis.pipeline(transaction=False)
+        pipe.zcard(self._zset_key)
+        pipe.zcard(self._leased_key)
+        pipe.zcard(self._done_key)
+        pipe.hlen(self._dead_key)
+        if self._retain_seed:
+            pipe.hlen(self._seed_key)
+        vals = pipe.execute()
+        todo = int(vals[0] or 0)
+        doing = int(vals[1] or 0)
+        succeeded = int(vals[2] or 0)
+        failed = int(vals[3] or 0)
+        done_total = succeeded + failed
+        total = todo + doing + done_total
+        if self._retain_seed and len(vals) > 4:
+            total = max(total, int(vals[4] or 0))
         return {
-            "total": todo + doing + failed,
-            "done": failed,
+            "total": total,
+            "done": done_total,
+            "succeeded": succeeded,
             "failed": failed,
             "doing": doing,
             "todo": todo,
         }
+
+    def create_default_dispatch_store(self) -> Optional[Any]:
+        return RedisTaskDispatchStore(
+            self._task_key,
+            redis_client=self._redis,
+            task_leased_key=self._leased_key,
+            task_meta_key=self._meta_key,
+        )
 
     def close(self) -> None:
         if self._owns_client:
@@ -771,7 +2007,12 @@ class InMemoryBatchCoordinator(BatchCoordinator):
         with self._lock:
             return list(self._batches)
 
-    def open_batch(self, *, now: Optional[float] = None) -> Optional[BatchInfo]:
+    def open_batch(
+        self,
+        *,
+        now: Optional[float] = None,
+        on_new_batch: Optional[Callable[[], Any]] = None,
+    ) -> Optional[BatchInfo]:
         ts = self._clock() if now is None else float(now)
         with self._lock:
             if self._active is not None and not self._active.is_done:
@@ -790,6 +2031,8 @@ class InMemoryBatchCoordinator(BatchCoordinator):
                 last = self._batches[-1]
                 if ts < last.started_at + self._interval_seconds:
                     return None
+            if callable(on_new_batch):
+                on_new_batch()
             batch_date, _ = _format_batch_date(ts, self._interval_seconds)
             info = BatchInfo(
                 batch_id=f"batch_{len(self._batches) + 1}_{uuid.uuid4().hex[:8]}",
@@ -865,7 +2108,10 @@ class InMemoryBatchCoordinator(BatchCoordinator):
 
 
 class MysqlBatchCoordinator(BatchCoordinator):
-    """MySQL-backed BatchCoordinator using explicit MysqlDB/MysqlConfig (never global setting)."""
+    """
+    MySQL-backed BatchCoordinator strictly scoped by `batch_name` and MySQL server time
+    (`UNIX_TIMESTAMP(NOW(6))`), using explicit MysqlDB/MysqlConfig (never global setting).
+    """
 
     def __init__(
         self,
@@ -875,11 +2121,22 @@ class MysqlBatchCoordinator(BatchCoordinator):
         batch_interval_days: float = 1.0,
         mysqldb: Optional[Any] = None,
         mysql_config: Optional[MysqlConfig] = None,
+        auto_migrate_schema: bool = False,
+        legacy_unscoped_batch_table: bool = False,
     ):
         self._table = _validate_sql_ident(batch_record_table, "batch_record_table")
-        self.batch_name = str(batch_name)
+        self.batch_name = validate_bounded_identifier(
+            str(batch_name), "batch_name", MAX_BATCH_NAME_LENGTH
+        )
         self._interval_days = float(batch_interval_days)
         self._interval_seconds = max(0.0, self._interval_days * 86400.0)
+        self._auto_migrate_schema = bool(auto_migrate_schema)
+        self._legacy_unscoped_batch_table = bool(legacy_unscoped_batch_table)
+        self._schema_lock = threading.Lock()
+        self._table_ensured = False
+        self._use_batch_name_col = not self._legacy_unscoped_batch_table
+        self._has_finished_at_col = True
+
         self._owns_db = mysqldb is None
         if mysqldb is not None:
             self._db = mysqldb
@@ -902,42 +2159,200 @@ class MysqlBatchCoordinator(BatchCoordinator):
                 write_timeout=mysql_config.write_timeout,
                 max_retries=mysql_config.max_retries,
             )
-        self._table_ensured = False
+
+    def _advisory_lock_name(self) -> str:
+        digest = hashlib.sha256(
+            f"{self._table}:{self.batch_name}".encode("utf-8")
+        ).hexdigest()[:32]
+        return f"strider_batch:{digest}"
+
+    def migration_sql(self) -> str:
+        return (
+            f"ALTER TABLE `{self._table}` "
+            f"ADD COLUMN `batch_name` VARCHAR({MAX_BATCH_NAME_LENGTH}) NOT NULL DEFAULT '', "
+            "ADD COLUMN `finished_at` DATETIME(6) NULL DEFAULT NULL, "
+            "ADD UNIQUE KEY `uniq_batch_name_date` (`batch_name`, `batch_date`), "
+            "ADD INDEX `idx_batch_name_id` (`batch_name`, `id`);"
+        )
+
+    def _inspect_columns(self, cursor: Any) -> Set[str]:
+        cursor.execute(
+            "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS "
+            "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = %s",
+            (self._table,),
+        )
+        rows = cursor.fetchall() or ()
+        return {str(r[0]).lower() for r in rows if r}
+
+    def ensure_schema(self) -> None:
+        """Create batch record table or idempotently add `batch_name` / `finished_at` / indexes."""
+        with self._schema_lock:
+            ddl = (
+                f"CREATE TABLE IF NOT EXISTS `{self._table}` ("
+                "`id` INT UNSIGNED NOT NULL AUTO_INCREMENT,"
+                f"`batch_name` VARCHAR({MAX_BATCH_NAME_LENGTH}) NOT NULL DEFAULT '',"
+                "`batch_date` VARCHAR(32) NOT NULL,"
+                "`total_count` INT NOT NULL DEFAULT 0,"
+                "`done_count` INT NOT NULL DEFAULT 0,"
+                "`fail_count` INT NOT NULL DEFAULT 0,"
+                "`interval` DOUBLE NOT NULL DEFAULT 1,"
+                "`interval_unit` VARCHAR(20) NOT NULL DEFAULT 'day',"
+                "`create_time` DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),"
+                "`update_time` DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),"
+                "`finished_at` DATETIME(6) NULL DEFAULT NULL,"
+                "`is_done` TINYINT NOT NULL DEFAULT 0,"
+                "PRIMARY KEY (`id`),"
+                "UNIQUE KEY `uniq_batch_name_date` (`batch_name`, `batch_date`),"
+                "INDEX `idx_batch_name_id` (`batch_name`, `id`)"
+                ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"
+            )
+            self._db.execute(ddl)
+            conn, cursor = self._db.get_connection()
+            try:
+                existing = self._inspect_columns(cursor)
+                if "batch_name" not in existing:
+                    try:
+                        cursor.execute(
+                            f"ALTER TABLE `{self._table}` "
+                            f"ADD COLUMN `batch_name` VARCHAR({MAX_BATCH_NAME_LENGTH}) NOT NULL DEFAULT ''"
+                        )
+                    except Exception as exc:
+                        errno = exc.args[0] if getattr(exc, "args", None) else None
+                        if errno != 1060:
+                            raise
+                if "finished_at" not in existing:
+                    try:
+                        cursor.execute(
+                            f"ALTER TABLE `{self._table}` "
+                            "ADD COLUMN `finished_at` DATETIME(6) NULL DEFAULT NULL"
+                        )
+                    except Exception as exc:
+                        errno = exc.args[0] if getattr(exc, "args", None) else None
+                        if errno != 1060:
+                            raise
+                for idx_sql in (
+                    f"CREATE INDEX `idx_batch_name_id` ON `{self._table}` (`batch_name`, `id`)",
+                    f"CREATE UNIQUE INDEX `uniq_batch_name_date` ON `{self._table}` (`batch_name`, `batch_date`)",
+                ):
+                    try:
+                        cursor.execute(idx_sql)
+                    except Exception as exc:
+                        errno = exc.args[0] if getattr(exc, "args", None) else None
+                        if errno != 1061:
+                            raise
+                conn.commit()
+                self._use_batch_name_col = True
+                self._has_finished_at_col = True
+                self._table_ensured = True
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                raise
+            finally:
+                self._db.close_connection(conn, cursor)
 
     def _ensure_table(self) -> None:
         if self._table_ensured:
             return
-        ddl = (
-            f"CREATE TABLE IF NOT EXISTS `{self._table}` ("
-            "`id` INT UNSIGNED NOT NULL AUTO_INCREMENT,"
-            "`batch_date` VARCHAR(32) NOT NULL,"
-            "`total_count` INT NOT NULL DEFAULT 0,"
-            "`done_count` INT NOT NULL DEFAULT 0,"
-            "`fail_count` INT NOT NULL DEFAULT 0,"
-            "`interval` DOUBLE NOT NULL DEFAULT 1,"
-            "`interval_unit` VARCHAR(20) NOT NULL DEFAULT 'day',"
-            "`create_time` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,"
-            "`update_time` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,"
-            "`is_done` TINYINT NOT NULL DEFAULT 0,"
-            "PRIMARY KEY (`id`)"
-            ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"
-        )
-        self._db.execute(ddl)
-        self._table_ensured = True
+        with self._schema_lock:
+            if self._table_ensured:
+                return
+            ddl = (
+                f"CREATE TABLE IF NOT EXISTS `{self._table}` ("
+                "`id` INT UNSIGNED NOT NULL AUTO_INCREMENT,"
+                f"`batch_name` VARCHAR({MAX_BATCH_NAME_LENGTH}) NOT NULL DEFAULT '',"
+                "`batch_date` VARCHAR(32) NOT NULL,"
+                "`total_count` INT NOT NULL DEFAULT 0,"
+                "`done_count` INT NOT NULL DEFAULT 0,"
+                "`fail_count` INT NOT NULL DEFAULT 0,"
+                "`interval` DOUBLE NOT NULL DEFAULT 1,"
+                "`interval_unit` VARCHAR(20) NOT NULL DEFAULT 'day',"
+                "`create_time` DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),"
+                "`update_time` DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),"
+                "`finished_at` DATETIME(6) NULL DEFAULT NULL,"
+                "`is_done` TINYINT NOT NULL DEFAULT 0,"
+                "PRIMARY KEY (`id`),"
+                "UNIQUE KEY `uniq_batch_name_date` (`batch_name`, `batch_date`),"
+                "INDEX `idx_batch_name_id` (`batch_name`, `id`)"
+                ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"
+            )
+            self._db.execute(ddl)
+            if self._legacy_unscoped_batch_table:
+                warnings.warn(
+                    f"MysqlBatchCoordinator({self._table!r}, {self.batch_name!r}) is running in "
+                    "deprecated legacy_unscoped_batch_table=True without batch_name isolation "
+                    "(planned for removal in 1.0.0).",
+                    DeprecationWarning,
+                    stacklevel=3,
+                )
+                self._use_batch_name_col = False
+                self._has_finished_at_col = False
+                self._table_ensured = True
+                return
 
-    def _latest_row(self) -> Optional[Tuple[Any, ...]]:
-        self._ensure_table()
-        rows = self._db.find(
-            f"SELECT `id`, `batch_date`, `is_done`, `total_count`, `done_count`, "
-            f"`fail_count`, UNIX_TIMESTAMP(`create_time`) "
-            f"FROM `{self._table}` ORDER BY `id` DESC LIMIT 1"
-        )
-        return rows[0] if rows else None
+            conn, cursor = self._db.get_connection()
+            try:
+                existing = self._inspect_columns(cursor)
+                conn.commit()
+            finally:
+                self._db.close_connection(conn, cursor)
 
-    def open_batch(self, *, now: Optional[float] = None) -> Optional[BatchInfo]:
-        ts = time.time() if now is None else float(now)
+            if "batch_name" in existing:
+                self._use_batch_name_col = True
+                self._has_finished_at_col = "finished_at" in existing
+                self._table_ensured = True
+                return
+
+            if not self._auto_migrate_schema:
+                raise MigrationError(
+                    f"MysqlBatchCoordinator table `{self._table}` is missing required `batch_name` "
+                    f"column for multi-spider batch isolation. Apply schema migration:\n"
+                    f"  {self.migration_sql()}\n"
+                    "Or pass auto_migrate_schema=True / call ensure_schema(), or set "
+                    "legacy_unscoped_batch_table=True temporarily during migration."
+                )
+        if self._auto_migrate_schema:
+            self.ensure_schema()
+
+    def _server_timestamp(self, cursor: Any, now: Optional[float]) -> float:
+        if now is not None:
+            return float(now)
+        cursor.execute("SELECT UNIX_TIMESTAMP(NOW(6))")
+        row = _fetch_one_drained(cursor)
+        if row is not None and row[0] is not None:
+            return float(row[0])
+        return time.time()
+
+    def _latest_row_on_cursor(self, cursor: Any) -> Optional[Tuple[Any, ...]]:
+        if self._use_batch_name_col:
+            cursor.execute(
+                f"SELECT `id`, `batch_date`, `is_done`, `total_count`, `done_count`, "
+                "`fail_count`, UNIX_TIMESTAMP(`create_time`) "
+                f"FROM `{self._table}` WHERE `batch_name` = %s ORDER BY `id` DESC LIMIT 1",
+                (self.batch_name,),
+            )
+        else:
+            cursor.execute(
+                f"SELECT `id`, `batch_date`, `is_done`, `total_count`, `done_count`, "
+                "`fail_count`, UNIX_TIMESTAMP(`create_time`) "
+                f"FROM `{self._table}` ORDER BY `id` DESC LIMIT 1"
+            )
+        return _fetch_one_drained(cursor)
+
+    def open_batch(
+        self,
+        *,
+        now: Optional[float] = None,
+        on_new_batch: Optional[Callable[[], Any]] = None,
+    ) -> Optional[BatchInfo]:
         self._ensure_table()
-        lock_name = f"strider_batch:{self._table}"[:64]
+        lock_name = (
+            self._advisory_lock_name()
+            if self._use_batch_name_col
+            else f"strider_batch:{self._table}"[:64]
+        )
         conn, cursor = self._db.get_connection()
         lock_acquired = False
         try:
@@ -950,12 +2365,8 @@ class MysqlBatchCoordinator(BatchCoordinator):
                 )
             lock_acquired = True
 
-            cursor.execute(
-                f"SELECT `id`, `batch_date`, `is_done`, `total_count`, `done_count`, "
-                f"`fail_count`, UNIX_TIMESTAMP(`create_time`) "
-                f"FROM `{self._table}` ORDER BY `id` DESC LIMIT 1"
-            )
-            latest = _fetch_one_drained(cursor)
+            ts = self._server_timestamp(cursor, now)
+            latest = self._latest_row_on_cursor(cursor)
             if latest is not None:
                 bid, bdate, is_done, total_c, done_c, fail_c, created_ts = latest
                 started = float(created_ts or ts)
@@ -978,6 +2389,11 @@ class MysqlBatchCoordinator(BatchCoordinator):
                     conn.commit()
                     return None
 
+            # Reset TaskSource atomically WHILE holding the batch advisory lock and BEFORE
+            # committing the new batch row so crash/concurrency never produces an empty closed batch!
+            if callable(on_new_batch):
+                on_new_batch()
+
             display_date, sql_datetime = _format_batch_datetime(
                 ts, self._interval_seconds
             )
@@ -987,12 +2403,21 @@ class MysqlBatchCoordinator(BatchCoordinator):
                 if unit == "day"
                 else round(self._interval_days * 24, 4)
             )
-            cursor.execute(
-                f"INSERT INTO `{self._table}` "
-                "(`batch_date`, `total_count`, `done_count`, `fail_count`, `interval`, `interval_unit`, `is_done`) "
-                "VALUES (%s, 0, 0, 0, %s, %s, 0)",
-                (sql_datetime, interval_val, unit),
-            )
+            if self._use_batch_name_col:
+                cursor.execute(
+                    f"INSERT INTO `{self._table}` "
+                    "(`batch_name`, `batch_date`, `total_count`, `done_count`, `fail_count`, "
+                    "`interval`, `interval_unit`, `is_done`) "
+                    "VALUES (%s, %s, 0, 0, 0, %s, %s, 0)",
+                    (self.batch_name, sql_datetime, interval_val, unit),
+                )
+            else:
+                cursor.execute(
+                    f"INSERT INTO `{self._table}` "
+                    "(`batch_date`, `total_count`, `done_count`, `fail_count`, `interval`, `interval_unit`, `is_done`) "
+                    "VALUES (%s, 0, 0, 0, %s, %s, 0)",
+                    (sql_datetime, interval_val, unit),
+                )
             bid = str(cursor.lastrowid)
             conn.commit()
             return BatchInfo(
@@ -1026,14 +2451,29 @@ class MysqlBatchCoordinator(BatchCoordinator):
         done_count: int,
         fail_count: int,
     ) -> None:
+        self._ensure_table()
         conn, cursor = self._db.get_connection()
         try:
-            cursor.execute(
-                f"UPDATE `{self._table}` "
-                "SET `total_count` = %s, `done_count` = %s, `fail_count` = %s "
-                "WHERE `id` = %s",
-                (int(total_count), int(done_count), int(fail_count), int(batch_id)),
-            )
+            if self._use_batch_name_col:
+                cursor.execute(
+                    f"UPDATE `{self._table}` "
+                    "SET `total_count` = %s, `done_count` = %s, `fail_count` = %s "
+                    "WHERE `id` = %s AND `batch_name` = %s",
+                    (
+                        int(total_count),
+                        int(done_count),
+                        int(fail_count),
+                        int(batch_id),
+                        self.batch_name,
+                    ),
+                )
+            else:
+                cursor.execute(
+                    f"UPDATE `{self._table}` "
+                    "SET `total_count` = %s, `done_count` = %s, `fail_count` = %s "
+                    "WHERE `id` = %s",
+                    (int(total_count), int(done_count), int(fail_count), int(batch_id)),
+                )
             conn.commit()
         except Exception:
             try:
@@ -1052,14 +2492,30 @@ class MysqlBatchCoordinator(BatchCoordinator):
         done_count: int = 0,
         fail_count: int = 0,
     ) -> bool:
+        self._ensure_table()
         conn, cursor = self._db.get_connection()
         try:
-            affected = cursor.execute(
-                f"UPDATE `{self._table}` "
-                "SET `total_count` = %s, `done_count` = %s, `fail_count` = %s, `is_done` = 1 "
-                "WHERE `id` = %s",
-                (int(total_count), int(done_count), int(fail_count), int(batch_id)),
-            )
+            finished_sql = ", `finished_at` = NOW(6)" if self._has_finished_at_col else ""
+            if self._use_batch_name_col:
+                affected = cursor.execute(
+                    f"UPDATE `{self._table}` "
+                    f"SET `total_count` = %s, `done_count` = %s, `fail_count` = %s, `is_done` = 1{finished_sql} "
+                    "WHERE `id` = %s AND `batch_name` = %s",
+                    (
+                        int(total_count),
+                        int(done_count),
+                        int(fail_count),
+                        int(batch_id),
+                        self.batch_name,
+                    ),
+                )
+            else:
+                affected = cursor.execute(
+                    f"UPDATE `{self._table}` "
+                    f"SET `total_count` = %s, `done_count` = %s, `fail_count` = %s, `is_done` = 1{finished_sql} "
+                    "WHERE `id` = %s",
+                    (int(total_count), int(done_count), int(fail_count), int(batch_id)),
+                )
             conn.commit()
             return bool(affected)
         except Exception:
@@ -1072,8 +2528,14 @@ class MysqlBatchCoordinator(BatchCoordinator):
             self._db.close_connection(conn, cursor)
 
     def next_batch_at(self, *, now: Optional[float] = None) -> Optional[float]:
-        ts = time.time() if now is None else float(now)
-        latest = self._latest_row()
+        self._ensure_table()
+        conn, cursor = self._db.get_connection()
+        try:
+            ts = self._server_timestamp(cursor, now)
+            latest = self._latest_row_on_cursor(cursor)
+            conn.commit()
+        finally:
+            self._db.close_connection(conn, cursor)
         if latest is None:
             return None
         _, _, is_done, _, _, _, created_ts = latest
@@ -1094,8 +2556,10 @@ class TaskBatchRunner:
     """
     Unified Runtime V2 runner for TaskSpider and BatchSpider.
 
-    Drives task claiming (`TaskSource`), optional batch coordination (`BatchCoordinator`),
-    and whole-request-tree task ack/nack strictly on top of `RuntimeExecutor` + Queue V2.
+    Drives durable-lease task claiming (`TaskSource`), optional batch coordination
+    (`BatchCoordinator`), persistent `TaskDispatch` Outbox + Request-Tree completion
+    tracking (`TaskDispatchStore`), background task lease renewal & expiry reaping,
+    strictly on top of `RuntimeExecutor` + Queue V2.
     """
 
     def __init__(
@@ -1105,16 +2569,23 @@ class TaskBatchRunner:
         parser_registry: ParserRegistry,
         task_source: TaskSource,
         batch_coordinator: Optional[BatchCoordinator] = None,
+        dispatch_store: Optional[TaskDispatchStore] = None,
         min_task_count: int = 100,
         task_limit: int = 100,
         check_task_interval: float = 0.05,
         auto_start_next_batch: bool = True,
         max_batches: Optional[int] = None,
         max_dispatch_retries: int = 3,
+        task_lease_seconds: float = 300.0,
+        task_renew_interval_seconds: Optional[float] = None,
+        task_reap_interval_seconds: float = 2.0,
+        allow_non_durable_callbacks: bool = False,
+        allow_unguarded_task_state_update: bool = False,
         queue: Optional[QueueBackend] = None,
         queue_factory: Optional[Callable[[RuntimeConfig], QueueBackend]] = None,
         pipelines: Optional[List[BasePipeline]] = None,
         pipeline_factory: Optional[Callable[[], List[BasePipeline]]] = None,
+        pipeline_routes: Optional[Mapping[str, Any]] = None,
         downloader_factory: Optional[Callable[[bool], Downloader]] = None,
         render_downloader_factory: Optional[Callable[[], Downloader]] = None,
         receipt_store: Optional[SinkReceiptStore] = None,
@@ -1122,7 +2593,10 @@ class TaskBatchRunner:
         run_id: Optional[str] = None,
         field_encryptor: Optional[QueueFieldEncryptor] = None,
         hook_event_sink: Optional[Callable[[Any], None]] = None,
-        clock: Callable[[], float] = time.time,
+        event_outbox: Optional[EventOutboxStore] = None,
+        event_handlers: Optional[Mapping[str, Callable[[RuntimeEvent], Any]]] = None,
+        event_handler_registry: Optional[EventHandlerRegistry] = None,
+        clock: Optional[Callable[[], float]] = None,
     ):
         self.config = runtime_config
         self.parser_registry = parser_registry
@@ -1134,10 +2608,43 @@ class TaskBatchRunner:
         self._auto_start_next_batch = bool(auto_start_next_batch)
         self._max_batches = max_batches
         self._max_dispatch_retries = max(1, int(max_dispatch_retries))
-        self._clock = clock
+        self._task_lease_seconds = max(0.05, float(task_lease_seconds))
+        self._task_renew_interval_seconds = (
+            max(0.02, float(task_renew_interval_seconds))
+            if task_renew_interval_seconds is not None
+            else max(0.05, min(60.0, self._task_lease_seconds / 3.0))
+        )
+        self._task_reap_interval_seconds = max(0.05, float(task_reap_interval_seconds))
+        self._allow_non_durable_callbacks = bool(
+            allow_non_durable_callbacks or runtime_config.allow_non_durable_callbacks
+        )
+        self._allow_unguarded_task_state_update = bool(allow_unguarded_task_state_update)
+        self._custom_clock = clock
+        self._clock: Callable[[], float] = clock if clock is not None else time.time
         self._stop_event = threading.Event()
+        self._bg_stop_event = threading.Event()
 
-        # Whole-request-tree task completion tracking
+        if dispatch_store is not None:
+            self.dispatch_store: TaskDispatchStore = dispatch_store
+            self._owns_dispatch_store = False
+        else:
+            default_store = None
+            try:
+                default_store = task_source.create_default_dispatch_store()
+            except Exception as exc:
+                log.warning(
+                    "Falling back to InMemoryTaskDispatchStore because default store init failed: %s",
+                    redact_exception(exc),
+                )
+            self.dispatch_store = (
+                default_store
+                if default_store is not None
+                else InMemoryTaskDispatchStore(clock=self._clock)
+            )
+            self._owns_dispatch_store = True
+
+        # Local mirror for diagnostics & compatibility with low-level unit tests;
+        # durable TaskDispatchStore is the authoritative source of truth.
         self._track_lock = threading.Lock()
         self._req_to_task: Dict[str, str] = {}
         self._task_pending_reqs: Dict[str, Set[str]] = {}
@@ -1149,32 +2656,20 @@ class TaskBatchRunner:
         self._task_failure_keys: Dict[str, str] = {}
         self._pre_enqueued_new: Set[Tuple[str, str]] = set()
         self._dispatch_failures: Dict[str, int] = {}
+        self._active_batch_id: Optional[str] = None
+        self._task_renewer_thread: Optional[threading.Thread] = None
+        self._task_reaper_thread: Optional[threading.Thread] = None
+        self._seed_parsers_lock = threading.Lock()
+        self._seed_parsers: Dict[str, Tuple[Any, bool, Optional[threading.Lock]]] = {}
 
         # Executor runs with keep_alive=True internally while TaskBatchRunner controls
         # batch feeding and graceful completion/drain.
-        exec_cfg = RuntimeConfig(
-            spider_name=runtime_config.spider_name,
-            queue_id=runtime_config.queue_id,
-            thread_count=runtime_config.thread_count,
+        # Use dataclasses.replace() so newly added RuntimeConfig governance/encryption/
+        # partitioning fields are never dropped.
+        exec_cfg = replace(
+            runtime_config,
             keep_alive=True,
-            grace_period_seconds=runtime_config.grace_period_seconds,
-            redis=runtime_config.redis,
-            mysql=runtime_config.mysql,
-            transport=runtime_config.transport,
-            retry=runtime_config.retry,
-            pipeline=runtime_config.pipeline,
-            parameters=runtime_config.parameters,
-            queue_backend=runtime_config.queue_backend,
-            queue_governance=runtime_config.queue_governance,
-            worker_group_id=runtime_config.worker_group_id,
-            strict_run_id=runtime_config.strict_run_id,
-            result_conflict_policy=runtime_config.result_conflict_policy,
-            persist_task_result=runtime_config.persist_task_result,
-            fail_on_start_callback_error=runtime_config.fail_on_start_callback_error,
-            queue_partitions=runtime_config.queue_partitions,
-            enable_priority_fairness=runtime_config.enable_priority_fairness,
-            high_priority_threshold=runtime_config.high_priority_threshold,
-            high_priority_burst_limit=runtime_config.high_priority_burst_limit,
+            allow_non_durable_callbacks=self._allow_non_durable_callbacks,
         )
         self.context = RuntimeContext(
             exec_cfg,
@@ -1183,6 +2678,7 @@ class TaskBatchRunner:
             parser_registry=parser_registry,
             pipelines=pipelines,
             pipeline_factory=pipeline_factory,
+            pipeline_routes=pipeline_routes,
             downloader_factory=downloader_factory,
             render_downloader_factory=render_downloader_factory,
             receipt_store=receipt_store,
@@ -1190,35 +2686,45 @@ class TaskBatchRunner:
             run_id=run_id,
             field_encryptor=field_encryptor,
             hook_event_sink=hook_event_sink,
+            event_outbox=event_outbox,
+            event_handlers=event_handlers,
+            event_handler_registry=event_handler_registry,
             on_child_enqueuing=self._on_child_enqueuing,
             on_child_enqueue_aborted=self._on_child_enqueue_aborted,
             on_child_enqueued=self._on_child_enqueued,
             on_task_finished=self._on_request_finished,
+            resolve_task_context=self._resolve_task_context,
+            on_task_state_event_staged=self._on_task_state_event_staged,
+        )
+        if TASK_STATE_EVENT_HANDLER not in self.context.event_handlers:
+            self.context.register_event_handler(
+                TASK_STATE_EVENT_HANDLER, self._handle_task_state_event
+            )
+        self._owner_id = validate_bounded_identifier(
+            f"{self.context.run_id}:runner", "claim_owner", MAX_CLAIM_OWNER_LENGTH
         )
         self.executor = RuntimeExecutor(self.context)
         self.completed_batches: List[BatchInfo] = []
         self.batches_run = 0
         self.tasks_claimed = 0
 
-    def _on_child_enqueuing(self, parent_req_id: str, child_req_id: str) -> None:
-        with self._track_lock:
-            task_id = self._req_to_task.get(parent_req_id)
-            if task_id is None:
-                return
-            if child_req_id in self._req_to_task:
-                return
-            self._req_to_task[child_req_id] = task_id
-            pending = self._task_pending_reqs.setdefault(task_id, set())
-            pending.add(child_req_id)
-            self._pre_enqueued_new.add((parent_req_id, child_req_id))
+    def _resolve_task_context(self, request_id: str) -> Optional[TaskExecutionContext]:
+        return self.dispatch_store.get_request_context(self.context.run_id, request_id)
 
-    def _clear_task_tracking_locked(self, task_id: str) -> Tuple[str, bool, bool]:
-        """Pop per-attempt task tracking/explicit flags & aliases under `_track_lock`."""
+    def _clear_local_tracking_locked(self, task_id: str) -> Tuple[str, bool, bool]:
+        """Pop per-attempt local tracking mirror under `_track_lock`."""
         fail_key = self._task_failure_keys.pop(task_id, task_id)
         was_explicit = task_id in self._explicitly_updated_tasks
         was_batch_explicit = task_id in self._explicitly_batch_updated_tasks
         self._explicitly_updated_tasks.discard(task_id)
         self._explicitly_batch_updated_tasks.discard(task_id)
+        self._task_tokens.pop(task_id, None)
+        self._task_had_failure.pop(task_id, None)
+        pending = self._task_pending_reqs.pop(task_id, None)
+        if pending:
+            for rid in pending:
+                if self._req_to_task.get(rid) == task_id:
+                    self._req_to_task.pop(rid, None)
         for alias_k, target_v in list(self._task_id_aliases.items()):
             if target_v == task_id:
                 self._task_id_aliases.pop(alias_k, None)
@@ -1226,143 +2732,659 @@ class TaskBatchRunner:
                 self._explicitly_batch_updated_tasks.discard(alias_k)
         return fail_key, was_explicit, was_batch_explicit
 
+    def _batch_now_arg(self) -> Optional[float]:
+        """Return injected clock timestamp for tests, or None so MySQL uses server time."""
+        return float(self._custom_clock()) if self._custom_clock is not None else None
+
+    def _open_batch_atomic(self) -> Tuple[Optional[BatchInfo], bool]:
+        """
+        Open a batch passing `on_new_batch=self.task_source.reset_for_new_batch` so
+        the task reset executes atomically inside the coordinator lock BEFORE the new
+        batch becomes visible. Returns (batch_info, reset_already_executed).
+        """
+        assert self.batch_coordinator is not None
+        now_arg = self._batch_now_arg()
+        reset_ran = False
+
+        def _do_reset() -> None:
+            nonlocal reset_ran
+            self.task_source.reset_for_new_batch()
+            reset_ran = True
+
+        try:
+            sig = inspect.signature(self.batch_coordinator.open_batch)
+            supports_hook = "on_new_batch" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD
+                for p in sig.parameters.values()
+            )
+        except (TypeError, ValueError):
+            supports_hook = False
+        if supports_hook:
+            batch = self.batch_coordinator.open_batch(
+                now=now_arg, on_new_batch=_do_reset
+            )
+            return batch, reset_ran
+        # Backward compatibility with custom BatchCoordinator subclasses
+        batch = self.batch_coordinator.open_batch(now=now_arg)
+        return batch, False
+
+    def _apply_completion_decision(self, decision: TreeCompletionDecision) -> None:
+        if decision.action not in ("ack", "nack_dead"):
+            return
+        with self._track_lock:
+            fail_key, local_explicit, local_batch_explicit = (
+                self._clear_local_tracking_locked(decision.task_id)
+            )
+        self._dispatch_failures.pop(fail_key, None)
+        is_explicit = decision.explicit_updated or local_explicit
+        is_batch_explicit = decision.batch_explicit_updated or local_batch_explicit
+        if not is_explicit:
+            if decision.action == "nack_dead":
+                self.task_source.nack_task(
+                    decision.task_id,
+                    lease_token=decision.claim_token,
+                    error=decision.error or "request dead-lettered",
+                    permanent=True,
+                )
+            elif not (is_batch_explicit and isinstance(self.task_source, MysqlTaskSource)):
+                self.task_source.ack_task(
+                    decision.task_id, lease_token=decision.claim_token
+                )
+        if decision.dispatch_id:
+            self.dispatch_store.mark_source_settled(decision.dispatch_id)
+
+    def _on_child_enqueuing(self, parent_req_id: str, child_req_id: str) -> None:
+        registered = self.dispatch_store.register_child_enqueuing(
+            self.context.run_id, parent_req_id, child_req_id
+        )
+        with self._track_lock:
+            task_id = self._req_to_task.get(parent_req_id)
+            if task_id is None and registered:
+                owner = self.dispatch_store.get_node_owner(
+                    self.context.run_id, child_req_id
+                )
+                if owner is not None:
+                    task_id = owner[1]
+            if task_id is None or child_req_id in self._req_to_task:
+                return
+            self._req_to_task[child_req_id] = task_id
+            self._task_pending_reqs.setdefault(task_id, set()).add(child_req_id)
+            self._pre_enqueued_new.add((parent_req_id, child_req_id))
+
     def _on_child_enqueue_aborted(
         self, parent_req_id: str, child_req_id: str
     ) -> None:
-        to_ack: Optional[Tuple[str, str, str]] = None
-        to_nack: Optional[Tuple[str, str, str, str]] = None
-        with self._track_lock:
-            key = (parent_req_id, child_req_id)
-            if key not in self._pre_enqueued_new:
-                return
-            self._pre_enqueued_new.discard(key)
-            task_id = self._req_to_task.pop(child_req_id, None)
-            if task_id is None:
-                return
-            pending = self._task_pending_reqs.get(task_id)
-            if pending is not None:
-                pending.discard(child_req_id)
-                if not pending:
-                    self._task_pending_reqs.pop(task_id, None)
-                    token = self._task_tokens.pop(task_id, "")
-                    fail_err = self._task_had_failure.pop(task_id, None)
-                    fail_key, was_explicit, was_batch_explicit = (
-                        self._clear_task_tracking_locked(task_id)
-                    )
-                    if not was_explicit:
-                        if fail_err is not None:
-                            to_nack = (task_id, token, fail_err, fail_key)
-                        elif not (
-                            was_batch_explicit
-                            and isinstance(self.task_source, MysqlTaskSource)
-                        ):
-                            to_ack = (task_id, token, fail_key)
-        if to_ack is not None:
-            tid, tok, fkey = to_ack
-            self._dispatch_failures.pop(fkey, None)
-            self.task_source.ack_task(tid, lease_token=tok)
-        elif to_nack is not None:
-            tid, tok, err, fkey = to_nack
-            self._dispatch_failures.pop(fkey, None)
-            self.task_source.nack_task(tid, lease_token=tok, error=err, permanent=True)
-
-    def _on_child_enqueued(self, parent_req_id: str, child_req_id: str) -> None:
+        decision = self.dispatch_store.register_child_enqueue_aborted(
+            self.context.run_id, parent_req_id, child_req_id
+        )
         with self._track_lock:
             key = (parent_req_id, child_req_id)
             if key in self._pre_enqueued_new:
-                # Child was already pre-registered in `_on_child_enqueuing` BEFORE enqueue.
-                # Never re-insert here: a fast sibling worker may have already finished it!
+                self._pre_enqueued_new.discard(key)
+                task_id = self._req_to_task.pop(child_req_id, None)
+                if task_id is not None:
+                    pending = self._task_pending_reqs.get(task_id)
+                    if pending is not None:
+                        pending.discard(child_req_id)
+        if decision.action != "none":
+            self._apply_completion_decision(decision)
+
+    def _on_child_enqueued(self, parent_req_id: str, child_req_id: str) -> None:
+        self.dispatch_store.register_child_enqueued(
+            self.context.run_id, parent_req_id, child_req_id
+        )
+        with self._track_lock:
+            key = (parent_req_id, child_req_id)
+            if key in self._pre_enqueued_new:
+                # Child was already pre-registered BEFORE enqueue; never resurrect if fast sibling finished it!
                 self._pre_enqueued_new.discard(key)
                 return
             task_id = self._req_to_task.get(parent_req_id)
             if task_id is None:
                 return
+            owner = self.dispatch_store.get_node_owner(self.context.run_id, child_req_id)
+            if owner is not None and owner[2] != TreeNodeStatus.PENDING.value:
+                return
             if child_req_id not in self._req_to_task:
                 self._req_to_task[child_req_id] = task_id
-                pending = self._task_pending_reqs.setdefault(task_id, set())
-                pending.add(child_req_id)
+                self._task_pending_reqs.setdefault(task_id, set()).add(child_req_id)
 
     def _on_request_finished(
         self, request_id: str, outcome: str, error: Optional[str] = None
     ) -> None:
-        to_ack: Optional[Tuple[str, str, str]] = None
-        to_nack: Optional[Tuple[str, str, str, str]] = None
+        decision = self.dispatch_store.finish_node(
+            self.context.run_id, request_id, outcome, error
+        )
         with self._track_lock:
             task_id = self._req_to_task.pop(request_id, None)
-            if task_id is None:
+            if task_id is not None:
+                if outcome == "dead":
+                    self._task_had_failure[task_id] = error or "request dead-lettered"
+                pending = self._task_pending_reqs.get(task_id)
+                if pending is not None:
+                    pending.discard(request_id)
+        if decision.action != "none":
+            self._apply_completion_decision(decision)
+
+    def _mark_explicit_task(self, task_id: str, *, dispatch_id: str = "") -> None:
+        tid = str(task_id)
+        with self._track_lock:
+            canonical = self._task_id_aliases.get(tid, tid)
+            if not dispatch_id:
+                self._explicitly_updated_tasks.add(tid)
+                self._explicitly_updated_tasks.add(canonical)
+        self.dispatch_store.mark_explicit_updated(
+            self.context.run_id,
+            canonical,
+            batch_explicit=False,
+            dispatch_id=dispatch_id,
+        )
+
+    def _mark_explicit_batch_task(self, task_id: str, *, dispatch_id: str = "") -> None:
+        tid = str(task_id)
+        with self._track_lock:
+            canonical = self._task_id_aliases.get(tid, tid)
+            if not dispatch_id:
+                self._explicitly_batch_updated_tasks.add(tid)
+                self._explicitly_batch_updated_tasks.add(canonical)
+        self.dispatch_store.mark_explicit_updated(
+            self.context.run_id,
+            canonical,
+            batch_explicit=True,
+            dispatch_id=dispatch_id,
+        )
+
+    def _bump_requeue_epoch(self, task_id: str, *, dispatch_id: str = "") -> None:
+        if dispatch_id:
+            bumped = self.dispatch_store.bump_requeue_epoch_for_dispatch(dispatch_id)
+            if bumped > 0:
                 return
-            if outcome == "dead":
-                self._task_had_failure[task_id] = error or "request dead-lettered"
-            pending = self._task_pending_reqs.get(task_id)
-            if pending is not None:
-                pending.discard(request_id)
-                if not pending:
-                    self._task_pending_reqs.pop(task_id, None)
-                    token = self._task_tokens.pop(task_id, "")
-                    fail_err = self._task_had_failure.pop(task_id, None)
-                    fail_key, was_explicit, was_batch_explicit = (
-                        self._clear_task_tracking_locked(task_id)
-                    )
-                    if not was_explicit:
-                        if fail_err is not None:
-                            to_nack = (task_id, token, fail_err, fail_key)
-                        elif not (
-                            was_batch_explicit
-                            and isinstance(self.task_source, MysqlTaskSource)
-                        ):
-                            to_ack = (task_id, token, fail_key)
-        if to_ack is not None:
-            tid, tok, fkey = to_ack
-            self._dispatch_failures.pop(fkey, None)
-            self.task_source.ack_task(tid, lease_token=tok)
-        elif to_nack is not None:
-            tid, tok, err, fkey = to_nack
-            self._dispatch_failures.pop(fkey, None)
-            self.task_source.nack_task(tid, lease_token=tok, error=err, permanent=True)
-
-    def _mark_explicit_task(self, task_id: str) -> None:
         tid = str(task_id)
         with self._track_lock:
             canonical = self._task_id_aliases.get(tid, tid)
-            self._explicitly_updated_tasks.add(tid)
-            self._explicitly_updated_tasks.add(canonical)
+            stable_key = self._task_failure_keys.get(canonical, canonical)
+            batch_str = "" if self._active_batch_id is None else str(self._active_batch_id)
+        self.dispatch_store.bump_requeue_epoch(
+            self.context.run_id, batch_str, stable_key
+        )
 
-    def _mark_explicit_batch_task(self, task_id: str) -> None:
-        tid = str(task_id)
-        with self._track_lock:
-            canonical = self._task_id_aliases.get(tid, tid)
-            self._explicitly_batch_updated_tasks.add(tid)
-            self._explicitly_batch_updated_tasks.add(canonical)
+    def _on_task_state_event_staged(
+        self, task_id: str, dispatch_id: str, state: int
+    ) -> None:
+        """
+        Synchronously mark a dispatch as explicitly managed BEFORE caller ACKs/finalizes
+        its request tree so automatic tree convergence never overrides a pending TaskStateEvent.
+        """
+        self._mark_explicit_task(task_id, dispatch_id=dispatch_id)
+        if int(state) == 0:
+            self._bump_requeue_epoch(task_id, dispatch_id=dispatch_id)
+
+    def _handle_task_state_event(self, event: RuntimeEvent) -> None:
+        """Built-in durable Event Outbox handler for `TaskStateEvent` transitions."""
+        payload = event.payload or {}
+        raw_tid = payload.get("task_id")
+        if raw_tid is None or str(raw_tid) == "":
+            raise ValueError(f"TaskStateEvent {event.event_id} missing task_id")
+        tid = str(raw_tid)
+        state = int(payload.get("state", 1))
+        reason = str(payload.get("reason") or "")
+        lease_token = str(payload.get("lease_token") or "")
+        dispatch_id = str(payload.get("dispatch_id") or "")
+        canonical_tid = tid
+
+        if (not lease_token or not dispatch_id) and event.request_id:
+            ctx = self._resolve_task_context(event.request_id)
+            if ctx is not None and (
+                ctx.task_id == tid
+                or (ctx.user_task_id is not None and ctx.user_task_id == tid)
+            ):
+                canonical_tid = ctx.task_id
+                lease_token = lease_token or ctx.lease_token
+                dispatch_id = dispatch_id or ctx.dispatch_id
+
+        use_unguarded = False
+        if not lease_token:
+            if not self._allow_unguarded_task_state_update:
+                raise PermissionError(
+                    f"TaskStateEvent({tid!r}, state={state}) requires a matching leased "
+                    "task context (lease_token) or allow_unguarded_task_state_update=True."
+                )
+            use_unguarded = True
+
+        if dispatch_id:
+            self._mark_explicit_task(canonical_tid, dispatch_id=dispatch_id)
+            if state == 0:
+                self._bump_requeue_epoch(canonical_tid, dispatch_id=dispatch_id)
+
+        if state == 1:
+            ok = bool(
+                self.task_source.ack_task(
+                    canonical_tid,
+                    lease_token=lease_token,
+                    allow_unguarded=use_unguarded,
+                )
+            )
+            if not ok and dispatch_id:
+                disp = self.dispatch_store.get_dispatch(dispatch_id)
+                if (
+                    disp is not None
+                    and disp.status == TaskDispatchStatus.COMPLETED
+                    and disp.source_settled
+                ):
+                    return
+        else:
+            ok = bool(
+                self.task_source.nack_task(
+                    canonical_tid,
+                    lease_token=lease_token,
+                    error=reason,
+                    permanent=(state == -1),
+                    allow_unguarded=use_unguarded,
+                )
+            )
+            if not ok and state == -1 and dispatch_id:
+                disp = self.dispatch_store.get_dispatch(dispatch_id)
+                if (
+                    disp is not None
+                    and disp.status == TaskDispatchStatus.FAILED
+                    and disp.source_settled
+                ):
+                    return
+
+        if not ok:
+            raise RuntimeError(
+                f"TaskStateEvent({canonical_tid!r}, state={state}) was rejected by TaskSource "
+                "(stale lease_token or task already settled in a different state)"
+            )
+        if dispatch_id:
+            self.dispatch_store.mark_source_settled(dispatch_id)
+        else:
+            self._mark_explicit_task(canonical_tid)
+
+    def _build_v2_parser_bindings(self, batch_date: Optional[str]) -> Dict[str, Any]:
+        bindings: Dict[str, Any] = {
+            "_v2_task_source": self.task_source,
+            "_v2_task_explicit_ack": self._explicitly_updated_tasks,
+            "_v2_mark_explicit_task": self._mark_explicit_task,
+            "_v2_mark_explicit_batch_task": self._mark_explicit_batch_task,
+            "_v2_bump_requeue_epoch": self._bump_requeue_epoch,
+            "_v2_allow_unguarded_task_state_update": self._allow_unguarded_task_state_update,
+        }
+        if batch_date is not None:
+            bindings["_v2_batch_date"] = batch_date
+        else:
+            existing = self.context.get_v2_parser_bindings()
+            if "_v2_batch_date" in existing:
+                bindings["_v2_batch_date"] = existing["_v2_batch_date"]
+        return bindings
 
     def _bind_parsers_v2_state(self, batch_date: Optional[str]) -> None:
+        bindings = self._build_v2_parser_bindings(batch_date)
+        self.context.set_v2_parser_bindings(bindings)
         for _, parser in self.parser_registry.shared_parsers():
-            parser._v2_task_source = self.task_source
-            parser._v2_task_explicit_ack = self._explicitly_updated_tasks
-            parser._v2_mark_explicit_task = self._mark_explicit_task
-            parser._v2_mark_explicit_batch_task = self._mark_explicit_batch_task
-            if batch_date is not None:
-                parser._v2_batch_date = batch_date
+            for bk, bv in bindings.items():
+                try:
+                    setattr(parser, bk, bv)
+                except Exception:
+                    pass
+        with self._seed_parsers_lock:
+            for _, (seed_parser, _, _) in self._seed_parsers.items():
+                for bk, bv in bindings.items():
+                    try:
+                        setattr(seed_parser, bk, bv)
+                    except Exception:
+                        pass
+        for primary_parser in list(self.executor._run_primary_parsers.values()):
+            for bk, bv in bindings.items():
+                try:
+                    setattr(primary_parser, bk, bv)
+                except Exception:
+                    pass
 
-    def _invoke_add_task_hooks(self) -> None:
-        for _, parser in self.parser_registry.shared_parsers():
-            add_fn = getattr(parser, "add_task", None)
-            if callable(add_fn):
-                add_fn()
+    def _get_or_create_seed_parser(
+        self, parser_name: str
+    ) -> Tuple[Any, Optional[threading.Lock]]:
+        bindings = self.context.get_v2_parser_bindings()
+        with self._seed_parsers_lock:
+            cached = self._seed_parsers.get(parser_name)
+            if cached is not None:
+                inst, _, lock = cached
+                for bk, bv in bindings.items():
+                    if getattr(inst, bk, None) is not bv:
+                        try:
+                            setattr(inst, bk, bv)
+                        except Exception:
+                            pass
+                return inst, lock
+            inst, owned, lock = self.parser_registry.create_seed_parser(
+                parser_name,
+                run_state=self.context.get_run_state(parser_name),
+                worker_id=f"{self.config.spider_name}-seed-{parser_name}",
+                v2_bindings=bindings,
+            )
+            self._seed_parsers[parser_name] = (inst, owned, lock)
+            return inst, lock
+
+    def _close_seed_parsers(self) -> None:
+        with self._seed_parsers_lock:
+            items = list(self._seed_parsers.items())
+            self._seed_parsers.clear()
+        for pname, (inst, owned, _) in items:
+            self.parser_registry.close_seed_parser(pname, inst, owned=owned)
+
+    def _invoke_add_task_hooks(
+        self, *, include_shared: bool = True, include_non_shared: bool = True
+    ) -> None:
+        for pname in self.parser_registry.names():
+            is_rp = self.parser_registry.is_run_parser(pname)
+            is_factory = self.parser_registry.has_factory(pname)
+            is_shared = not is_rp and not is_factory
+            if is_shared and not include_shared:
+                continue
+            if not is_shared and not include_non_shared:
+                continue
+            if is_rp:
+                rp = self.parser_registry.get_run_parser(pname)
+                add_fn = getattr(rp, "add_task", None)
+                if callable(add_fn):
+                    self.executor._invoke_optional_arg_hook(
+                        add_fn, self.context.get_run_state(pname)
+                    )
+            else:
+                parser, shared_lock = self._get_or_create_seed_parser(pname)
+                add_fn = getattr(parser, "add_task", None)
+                if callable(add_fn):
+                    lock_ctx = shared_lock if shared_lock is not None else nullcontext()
+                    with lock_ctx:
+                        add_fn()
+
+    def _commit_seed_items(
+        self,
+        items: List[Item],
+        *,
+        buckets: Optional[List[Dict[str, Any]]],
+        seed_req_id: str,
+    ) -> bool:
+        if not items and not buckets:
+            return True
+        return self.context.commit_items(
+            items,
+            request_id=seed_req_id,
+            lease_token="",
+            committed_pipelines=set(),
+            stop_event=self._stop_event,
+            buckets=buckets,
+            invoke_pre_to_db=bool(items and buckets is None),
+        )
+
+    def _publish_dispatch(
+        self,
+        dispatch: TaskDispatchRecord,
+        *,
+        attempt: int = 1,
+        resumed: bool = False,
+        raw_custom_items: Optional[List[Item]] = None,
+        post_callbacks: Sequence[Callable] = (),
+        post_events: Sequence[RuntimeEvent] = (),
+    ) -> int:
+        """
+        Idempotently publish a staged TaskDispatch (seed Items -> Queue V2 requests -> PUBLISHED).
+        Safe to invoke both right after staging and during crash recovery.
+        """
+        if not self.dispatch_store.mark_publishing(
+            dispatch.dispatch_id, claim_token=dispatch.claim_token
+        ):
+            return 0
+
+        fail_key = dispatch.task_stable_key or dispatch.task_id
+        enqueued = 0
+        try:
+            # 1. Commit durable seed Item events with deterministic claim-independent seed_req_id
+            if (dispatch.item_events or raw_custom_items) and not dispatch.seed_items_committed:
+                seed_req_id = compute_deterministic_seed_request_id(
+                    dispatch.run_id, dispatch.batch_id, dispatch.task_stable_key
+                )
+                if raw_custom_items:
+                    ok = self._commit_seed_items(
+                        raw_custom_items, buckets=None, seed_req_id=seed_req_id
+                    )
+                else:
+                    buckets = _buckets_from_item_events(dispatch.item_events)
+                    ok = self._commit_seed_items(
+                        [], buckets=buckets, seed_req_id=seed_req_id
+                    )
+                if not ok:
+                    raise RuntimeError(
+                        f"Failed to commit seed items produced by task_id={dispatch.task_id}"
+                    )
+                self.dispatch_store.mark_seed_items_committed(
+                    dispatch.dispatch_id, claim_token=dispatch.claim_token
+                )
+
+            # 2. Pre-populate local mirror BEFORE enqueuing into Queue V2
+            with self._track_lock:
+                pending_set = self._task_pending_reqs.setdefault(dispatch.task_id, set())
+                self._task_tokens[dispatch.task_id] = dispatch.claim_token
+                self._task_failure_keys[dispatch.task_id] = fail_key
+                for ev in dispatch.request_events:
+                    rid = str(ev["request_id"])
+                    owner = self.dispatch_store.get_node_owner(dispatch.run_id, rid)
+                    if owner is not None and owner[2] == TreeNodeStatus.PENDING.value:
+                        self._req_to_task[rid] = dispatch.task_id
+                        pending_set.add(rid)
+
+            # 3. Idempotently enqueue every deterministic root request into Queue V2
+            for ev in dispatch.request_events:
+                req_id = str(ev["request_id"])
+                owner = self.dispatch_store.get_node_owner(dispatch.run_id, req_id)
+                if (
+                    owner is not None
+                    and owner[0] == dispatch.dispatch_id
+                    and owner[2] in (TreeNodeStatus.SUCCEEDED.value, TreeNodeStatus.DEAD.value)
+                ):
+                    continue
+
+                inserted = self.context.queue.enqueue(
+                    req_id,
+                    str(ev["payload_json"]),
+                    priority=int(ev.get("priority", 300)),
+                    max_retries=self.config.retry.max_retries,
+                )
+                if inserted:
+                    enqueued += 1
+                    continue
+
+                # Window D safe reconciliation: NEVER drop & ACK blindly on duplicate!
+                q_state = self.context.queue.get_request_state(req_id)
+                cur_owner = self.dispatch_store.get_node_owner(dispatch.run_id, req_id)
+                owned_by_self = cur_owner is not None and cur_owner[0] == dispatch.dispatch_id
+                if not owned_by_self:
+                    raise TaskDispatchDuplicateConflictError(
+                        f"Duplicate request_id={req_id!r} is not owned by dispatch_id={dispatch.dispatch_id!r}"
+                    )
+                if q_state == QueueState.SUCCEEDED:
+                    if (
+                        ev.get("explicit_id")
+                        and not resumed
+                        and not dispatch.superseded_prior
+                        and attempt <= 1
+                    ):
+                        raise TaskDispatchDuplicateConflictError(
+                            f"Explicit request_id={req_id!r} was already completed outside "
+                            f"dispatch_id={dispatch.dispatch_id!r}; refusing false task ACK"
+                        )
+                    self.dispatch_store.finish_node(dispatch.run_id, req_id, "succeeded")
+                    with self._track_lock:
+                        self._req_to_task.pop(req_id, None)
+                        ps = self._task_pending_reqs.get(dispatch.task_id)
+                        if ps is not None:
+                            ps.discard(req_id)
+                elif q_state == QueueState.DEAD:
+                    self.dispatch_store.finish_node(
+                        dispatch.run_id,
+                        req_id,
+                        "dead",
+                        "Request already dead-lettered in queue",
+                    )
+                    with self._track_lock:
+                        self._req_to_task.pop(req_id, None)
+                        ps = self._task_pending_reqs.get(dispatch.task_id)
+                        if ps is not None:
+                            ps.discard(req_id)
+                elif q_state == QueueState.UNCERTAIN:
+                    self.dispatch_store.finish_node(
+                        dispatch.run_id,
+                        req_id,
+                        "dead",
+                        "Request parked in sink commit uncertainty",
+                    )
+                    with self._track_lock:
+                        self._req_to_task.pop(req_id, None)
+                        ps = self._task_pending_reqs.get(dispatch.task_id)
+                        if ps is not None:
+                            ps.discard(req_id)
+                elif q_state in (
+                    QueueState.READY,
+                    QueueState.DELAYED,
+                    QueueState.LEASED,
+                ):
+                    # Request is already active in Queue V2 for this task; keep node PENDING!
+                    continue
+                else:
+                    # Rare race: completed/purged between enqueue and state inspect; retry once
+                    if self.context.queue.enqueue(
+                        req_id,
+                        str(ev["payload_json"]),
+                        priority=int(ev.get("priority", 300)),
+                        max_retries=self.config.retry.max_retries,
+                    ):
+                        enqueued += 1
+                    else:
+                        raise RuntimeError(
+                            f"Failed verifying duplicate request_id={req_id!r} state in queue"
+                        )
+
+            # 4. Stage durable RuntimeEvents (merged from call + persisted dispatch record)
+            #    idempotently BEFORE mark_published so crash recovery never loses seed events
+            merged_events: List[RuntimeEvent] = []
+            seen_eids: Set[str] = set()
+            for ev in post_events:
+                if ev.event_id not in seen_eids:
+                    seen_eids.add(ev.event_id)
+                    merged_events.append(ev)
+            for ev_d in dispatch.event_events:
+                ev_obj = RuntimeEvent.from_dict(ev_d)
+                if ev_obj.event_id not in seen_eids:
+                    seen_eids.add(ev_obj.event_id)
+                    merged_events.append(ev_obj)
+            if merged_events:
+                self.context.stage_runtime_events(merged_events)
+
+            # 5. Atomically mark PUBLISHED and converge if zero pending nodes remain
+            decision = self.dispatch_store.mark_published(
+                dispatch.dispatch_id, claim_token=dispatch.claim_token
+            )
+
+            # 6. Execute non-durable callbacks ONLY when explicitly opted in, AFTER PUBLISHED
+            for cb in post_callbacks:
+                cb_name = getattr(cb, "__name__", type(cb).__name__)
+                try:
+                    cb()
+                    self.context.record_hook_event(
+                        request_id=f"{dispatch.run_id}:task:{dispatch.task_id}",
+                        parser_name=self.config.spider_name,
+                        hook_type="task_seed_callback",
+                        status="succeeded",
+                        details={"callback": cb_name, "dispatch_id": dispatch.dispatch_id},
+                    )
+                except Exception as cb_exc:
+                    redacted_cb = redact_exception(cb_exc)
+                    log.error(
+                        "Non-durable task seed callback %s failed for task_id=%s: %s",
+                        cb_name,
+                        dispatch.task_id,
+                        redacted_cb,
+                    )
+                    self.context.record_hook_event(
+                        request_id=f"{dispatch.run_id}:task:{dispatch.task_id}",
+                        parser_name=self.config.spider_name,
+                        hook_type="task_seed_callback",
+                        status="failed",
+                        error=redacted_cb,
+                        details={"callback": cb_name, "dispatch_id": dispatch.dispatch_id},
+                    )
+
+            if decision.action != "none":
+                self._apply_completion_decision(decision)
+            return enqueued
+        except Exception as exc:
+            redacted = redact_exception(exc)
+            log.error(
+                "TaskBatchRunner failed publishing dispatch_id=%s task_id=%s: %s",
+                dispatch.dispatch_id,
+                dispatch.task_id,
+                redacted,
+            )
+            self.dispatch_store.mark_dispatch_failed(
+                dispatch.dispatch_id,
+                claim_token=dispatch.claim_token,
+                error=redacted,
+            )
+            with self._track_lock:
+                self._clear_local_tracking_locked(dispatch.task_id)
+            is_conflict = isinstance(exc, TaskDispatchDuplicateConflictError)
+            is_uncertainty_pause = False
+            if isinstance(exc, SinkCommitUncertaintyError):
+                u_res = exc.result
+                self.context.record_hook_event(
+                    request_id=f"{dispatch.run_id}:task:{dispatch.task_id}",
+                    parser_name=self.config.spider_name,
+                    hook_type="sink_commit_uncertainty",
+                    status="uncertain",
+                    error=redacted,
+                    details={
+                        "dispatch_id": dispatch.dispatch_id,
+                        "pipeline_id": u_res.pipeline_id,
+                        "progress_key": u_res.progress_key,
+                        "delivery_guarantee": u_res.delivery_guarantee,
+                        "in_flight_timeout": u_res.in_flight_timeout,
+                        "table": u_res.table,
+                        "chunk_digest": u_res.chunk_digest,
+                    },
+                )
+                if u_res.delivery_guarantee == DELIVERY_GUARANTEE_AT_LEAST_ONCE:
+                    is_uncertainty_pause = True
+            fails = self._dispatch_failures.get(fail_key, 0) + 1
+            self._dispatch_failures[fail_key] = fails
+            permanent = (
+                is_conflict
+                or is_uncertainty_pause
+                or fails >= self._max_dispatch_retries
+                or attempt >= self._max_dispatch_retries
+            )
+            if permanent:
+                self._dispatch_failures.pop(fail_key, None)
+            self.task_source.nack_task(
+                dispatch.task_id,
+                lease_token=dispatch.claim_token,
+                error=redacted,
+                permanent=permanent,
+            )
+            return enqueued
 
     def _dispatch_task_record(
         self, record: TaskRecord, *, batch_id: Optional[str] = None
     ) -> int:
         names = self.parser_registry.names()
         multi_parser = len(names) > 1
-        targets: List[Tuple[str, Any]] = []
+        target_names: List[str] = []
         if multi_parser and record.parser_name:
             if record.parser_name in self.parser_registry:
-                targets.append((record.parser_name, self.parser_registry.get(record.parser_name)))
+                target_names.append(record.parser_name)
         else:
-            for pname in names:
-                targets.append((pname, self.parser_registry.get(pname)))
+            target_names.extend(names)
 
-        if not targets:
+        if not target_names:
             self.task_source.nack_task(
                 record.task_id,
                 lease_token=record.lease_token,
@@ -1371,15 +3393,21 @@ class TaskBatchRunner:
             )
             return 0
 
-        fail_key = record.stable_key or record.task_id
+        task_stable_key = record.stable_key or make_bounded_stable_key(
+            "task", record.task_id
+        )
+        batch_str = "" if batch_id is None else str(batch_id)
         raw_user_id = record.data.get("id")
+        user_id_str = (
+            str(raw_user_id)
+            if raw_user_id is not None and str(raw_user_id) != record.task_id
+            else None
+        )
         with self._track_lock:
-            # Clear any stale explicit-update flags from a prior re-queued attempt of this task
             self._explicitly_updated_tasks.discard(record.task_id)
             self._explicitly_batch_updated_tasks.discard(record.task_id)
-            self._task_failure_keys[record.task_id] = fail_key
-            if raw_user_id is not None and str(raw_user_id) != record.task_id:
-                user_id_str = str(raw_user_id)
+            self._task_failure_keys[record.task_id] = task_stable_key
+            if user_id_str is not None:
                 self._task_id_aliases[user_id_str] = record.task_id
                 self._explicitly_updated_tasks.discard(user_id_str)
                 self._explicitly_batch_updated_tasks.discard(user_id_str)
@@ -1388,228 +3416,322 @@ class TaskBatchRunner:
         spawned_requests: List[Tuple[str, Request]] = []
         spawned_items: List[Item] = []
         spawned_callbacks: List[Callable] = []
+        spawned_events: List[RuntimeEvent] = []
 
         try:
-            for pname, parser in targets:
-                results = parser.start_requests(task_dict)
-                if results is not None and not isinstance(results, Iterable):
-                    raise TypeError(
-                        f"{pname}.start_requests(task) must return an iterable"
-                    )
-                for res in results or []:
-                    if isinstance(res, Request):
-                        res.parser_name = res.parser_name or pname
-                        spawned_requests.append((pname, res))
-                    elif isinstance(res, Item):
-                        spawned_items.append(res)
-                    elif callable(res):
-                        spawned_callbacks.append(res)
-                    elif res is not None:
-                        raise TypeError(
-                            f"start_requests(task) yielded unsupported type {type(res).__name__}"
-                        )
+            targets: List[Tuple[str, Any, Optional[threading.Lock]]] = []
+            for pname in target_names:
+                parser, shared_lock = self._get_or_create_seed_parser(pname)
+                targets.append((pname, parser, shared_lock))
+
+            now_ev_ts = float(self._clock())
+            dispatch_id = compute_deterministic_dispatch_id(
+                self.context.run_id, batch_id, task_stable_key, record.lease_token
+            )
+            seed_task_ctx = TaskExecutionContext(
+                run_id=self.context.run_id,
+                task_id=record.task_id,
+                lease_token=record.lease_token,
+                dispatch_id=dispatch_id,
+                user_task_id=user_id_str,
+            )
+            with task_execution_context(
+                run_id=self.context.run_id,
+                task_id=record.task_id,
+                lease_token=record.lease_token,
+                dispatch_id=dispatch_id,
+                user_task_id=user_id_str,
+            ):
+                for pname, parser, shared_lock in targets:
+                    lock_ctx = shared_lock if shared_lock is not None else nullcontext()
+                    with lock_ctx:
+                        results = parser.start_requests(task_dict)
+                        if results is not None and not isinstance(results, Iterable):
+                            raise TypeError(
+                                f"{pname}.start_requests(task) must return an iterable"
+                            )
+                        materialized = list(results or [])
+                    for res in materialized:
+                        if isinstance(res, Request):
+                            res.parser_name = res.parser_name or pname
+                            spawned_requests.append((pname, res))
+                        elif isinstance(res, Item):
+                            spawned_items.append(res)
+                        elif isinstance(res, RuntimeEvent):
+                            spawned_events.append(
+                                bind_runtime_event_with_task_context(
+                                    res,
+                                    run_id=self.context.run_id,
+                                    request_id=f"{self.context.run_id}:task:{task_stable_key}",
+                                    parser_name=pname,
+                                    scope=f"task_seed:{batch_str}",
+                                    logical_index=len(spawned_events),
+                                    task_ctx=seed_task_ctx,
+                                    now=now_ev_ts,
+                                )
+                            )
+                        elif callable(res):
+                            if not self._allow_non_durable_callbacks:
+                                raise MigrationError(
+                                    f"{pname}.start_requests(task) yielded a non-durable callable, "
+                                    "which cannot be persisted in TaskDispatch Outbox. Yield a durable "
+                                    "RuntimeEvent (PostCommitEvent, TaskStateEvent, NotificationEvent) "
+                                    "instead, or pass allow_non_durable_callbacks=True temporarily "
+                                    "during migration."
+                                )
+                            warnings.warn(
+                                f"{pname}.start_requests(task) yielded a non-durable callable under "
+                                "allow_non_durable_callbacks=True (best-effort only; planned for removal in 1.0.0).",
+                                DeprecationWarning,
+                                stacklevel=2,
+                            )
+                            spawned_callbacks.append(res)
+                        elif res is not None:
+                            raise TypeError(
+                                f"start_requests(task) yielded unsupported type {type(res).__name__}"
+                            )
 
             if spawned_items:
-                batch_part = f":b{batch_id}" if batch_id is not None else ""
-                seed_req_id = f"{self.context.run_id}{batch_part}:task:{record.task_id}"
-                if self.context.has_pipeline_factory:
-                    pipes = self.context.create_worker_pipelines()
-                    try:
-                        ok = _execute_pipelines_for_items(
-                            pipes,
-                            spawned_items,
-                            request_id=seed_req_id,
-                            lease_token="",
-                            committed_pipelines=set(),
-                            queue=self.context.queue,
-                            batch_max_size=self.config.pipeline.batch_max_size,
-                            run_id=self.context.run_id,
-                            item_dedup=self.context.item_dedup,
-                            receipt_store=self.context.receipt_store,
-                        )
-                    finally:
-                        for p in pipes:
-                            try:
-                                p.close()
-                            except Exception:
-                                pass
-                else:
-                    ok = self.context.commit_items(
-                        spawned_items,
-                        request_id=seed_req_id,
-                        lease_token="",
-                        committed_pipelines=set(),
-                        stop_event=self._stop_event,
-                    )
-                if not ok:
-                    raise RuntimeError(
-                        f"Failed to commit items produced by task_id={record.task_id}"
-                    )
+                _, item_events, has_custom_pipelines = _normalize_items_into_buckets(
+                    spawned_items,
+                    invoke_pre_to_db=True,
+                    item_dedup=self.context.item_dedup,
+                    allow_legacy_item_pipelines=self.config.pipeline.allow_legacy_item_pipelines,
+                )
+            else:
+                item_events, has_custom_pipelines = [], False
 
-            for cb in spawned_callbacks:
-                cb()
+            requeue_epoch = self.dispatch_store.get_requeue_epoch(
+                self.context.run_id, batch_str, task_stable_key
+            )
+            request_events: List[Dict[str, Any]] = []
+            for logical_idx, (pname, req) in enumerate(spawned_requests):
+                explicit_id = getattr(req, "request_id", None)
+                if explicit_id:
+                    req_id = validate_bounded_identifier(
+                        str(explicit_id), "request_id", MAX_REQUEST_ID_LENGTH
+                    )
+                else:
+                    req_id = compute_deterministic_task_request_id(
+                        self.context.run_id,
+                        batch_id,
+                        task_stable_key,
+                        pname,
+                        req,
+                        logical_index=logical_idx,
+                        requeue_epoch=requeue_epoch,
+                    )
+                    req.request_id = req_id
+                payload_json = serialize_request_v2(
+                    req,
+                    request_id=req_id,
+                    run_id=self.context.run_id,
+                    field_encryptor=self.context.field_encryptor,
+                )
+                request_events.append(
+                    {
+                        "request_id": req_id,
+                        "payload_json": payload_json,
+                        "priority": int(getattr(req, "priority", 300)),
+                        "explicit_id": bool(explicit_id),
+                    }
+                )
+
+            dispatch_rec = TaskDispatchRecord(
+                dispatch_id=dispatch_id,
+                run_id=self.context.run_id,
+                batch_id=batch_str,
+                task_id=record.task_id,
+                task_stable_key=task_stable_key,
+                claim_token=record.lease_token,
+                status=TaskDispatchStatus.STAGED,
+                request_events=tuple(request_events),
+                item_events=tuple(item_events),
+                event_events=tuple(ev.to_dict() for ev in spawned_events),
+                created_at=float(self._clock()),
+                updated_at=float(self._clock()),
+                user_task_id=user_id_str,
+            )
+            stage_status, stored = self.dispatch_store.stage_dispatch(dispatch_rec)
+            if stage_status == "stale":
+                log.warning(
+                    "TaskBatchRunner skipped staging stale task_id=%s (lease lost before stage)",
+                    record.task_id,
+                )
+                with self._track_lock:
+                    self._clear_local_tracking_locked(record.task_id)
+                return 0
         except Exception as exc:
+            redacted = redact_exception(exc)
             log.error(
-                "TaskBatchRunner failed dispatching task_id=%s: %s",
+                "TaskBatchRunner failed staging dispatch for task_id=%s: %s",
                 record.task_id,
-                redact_exception(exc),
+                redacted,
             )
             with self._track_lock:
-                self._clear_task_tracking_locked(record.task_id)
-            fails = self._dispatch_failures.get(fail_key, 0) + 1
-            self._dispatch_failures[fail_key] = fails
+                self._clear_local_tracking_locked(record.task_id)
+            is_conflict = isinstance(
+                exc, (TaskDispatchDuplicateConflictError, MigrationError)
+            )
+            fails = self._dispatch_failures.get(task_stable_key, 0) + 1
+            self._dispatch_failures[task_stable_key] = fails
             permanent = (
-                fails >= self._max_dispatch_retries
+                is_conflict
+                or fails >= self._max_dispatch_retries
                 or record.attempt >= self._max_dispatch_retries
             )
             if permanent:
-                self._dispatch_failures.pop(fail_key, None)
+                self._dispatch_failures.pop(task_stable_key, None)
             self.task_source.nack_task(
                 record.task_id,
                 lease_token=record.lease_token,
-                error=redact_exception(exc),
+                error=redacted,
                 permanent=permanent,
             )
             return 0
 
-        if not spawned_requests:
-            self._dispatch_failures.pop(fail_key, None)
-            with self._track_lock:
-                _, is_explicit, is_batch_explicit = self._clear_task_tracking_locked(
-                    record.task_id
-                )
-            if not is_explicit and not (
-                is_batch_explicit and isinstance(self.task_source, MysqlTaskSource)
-            ):
-                self.task_source.ack_task(record.task_id, lease_token=record.lease_token)
-            return 0
+        return self._publish_dispatch(
+            stored,
+            attempt=record.attempt,
+            raw_custom_items=spawned_items if has_custom_pipelines else None,
+            post_callbacks=spawned_callbacks,
+            post_events=spawned_events,
+        )
 
-        # Pre-assign request IDs and register tracking BEFORE enqueueing so fast workers
-        # never finish a request before TaskBatchRunner registers its parent task_id.
-        assigned: List[Tuple[str, Request]] = []
-        skipped_pre_existing = 0
-        with self._track_lock:
-            pending_set = self._task_pending_reqs.setdefault(record.task_id, set())
-            self._task_tokens[record.task_id] = record.lease_token
-            for _, req in spawned_requests:
-                req_id = getattr(req, "request_id", None) or f"req_{uuid.uuid4().hex}"
-                req.request_id = req_id
-                if req_id in self._req_to_task:
-                    skipped_pre_existing += 1
+    def recover_unfinished_dispatches(self) -> int:
+        """
+        1. Settle any terminal COMPLETED / FAILED dispatches whose TaskSource ACK/NACK
+           was interrupted before `source_settled` was persisted (Window C tail compensation).
+        2. Resume any STAGED / PUBLISHING dispatches whose TaskSource lease is still valid;
+           abort dispatches whose lease has already expired.
+        """
+        recovered = 0
+        for disp in self.dispatch_store.list_unsettled_dispatches(self.context.run_id):
+            action = (
+                "nack_dead"
+                if disp.status == TaskDispatchStatus.FAILED
+                else "ack"
+            )
+            self._apply_completion_decision(
+                TreeCompletionDecision(
+                    action=action,
+                    dispatch_id=disp.dispatch_id,
+                    task_id=disp.task_id,
+                    claim_token=disp.claim_token,
+                    error=disp.last_error,
+                    explicit_updated=disp.explicit_updated,
+                    batch_explicit_updated=disp.batch_explicit_updated,
+                )
+            )
+            recovered += 1
+
+        for disp in self.dispatch_store.list_active_dispatches(self.context.run_id):
+            if disp.status in (TaskDispatchStatus.STAGED, TaskDispatchStatus.PUBLISHING):
+                if disp.claim_token and not self.task_source.renew_task(
+                    disp.task_id,
+                    lease_token=disp.claim_token,
+                    lease_seconds=self._task_lease_seconds,
+                ):
+                    self.dispatch_store.abort_dispatch(
+                        disp.dispatch_id,
+                        claim_token=disp.claim_token,
+                        reason="task lease expired before unfinished dispatch recovery",
+                    )
                     continue
-                self._req_to_task[req_id] = record.task_id
-                pending_set.add(req_id)
-                assigned.append((req_id, req))
-
-        enqueued = 0
-        enqueue_error: Optional[Exception] = None
-        unsubmitted_ids: List[str] = []
-        for idx, (req_id, req) in enumerate(assigned):
-            try:
-                self.context.queue.enqueue_request(
-                    req,
-                    request_id=req_id,
-                    run_id=self.context.run_id,
-                    max_retries=self.config.retry.max_retries,
-                    raise_on_duplicate=True,
-                )
-            except QueueDuplicateError:
-                unsubmitted_ids.append(req_id)
-                continue
-            except Exception as exc:
-                enqueue_error = exc
-                unsubmitted_ids.extend(rid for rid, _ in assigned[idx:])
-                break
-            enqueued += 1
-
-        if (
-            unsubmitted_ids
-            or enqueue_error is not None
-            or (enqueued == 0 and skipped_pre_existing > 0)
-        ):
-            should_ack = False
-            should_nack_err: Optional[str] = None
-            with self._track_lock:
-                pending_set = self._task_pending_reqs.get(record.task_id)
-                for rid in unsubmitted_ids:
-                    if self._req_to_task.get(rid) == record.task_id:
-                        self._req_to_task.pop(rid, None)
-                    if pending_set is not None:
-                        pending_set.discard(rid)
-                if enqueue_error is not None:
-                    self._task_had_failure[record.task_id] = redact_exception(
-                        enqueue_error
-                    )
-                if pending_set is not None and not pending_set:
-                    self._task_pending_reqs.pop(record.task_id, None)
-                    self._task_tokens.pop(record.task_id, None)
-                    fail_err = self._task_had_failure.pop(record.task_id, None)
-                    _, was_explicit, was_batch_explicit = (
-                        self._clear_task_tracking_locked(record.task_id)
-                    )
-                    if not was_explicit:
-                        if fail_err is not None:
-                            should_nack_err = fail_err
-                        elif not (
-                            was_batch_explicit
-                            and isinstance(self.task_source, MysqlTaskSource)
-                        ):
-                            should_ack = True
-            if should_nack_err is not None:
-                fails = self._dispatch_failures.get(fail_key, 0) + 1
-                self._dispatch_failures[fail_key] = fails
-                permanent = (
-                    fails >= self._max_dispatch_retries
-                    or record.attempt >= self._max_dispatch_retries
-                )
-                if permanent:
-                    self._dispatch_failures.pop(fail_key, None)
-                self.task_source.nack_task(
-                    record.task_id,
-                    lease_token=record.lease_token,
-                    error=should_nack_err,
-                    permanent=permanent,
-                )
-            elif should_ack:
-                self._dispatch_failures.pop(fail_key, None)
-                self.task_source.ack_task(
-                    record.task_id, lease_token=record.lease_token
-                )
-        return enqueued
+                self._publish_dispatch(disp, resumed=True)
+                recovered += 1
+        return recovered
 
     def _reconcile_orphaned_tracked_requests(self) -> int:
         """
-        Finalize any tracked requests that left active Queue V2 without firing
-        `on_task_finished` (e.g. expired leases moved directly to DEAD by `reap_expired`).
+        Finalize any persisted PENDING request-tree nodes that left active Queue V2 without
+        firing `on_task_finished` (e.g. expired leases moved directly to DEAD by `reap_expired`).
         """
-        with self._track_lock:
-            pending_req_ids = list(self._req_to_task.keys())
-        if not pending_req_ids:
+        pending_nodes = self.dispatch_store.list_pending_nodes(self.context.run_id)
+        if not pending_nodes:
             return 0
         resolved = 0
         q = self.context.queue
-        for req_id in pending_req_ids:
-            if q.has_dead_letter(req_id):
+        for req_id, _ in pending_nodes:
+            q_state = q.get_request_state(req_id)
+            if q_state == QueueState.DEAD:
                 self._on_request_finished(
                     req_id, "dead", "Request expired and moved to dead-letter by reaper"
                 )
                 resolved += 1
-            elif q.is_completed(req_id):
+            elif q_state == QueueState.UNCERTAIN:
+                self._on_request_finished(
+                    req_id, "dead", "Request parked in sink commit uncertainty"
+                )
+                resolved += 1
+            elif q_state == QueueState.SUCCEEDED:
                 self._on_request_finished(req_id, "succeeded")
                 resolved += 1
-            elif not q.is_active_or_dead(req_id):
+            elif q_state is None:
                 self._on_request_finished(
                     req_id, "dead", "Tracked request missing from queue backend"
                 )
                 resolved += 1
         return resolved
 
+    def _task_lease_renewer_loop(self) -> None:
+        while not self._bg_stop_event.wait(self._task_renew_interval_seconds):
+            try:
+                to_renew = list(
+                    self.dispatch_store.list_active_dispatches(self.context.run_id)
+                ) + list(
+                    self.dispatch_store.list_unsettled_dispatches(self.context.run_id)
+                )
+                for disp in to_renew:
+                    if self._bg_stop_event.is_set():
+                        break
+                    if not disp.claim_token:
+                        continue
+                    ok = self.task_source.renew_task(
+                        disp.task_id,
+                        lease_token=disp.claim_token,
+                        lease_seconds=self._task_lease_seconds,
+                    )
+                    if not ok:
+                        if disp.status.is_active:
+                            aborted = self.dispatch_store.abort_dispatch(
+                                disp.dispatch_id,
+                                claim_token=disp.claim_token,
+                                reason="task lease lost during renewal",
+                            )
+                            if aborted:
+                                log.warning(
+                                    "TaskBatchRunner lost TaskSource lease for task_id=%s dispatch_id=%s; aborted dispatch",
+                                    disp.task_id,
+                                    disp.dispatch_id,
+                                )
+                                with self._track_lock:
+                                    if self._task_tokens.get(disp.task_id) == disp.claim_token:
+                                        self._clear_local_tracking_locked(disp.task_id)
+                        elif not disp.source_settled:
+                            # Already terminal & lease gone; mark settled so it never wedges
+                            self.dispatch_store.mark_source_settled(disp.dispatch_id)
+            except Exception as exc:
+                log.warning("TaskLeaseRenewer transient error: %s", redact_exception(exc))
+
+    def _task_source_reaper_loop(self) -> None:
+        while not self._bg_stop_event.wait(self._task_reap_interval_seconds):
+            try:
+                self.task_source.reap_expired_tasks()
+                if self.dispatch_store.list_unsettled_dispatches(self.context.run_id):
+                    self.recover_unfinished_dispatches()
+            except Exception as exc:
+                log.warning("TaskSourceReaper transient error: %s", redact_exception(exc))
+
     def _workers_all_idle(self) -> bool:
         workers = self.executor._workers
         return bool(workers) and all(w.is_idle for w in workers)
 
-    def _run_single_cycle(self, batch: Optional[BatchInfo]) -> None:
+    def _run_single_cycle(
+        self, batch: Optional[BatchInfo], *, batch_reset_done: bool = False
+    ) -> None:
         batch_id = batch.batch_id if batch is not None else None
+        self._active_batch_id = batch_id
         with self._track_lock:
             self._explicitly_updated_tasks.clear()
             self._explicitly_batch_updated_tasks.clear()
@@ -1617,8 +3739,11 @@ class TaskBatchRunner:
             self._task_failure_keys.clear()
         if batch is not None:
             self._bind_parsers_v2_state(batch.batch_date)
-            if batch.is_new:
+            if batch.is_new and not batch_reset_done:
                 self.task_source.reset_for_new_batch()
+
+        # Resume any unfinished STAGED/PUBLISHING dispatches or unsettled tail ACK/NACKs
+        self.recover_unfinished_dispatches()
 
         while not self._stop_event.is_set():
             if self.executor.error is not None:
@@ -1630,7 +3755,10 @@ class TaskBatchRunner:
             if stats.active < self._min_task_count:
                 attempted_claim = True
                 claimed = self.task_source.claim_tasks(
-                    limit=self._task_limit, batch_id=batch_id
+                    limit=self._task_limit,
+                    batch_id=batch_id,
+                    owner_id=self._owner_id,
+                    lease_seconds=self._task_lease_seconds,
                 )
                 if claimed:
                     self.tasks_claimed += len(claimed)
@@ -1649,18 +3777,20 @@ class TaskBatchRunner:
             if attempted_claim and not claimed:
                 stats_after = self.context.queue.stats()
                 if stats_after.active == 0 and self._workers_all_idle():
-                    with self._track_lock:
-                        has_tracked = bool(self._task_pending_reqs)
-                    if has_tracked:
+                    if self.dispatch_store.list_pending_nodes(self.context.run_id):
                         self._reconcile_orphaned_tracked_requests()
-                with self._track_lock:
-                    tracked_in_flight = len(self._task_pending_reqs)
+                active_dispatches = self.dispatch_store.count_active_dispatches(
+                    self.context.run_id
+                )
                 if (
                     stats_after.active == 0
-                    and tracked_in_flight == 0
+                    and active_dispatches == 0
                     and self._workers_all_idle()
                 ):
                     tc_check = self.task_source.task_counts()
+                    if int(tc_check.get("doing", 0)) > 0:
+                        self.task_source.reap_expired_tasks()
+                        tc_check = self.task_source.task_counts()
                     if (
                         int(tc_check.get("todo", 0)) == 0
                         and int(tc_check.get("doing", 0)) == 0
@@ -1695,33 +3825,66 @@ class TaskBatchRunner:
             )
             self.batches_run += 1
 
+    def _close_owned_dispatch_store(self) -> None:
+        if self._owns_dispatch_store:
+            try:
+                self.dispatch_store.close()
+            except Exception:
+                pass
+
     def run_blocking(self) -> None:
+        initial_batch: Optional[BatchInfo] = None
+        initial_reset_done = False
         try:
             self._bind_parsers_v2_state(None)
-            self._invoke_add_task_hooks()
+            # Invoke shared-parser add_task hooks before opening the initial batch
+            # (preserves legacy contract where add_task() populates task_source first).
+            self._invoke_add_task_hooks(include_shared=True, include_non_shared=False)
 
             if self.batch_coordinator is not None:
-                initial_batch = self.batch_coordinator.open_batch(now=self._clock())
+                initial_batch, initial_reset_done = self._open_batch_atomic()
                 if initial_batch is None and not self.config.keep_alive:
+                    self._close_seed_parsers()
+                    self._close_owned_dispatch_store()
                     self.context.close()
                     return
                 if initial_batch is not None:
                     self._bind_parsers_v2_state(initial_batch.batch_date)
-            else:
-                initial_batch = None
+
+            # Start run-level parsers (RunParser.start / factory start_callback / shared
+            # start_callback) strictly AFTER batch_date is bound and BEFORE any seed/worker
+            # parser executes so `run_state` and `_v2_batch_date` are both initialized.
+            self.executor.ensure_parsers_started()
+            self._invoke_add_task_hooks(include_shared=False, include_non_shared=True)
         except BaseException:
-            self.context.close()
+            self._close_seed_parsers()
+            self._close_owned_dispatch_store()
+            self.executor._finalize_run_resources()
             raise
 
-        handle = self.executor.start_run(seed=False)
-        # Wait briefly until executor workers are up (or failed during start_callback)
-        deadline = time.monotonic() + 5.0
-        while not self.executor._workers and handle.is_alive() and time.monotonic() < deadline:
-            if self.executor.error is not None:
-                break
-            time.sleep(0.01)
-
+        handle = None
         try:
+            handle = self.executor.start_run(seed=False)
+            # Wait briefly until executor workers are up (or failed during start_callback)
+            deadline = time.monotonic() + 5.0
+            while not self.executor._workers and handle.is_alive() and time.monotonic() < deadline:
+                if self.executor.error is not None:
+                    break
+                time.sleep(0.01)
+
+            self._task_renewer_thread = threading.Thread(
+                target=self._task_lease_renewer_loop,
+                name=f"{self.config.spider_name}-task-lease-renewer",
+                daemon=True,
+            )
+            self._task_reaper_thread = threading.Thread(
+                target=self._task_source_reaper_loop,
+                name=f"{self.config.spider_name}-task-source-reaper",
+                daemon=True,
+            )
+            self._task_renewer_thread.start()
+            self._task_reaper_thread.start()
+
             if self.executor.error is not None:
                 raise self.executor.error
 
@@ -1729,13 +3892,16 @@ class TaskBatchRunner:
                 self._run_single_cycle(None)
             else:
                 batch = initial_batch
+                reset_done = initial_reset_done
                 while not self._stop_event.is_set():
                     if batch is None:
-                        batch = self.batch_coordinator.open_batch(now=self._clock())
+                        batch, reset_done = self._open_batch_atomic()
                     if batch is None:
                         if not self.config.keep_alive:
                             break
-                        next_at = self.batch_coordinator.next_batch_at(now=self._clock())
+                        next_at = self.batch_coordinator.next_batch_at(
+                            now=self._batch_now_arg()
+                        )
                         wait_s = (
                             min(
                                 self._check_task_interval,
@@ -1747,18 +3913,41 @@ class TaskBatchRunner:
                         self._stop_event.wait(wait_s)
                         continue
 
-                    self._run_single_cycle(batch)
+                    self._run_single_cycle(batch, batch_reset_done=reset_done)
                     batch = None
+                    reset_done = False
                     if self._max_batches is not None and self.batches_run >= self._max_batches:
                         break
                     if not self._auto_start_next_batch and not self.config.keep_alive:
                         break
-                    next_at = self.batch_coordinator.next_batch_at(now=self._clock())
+                    next_at = self.batch_coordinator.next_batch_at(
+                        now=self._batch_now_arg()
+                    )
                     if next_at is not None and not self.config.keep_alive:
                         break
         finally:
-            self.executor.stop(graceful=True)
-            handle.join(timeout=max(5.0, self.config.grace_period_seconds + 2.0))
+            self._stop_event.set()
+            # P1-5: Close seed parsers BEFORE executor stops/runs RunParser.finish(run_state)
+            # so seed parser close() still sees live run_state while no further dispatches occur.
+            self._close_seed_parsers()
+            # Keep _task_renewer_thread alive while executor gracefully drains in-flight requests!
+            if handle is not None:
+                self.executor.stop(graceful=True)
+                handle.join(timeout=max(5.0, self.config.grace_period_seconds + 2.0))
+            else:
+                self.executor._finalize_run_resources()
+            self._bg_stop_event.set()
+            for t in (self._task_renewer_thread, self._task_reaper_thread):
+                if t is not None and t.is_alive():
+                    t.join(timeout=2.0)
+            if handle is None or not handle.is_alive():
+                self._close_owned_dispatch_store()
+            else:
+                log.error(
+                    "TaskBatchRunner shutdown grace period expired with live executor thread; "
+                    "deferring dispatch_store.close() until executor finalization completes"
+                )
+                self.executor.add_finalized_callback(self._close_owned_dispatch_store)
 
         if self.executor.error is not None:
             raise self.executor.error

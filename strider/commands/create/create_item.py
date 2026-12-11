@@ -94,11 +94,8 @@ class CreateItem:
         propertys = ""
         for column in columns:
             column_name = column[0]
-            column_type = column[1]
-            is_nullable = column[2]
             column_default = column[3]
             column_extra = column[4]
-            column_key = column[5]
             column_comment = column[6]
 
             try:

@@ -8,7 +8,7 @@ Created on 2018-07-25 11:41:57
 @email:  boris_liu@foxmail.com
 """
 import os
-from typing import Any, Dict, Iterable, Optional
+from typing import Any, Iterable, Optional
 
 import strider.utils.tools as tools
 from strider.core.exceptions import SpiderRuntimeError
@@ -159,8 +159,19 @@ class RunParser:
         return {}
 
     def seed(self) -> Iterable[Any]:
-        """Yield initial Request, Item, or callable seeds for this run."""
+        """Yield initial Request, Item, or RuntimeEvent seeds for this run."""
         return ()
+
+    def add_task(self, run_state: Any = None) -> None:
+        """Optional hook invoked before TaskSpider/BatchSpider starts claiming tasks."""
+        pass
+
+    def create_seed_parser(self, run_state: Any = None) -> WorkerParser:
+        """
+        Create a dedicated seed parser instance for TaskSpider/BatchSpider task dispatch.
+        By default delegates to `create_worker_parser("__seed__", run_state)`.
+        """
+        return self.create_worker_parser("__seed__", run_state)
 
     def create_worker_parser(
         self, worker_id: str, run_state: Any = None
@@ -220,19 +231,88 @@ class TaskParser(BaseParser):
         """
         v2_source = self.__dict__.get("_v2_task_source")
         if v2_source is not None:
+            import warnings
+            from strider.core.task_dispatch import get_task_execution_context
+
             tid = str(task_id)
-            if state == 1:
-                ok = bool(v2_source.ack_task(tid))
+            ctx = get_task_execution_context()
+            matched = (
+                ctx is not None
+                and bool(ctx.lease_token)
+                and (ctx.task_id == tid or (ctx.user_task_id is not None and ctx.user_task_id == tid))
+            )
+            if matched:
+                canonical_tid = ctx.task_id
+                lease_token = ctx.lease_token
+                use_unguarded = False
             else:
-                ok = bool(v2_source.nack_task(tid, permanent=(state == -1)))
-            if ok:
+                allow_unguarded = bool(
+                    self.__dict__.get("_v2_allow_unguarded_task_state_update", False)
+                )
+                if not allow_unguarded:
+                    raise PermissionError(
+                        f"update_task_state({tid!r}, state={state}) requires an active leased "
+                        "task execution context (matching task_id + lease_token). Invoke it inside "
+                        "the task's request callback, rely on automatic Request-Tree ACK/NACK, or "
+                        "set allow_unguarded_task_state_update=True temporarily during migration."
+                    )
+                warnings.warn(
+                    f"update_task_state({tid!r}, state={state}) called without matching lease_token "
+                    "context under allow_unguarded_task_state_update=True (planned for removal in 1.0.0).",
+                    DeprecationWarning,
+                    stacklevel=2,
+                )
+                canonical_tid = tid
+                lease_token = ""
+                use_unguarded = True
+
+            matched_dispatch_id = ctx.dispatch_id if matched else ""
+            # Mark explicit update & bump requeue epoch BEFORE releasing the task in TaskSource
+            # so a fast re-claim never observes a stale requeue_epoch or gets mis-marked!
+            if matched and matched_dispatch_id:
                 mark_fn = self.__dict__.get("_v2_mark_explicit_task")
                 if callable(mark_fn):
-                    mark_fn(tid)
+                    try:
+                        mark_fn(canonical_tid, dispatch_id=matched_dispatch_id)
+                    except TypeError:
+                        mark_fn(canonical_tid)
+                if state == 0:
+                    bump_fn = self.__dict__.get("_v2_bump_requeue_epoch")
+                    if callable(bump_fn):
+                        try:
+                            bump_fn(canonical_tid, dispatch_id=matched_dispatch_id)
+                        except TypeError:
+                            bump_fn(canonical_tid)
+
+            if state == 1:
+                ok = bool(
+                    v2_source.ack_task(
+                        canonical_tid,
+                        lease_token=lease_token,
+                        allow_unguarded=use_unguarded,
+                    )
+                )
+            else:
+                ok = bool(
+                    v2_source.nack_task(
+                        canonical_tid,
+                        lease_token=lease_token,
+                        permanent=(state == -1),
+                        allow_unguarded=use_unguarded,
+                    )
+                )
+            if ok and not (matched and matched_dispatch_id):
+                mark_fn = self.__dict__.get("_v2_mark_explicit_task")
+                if callable(mark_fn):
+                    mark_fn(canonical_tid)
                 else:
                     tracker = self.__dict__.get("_v2_task_explicit_ack")
                     if isinstance(tracker, set):
-                        tracker.add(tid)
+                        tracker.add(canonical_tid)
+                if state == 0:
+                    bump_fn = self.__dict__.get("_v2_bump_requeue_epoch")
+                    if callable(bump_fn):
+                        bump_fn(canonical_tid)
             return
 
         kwargs["id"] = task_id

@@ -7,10 +7,13 @@ mutating global `strider.setting`.
 
 import inspect
 import threading
-from typing import Any, Callable, Dict, Iterable, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional
+import warnings
 
 import strider.setting as setting
+from strider.core.events import EventHandlerRegistry, EventOutboxStore, RuntimeEvent
 from strider.core.exceptions import MigrationError
+from strider.utils.log import log
 from strider.core.runtime import (
     MysqlConfig,
     PipelineConfig,
@@ -183,9 +186,22 @@ def build_runtime_config_from_spider(
     persist_task_result: bool = True,
     fail_on_start_callback_error: bool = True,
     queue_partitions: int = 1,
+    queue_capacity_mode: str = "strict_global",
+    queue_child_affinity: str = "hash",
     enable_priority_fairness: bool = False,
     high_priority_threshold: int = 100,
     high_priority_burst_limit: int = 4,
+    require_queue_encryption: bool = False,
+    require_idempotent_sinks: bool = False,
+    allow_legacy_item_pipelines: bool = False,
+    sink_concurrency: int = 1,
+    sink_timeout_seconds: float = 30.0,
+    allow_non_durable_callbacks: bool = False,
+    allow_degraded_queue_capabilities: bool = False,
+    require_atomic_child_enqueue: Optional[bool] = None,
+    allow_in_memory_item_dedup: bool = False,
+    item_dedup_backend: str = "auto",
+    item_dedup_ttl_seconds: Optional[float] = 86400.0 * 7,
 ) -> RuntimeConfig:
     """
     Build an isolated, immutable RuntimeConfig from a legacy Spider/AirSpider class
@@ -257,6 +273,12 @@ def build_runtime_config_from_spider(
             pipelines=merged["ITEM_PIPELINES"],
             batch_max_size=merged["ITEM_UPLOAD_BATCH_MAX_SIZE"],
             enable_item_dedup=merged["ITEM_FILTER_ENABLE"],
+            allow_in_memory_item_dedup=bool(allow_in_memory_item_dedup),
+            item_dedup_backend=str(item_dedup_backend),
+            item_dedup_ttl_seconds=item_dedup_ttl_seconds,
+            sink_timeout_seconds=float(sink_timeout_seconds),
+            sink_concurrency=max(1, int(sink_concurrency)),
+            allow_legacy_item_pipelines=bool(allow_legacy_item_pipelines),
         ),
         parameters=tuple(sorted((parameters or {}).items())),
         queue_backend=queue_backend,
@@ -267,9 +289,16 @@ def build_runtime_config_from_spider(
         persist_task_result=persist_task_result,
         fail_on_start_callback_error=bool(fail_on_start_callback_error),
         queue_partitions=queue_partitions,
+        queue_capacity_mode=queue_capacity_mode,
+        queue_child_affinity=queue_child_affinity,
         enable_priority_fairness=enable_priority_fairness,
         high_priority_threshold=high_priority_threshold,
         high_priority_burst_limit=high_priority_burst_limit,
+        require_queue_encryption=bool(require_queue_encryption),
+        require_idempotent_sinks=bool(require_idempotent_sinks),
+        allow_non_durable_callbacks=bool(allow_non_durable_callbacks),
+        allow_degraded_queue_capabilities=bool(allow_degraded_queue_capabilities),
+        require_atomic_child_enqueue=require_atomic_child_enqueue,
     )
 
 
@@ -329,13 +358,16 @@ class LegacySpiderAdapter:
         queue_factory: Optional[Callable[[RuntimeConfig], QueueBackend]] = None,
         pipelines: Optional[List[BasePipeline]] = None,
         pipeline_factory: Optional[Callable[[], List[BasePipeline]]] = None,
+        pipeline_routes: Optional[Mapping[str, Any]] = None,
         downloader_factory: Optional[Callable[[bool], Downloader]] = None,
         render_downloader_factory: Optional[Callable[[], Downloader]] = None,
         receipt_store: Optional[SinkReceiptStore] = None,
         item_dedup: Optional[Any] = None,
         extra_parsers: Optional[Iterable[Any]] = None,
         use_parser_factory: bool = False,
-        strict_callbacks: bool = False,
+        strict_callbacks: bool = True,
+        allowed_callbacks: Optional[Any] = None,
+        allowed_midwares: Optional[Any] = None,
         queue_governance: Optional[QueueGovernanceConfig] = None,
         run_id: Optional[str] = None,
         worker_group_id: Optional[str] = None,
@@ -344,12 +376,41 @@ class LegacySpiderAdapter:
         persist_task_result: bool = True,
         fail_on_start_callback_error: bool = True,
         queue_partitions: int = 1,
+        queue_capacity_mode: str = "strict_global",
+        queue_child_affinity: str = "hash",
         enable_priority_fairness: bool = False,
         high_priority_threshold: int = 100,
         high_priority_burst_limit: int = 4,
         field_encryptor: Optional[QueueFieldEncryptor] = None,
+        require_queue_encryption: bool = False,
         hook_event_sink: Optional[Callable[[Any], None]] = None,
+        event_outbox: Optional[EventOutboxStore] = None,
+        event_handlers: Optional[Mapping[str, Callable[[RuntimeEvent], Any]]] = None,
+        event_handler_registry: Optional[EventHandlerRegistry] = None,
+        require_idempotent_sinks: bool = False,
+        allow_legacy_item_pipelines: bool = False,
+        sink_concurrency: int = 1,
+        sink_timeout_seconds: float = 30.0,
+        allow_non_durable_callbacks: bool = False,
+        allow_degraded_queue_capabilities: bool = False,
+        require_atomic_child_enqueue: Optional[bool] = None,
+        allow_in_memory_item_dedup: bool = False,
+        item_dedup_backend: str = "auto",
+        item_dedup_ttl_seconds: Optional[float] = 86400.0 * 7,
     ):
+        if not strict_callbacks:
+            warnings.warn(
+                "strict_callbacks=False exposes all public parser callables to Queue V2 payloads "
+                "and is deprecated (planned for removal in 1.0.0). Decorate callbacks with "
+                "@strider.callback / @strider.download_midware or pass allowed_callbacks.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+        if not strict_run_id:
+            log.warning(
+                "LegacySpiderAdapter running with strict_run_id=False; cross-run task consumption "
+                "is enabled. Prefer pinning a shared explicit run_id for cooperating workers."
+            )
         self.config = build_runtime_config_from_spider(
             spider_cls_or_instance,
             spider_name=spider_name,
@@ -368,37 +429,134 @@ class LegacySpiderAdapter:
             persist_task_result=persist_task_result,
             fail_on_start_callback_error=fail_on_start_callback_error,
             queue_partitions=queue_partitions,
+            queue_capacity_mode=queue_capacity_mode,
+            queue_child_affinity=queue_child_affinity,
             enable_priority_fairness=enable_priority_fairness,
             high_priority_threshold=high_priority_threshold,
             high_priority_burst_limit=high_priority_burst_limit,
+            require_queue_encryption=require_queue_encryption,
+            require_idempotent_sinks=require_idempotent_sinks,
+            allow_legacy_item_pipelines=allow_legacy_item_pipelines,
+            sink_concurrency=sink_concurrency,
+            sink_timeout_seconds=sink_timeout_seconds,
+            allow_non_durable_callbacks=allow_non_durable_callbacks,
+            allow_degraded_queue_capabilities=allow_degraded_queue_capabilities,
+            require_atomic_child_enqueue=require_atomic_child_enqueue,
+            allow_in_memory_item_dedup=allow_in_memory_item_dedup,
+            item_dedup_backend=item_dedup_backend,
+            item_dedup_ttl_seconds=item_dedup_ttl_seconds,
         )
+
+        def _resolve_allowlist(
+            spec: Optional[Any],
+            primary_key: str,
+            fallback_key: Optional[str],
+            is_primary: bool,
+        ) -> Optional[Iterable[str]]:
+            if spec is None:
+                return None
+            if isinstance(spec, Mapping):
+                if primary_key in spec:
+                    return spec[primary_key]
+                if fallback_key and fallback_key in spec:
+                    return spec[fallback_key]
+                return None
+            return spec if is_primary else None
 
         self.registry = ParserRegistry(strict=strict_callbacks)
         if inspect.isclass(spider_cls_or_instance):
             if use_parser_factory:
+                p_cbs = _resolve_allowlist(
+                    allowed_callbacks, spider_cls_or_instance.__name__, None, True
+                )
+                p_mws = _resolve_allowlist(
+                    allowed_midwares, spider_cls_or_instance.__name__, None, True
+                )
                 self.registry.register_factory(
                     lambda cls=spider_cls_or_instance: _instantiate_isolated_parser(cls),
                     name=spider_cls_or_instance.__name__,
+                    allowed_callbacks=p_cbs,
+                    allowed_midwares=p_mws,
                 )
             else:
+                primary_inst = _instantiate_isolated_parser(spider_cls_or_instance)
+                p_cbs = _resolve_allowlist(
+                    allowed_callbacks,
+                    spider_cls_or_instance.__name__,
+                    getattr(primary_inst, "name", None),
+                    True,
+                )
+                p_mws = _resolve_allowlist(
+                    allowed_midwares,
+                    spider_cls_or_instance.__name__,
+                    getattr(primary_inst, "name", None),
+                    True,
+                )
                 self.registry.register(
-                    _instantiate_isolated_parser(spider_cls_or_instance),
+                    primary_inst,
                     name=spider_cls_or_instance.__name__,
+                    allowed_callbacks=p_cbs,
+                    allowed_midwares=p_mws,
                 )
         else:
-            self.registry.register(spider_cls_or_instance)
+            p_name = (
+                getattr(spider_cls_or_instance, "name", None)
+                or spider_cls_or_instance.__class__.__name__
+            )
+            p_cbs = _resolve_allowlist(
+                allowed_callbacks, p_name, spider_cls_or_instance.__class__.__name__, True
+            )
+            p_mws = _resolve_allowlist(
+                allowed_midwares, p_name, spider_cls_or_instance.__class__.__name__, True
+            )
+            self.registry.register(
+                spider_cls_or_instance,
+                allowed_callbacks=p_cbs,
+                allowed_midwares=p_mws,
+            )
 
         for parser in extra_parsers or []:
             if inspect.isclass(parser):
                 if use_parser_factory:
+                    ep_cbs = _resolve_allowlist(
+                        allowed_callbacks, parser.__name__, None, False
+                    )
+                    ep_mws = _resolve_allowlist(
+                        allowed_midwares, parser.__name__, None, False
+                    )
                     self.registry.register_factory(
                         lambda cls=parser: _instantiate_isolated_parser(cls),
                         name=parser.__name__,
+                        allowed_callbacks=ep_cbs,
+                        allowed_midwares=ep_mws,
                     )
                 else:
-                    self.registry.register(_instantiate_isolated_parser(parser))
+                    ep_inst = _instantiate_isolated_parser(parser)
+                    ep_reg_name = getattr(ep_inst, "name", None) or parser.__name__
+                    ep_cbs = _resolve_allowlist(
+                        allowed_callbacks, ep_reg_name, parser.__name__, False
+                    )
+                    ep_mws = _resolve_allowlist(
+                        allowed_midwares, ep_reg_name, parser.__name__, False
+                    )
+                    self.registry.register(
+                        ep_inst,
+                        allowed_callbacks=ep_cbs,
+                        allowed_midwares=ep_mws,
+                    )
             else:
-                self.registry.register(parser)
+                ep_name = getattr(parser, "name", None) or parser.__class__.__name__
+                ep_cbs = _resolve_allowlist(
+                    allowed_callbacks, ep_name, parser.__class__.__name__, False
+                )
+                ep_mws = _resolve_allowlist(
+                    allowed_midwares, ep_name, parser.__class__.__name__, False
+                )
+                self.registry.register(
+                    parser,
+                    allowed_callbacks=ep_cbs,
+                    allowed_midwares=ep_mws,
+                )
 
         self.context = RuntimeContext(
             self.config,
@@ -407,6 +565,7 @@ class LegacySpiderAdapter:
             parser_registry=self.registry,
             pipelines=pipelines,
             pipeline_factory=pipeline_factory,
+            pipeline_routes=pipeline_routes,
             downloader_factory=downloader_factory,
             render_downloader_factory=render_downloader_factory,
             receipt_store=receipt_store,
@@ -414,6 +573,9 @@ class LegacySpiderAdapter:
             run_id=run_id,
             field_encryptor=field_encryptor,
             hook_event_sink=hook_event_sink,
+            event_outbox=event_outbox,
+            event_handlers=event_handlers,
+            event_handler_registry=event_handler_registry,
         )
         self.executor = RuntimeExecutor(self.context)
         self._handle = None

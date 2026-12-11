@@ -22,7 +22,8 @@ import threading
 from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Optional, Tuple
 import uuid
 
-from strider.utils.redact import QueueFieldEncryptor
+from strider.utils.log import log
+from strider.utils.redact import QueueFieldEncryptor, redact_exception
 
 REQUEST_SCHEMA_VERSION = 2
 
@@ -529,8 +530,29 @@ class ParserRegistry:
             if attr_name not in _DISALLOWED_MIDWARE_METHODS and is_mw:
                 decorated_mws.add(attr_name)
 
+        class_cbs = getattr(cls, "__allowed_callbacks__", None)
+        class_mws = getattr(cls, "__allowed_midwares__", None)
+        if class_cbs is not None:
+            for m in class_cbs:
+                if (
+                    isinstance(m, str)
+                    and m
+                    and not m.startswith("_")
+                    and m not in _DISALLOWED_PARSER_METHODS
+                ):
+                    decorated_cbs.add(m)
+        if class_mws is not None:
+            for m in class_mws:
+                if (
+                    isinstance(m, str)
+                    and m
+                    and not m.startswith("_")
+                    and m not in _DISALLOWED_MIDWARE_METHODS
+                ):
+                    decorated_mws.add(m)
+
         if allowed_callbacks is not None:
-            cb_set = {
+            cb_set = set(decorated_cbs) | {
                 m
                 for m in allowed_callbacks
                 if isinstance(m, str)
@@ -538,6 +560,8 @@ class ParserRegistry:
                 and not m.startswith("_")
                 and m not in _DISALLOWED_PARSER_METHODS
             }
+            if ParserRegistry._has_explicit_override(cls, "parse"):
+                cb_set.add("parse")
         elif strict or decorated_cbs:
             cb_set = set(decorated_cbs)
             if strict:
@@ -560,7 +584,7 @@ class ParserRegistry:
                     cb_set.add(attr_name)
 
         if allowed_midwares is not None:
-            mw_set = {
+            mw_set = set(decorated_mws) | {
                 m
                 for m in allowed_midwares
                 if isinstance(m, str)
@@ -568,6 +592,8 @@ class ParserRegistry:
                 and not m.startswith("_")
                 and m not in _DISALLOWED_MIDWARE_METHODS
             }
+            if ParserRegistry._has_explicit_override(cls, "download_midware"):
+                mw_set.add("download_midware")
         elif strict or decorated_mws:
             mw_set = set(decorated_mws)
             if strict:
@@ -750,6 +776,107 @@ class ParserRegistry:
             return inst, True
         return self.get(parser_name), False
 
+    def create_seed_parser(
+        self,
+        parser_name: str,
+        *,
+        run_state: Any = None,
+        worker_id: str = "",
+        v2_bindings: Optional[Mapping[str, Any]] = None,
+    ) -> Tuple[Any, bool, Optional[threading.Lock]]:
+        """
+        Create or acquire a properly initialized parser for seed / task-dispatch execution.
+
+        Returns `(parser_instance, owned_by_caller, shared_lock)`:
+        - `RunParser`: uses `create_seed_parser(run_state)` (or `create_worker_parser`),
+          injects `v2_bindings`, calls `open()`, returns `owned=True, lock=None`.
+        - Factory parser: instantiates via factory, injects `run_state` & `v2_bindings`,
+          calls `open()`, returns `owned=True, lock=None`.
+        - Shared parser: returns `(shared_parser, False, get_shared_lock(parser_name))`.
+        """
+        if parser_name not in self:
+            raise DeserializationError(f"Unknown parser_name: {parser_name!r}")
+
+        def _apply_bindings(inst: Any) -> None:
+            if isinstance(v2_bindings, Mapping):
+                for bk, bv in v2_bindings.items():
+                    try:
+                        setattr(inst, bk, bv)
+                    except Exception:
+                        pass
+
+        def _open_owned(inst: Any) -> Any:
+            open_fn = getattr(inst, "open", None)
+            if callable(open_fn):
+                try:
+                    open_fn()
+                except Exception:
+                    if hasattr(inst, "close") and callable(inst.close):
+                        try:
+                            inst.close()
+                        except Exception:
+                            pass
+                    raise
+            return inst
+
+        if parser_name in self._run_parsers:
+            from strider.core.base_parser import RunParser
+
+            rp = self._run_parsers[parser_name]
+            seed_wid = worker_id or f"{parser_name}-seed"
+            if type(rp).create_seed_parser is not RunParser.create_seed_parser:
+                inst = rp.create_seed_parser(run_state)
+                owned = inst is not rp
+            else:
+                inst = rp.create_worker_parser(seed_wid, run_state)
+                owned = True
+            _apply_bindings(inst)
+            if owned:
+                _open_owned(inst)
+            return inst, owned, None
+
+        if parser_name in self._factories:
+            inst = self._factories[parser_name]()
+            if isinstance(run_state, Mapping):
+                for attr_k, attr_v in run_state.items():
+                    try:
+                        setattr(inst, attr_k, attr_v)
+                    except Exception:
+                        pass
+            elif run_state is not None:
+                try:
+                    setattr(inst, "run_state", run_state)
+                except Exception:
+                    pass
+            _apply_bindings(inst)
+            _open_owned(inst)
+            return inst, True, None
+
+        shared_parser = self._parsers[parser_name]
+        _apply_bindings(shared_parser)
+        return shared_parser, False, self.get_shared_lock(parser_name)
+
+    def close_seed_parser(
+        self,
+        parser_name: str,
+        parser: Any,
+        *,
+        owned: bool,
+    ) -> None:
+        """Close a seed parser instance if and only if it is owned by the seed lifecycle."""
+        if not owned or parser is None:
+            return
+        close_fn = getattr(parser, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception as exc:
+                log.warning(
+                    "Seed parser %s.close() error: %s",
+                    parser_name,
+                    redact_exception(exc),
+                )
+
     def get_shared_lock(self, parser_name: str) -> Optional[threading.Lock]:
         if parser_name in self._factories or parser_name in self._run_parsers:
             return None
@@ -810,8 +937,20 @@ class ParserRegistry:
             else self._allowed_midwares.get(parser_name, frozenset())
         )
         if method_name not in allowlist:
+            decorator_hint = (
+                "@strider.callback"
+                if kind == "callback"
+                else "@strider.download_midware"
+            )
+            param_hint = (
+                "allowed_callbacks"
+                if kind == "callback"
+                else "allowed_midwares"
+            )
             raise DeserializationError(
-                f"{kind.capitalize()} {method_name!r} is not in allowlist for parser {parser_name!r}"
+                f"{kind.capitalize()} {method_name!r} is not in allowlist for parser {parser_name!r}. "
+                f"Decorate the method with {decorator_hint}, list it in {param_hint}, "
+                f"or pass strict_callbacks=False temporarily during migration."
             )
 
     def resolve_method(
@@ -876,6 +1015,42 @@ def compute_deterministic_child_request_id(
     )
     digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:32]
     return f"req_{digest}"
+
+
+def compute_deterministic_compensation_request_id(
+    run_id: str,
+    parent_request_id: str,
+    attempt: int,
+    comp_request: Any,
+    comp_index: int = 0,
+) -> str:
+    """
+    Compute a deterministic request_id for a compensation Request yielded by
+    `exception_request()` so crashes around the same failing attempt never spawn
+    unbounded duplicate random-UUID compensation requests.
+    """
+    encoded = serialize_request_v2(
+        comp_request, request_id="_canonical_", run_id="_canonical_"
+    )
+    payload_obj = json.loads(encoded)
+    payload_obj.pop("request_id", None)
+    payload_obj.pop("run_id", None)
+    canonical = json.dumps(
+        {
+            "kind": "compensation",
+            "run_id": run_id or "",
+            "parent_request_id": parent_request_id or "",
+            "attempt": int(attempt or 0),
+            "comp_index": int(comp_index),
+            "payload": payload_obj,
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:32]
+    return f"cmp_{digest}"
 
 
 def serialize_request_v2(

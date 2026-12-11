@@ -111,7 +111,6 @@ class BatchSpider(BatchParser, Scheduler):
 
         if self._use_runtime_v2:
             from strider.core.legacy_adapter import (
-                _merged_setting_dict,
                 build_runtime_config_from_spider,
                 validate_v2_migration_args,
             )
@@ -150,6 +149,28 @@ class BatchSpider(BatchParser, Scheduler):
 
             self._v2_task_source = kwargs.pop("task_source", None)
             self._v2_batch_coordinator = kwargs.pop("batch_coordinator", None)
+            self._v2_dispatch_store = kwargs.pop("dispatch_store", None)
+            self._v2_task_table_type = kwargs.pop("task_table_type", "mysql")
+            self._v2_task_lease_seconds = float(kwargs.pop("task_lease_seconds", 300.0))
+            self._v2_task_renew_interval_seconds = kwargs.pop(
+                "task_renew_interval_seconds", None
+            )
+            self._v2_task_reap_interval_seconds = float(
+                kwargs.pop("task_reap_interval_seconds", 2.0)
+            )
+            self._v2_allow_non_durable_callbacks = bool(
+                kwargs.pop("allow_non_durable_callbacks", False)
+            )
+            self._v2_allow_unguarded_task_state_update = bool(
+                kwargs.pop("allow_unguarded_task_state_update", False)
+            )
+            self._v2_auto_migrate_schema = bool(kwargs.pop("auto_migrate_schema", False))
+            self._v2_legacy_unleased_mode = bool(
+                kwargs.pop("legacy_unleased_mode", False)
+            )
+            self._v2_legacy_unscoped_batch_table = bool(
+                kwargs.pop("legacy_unscoped_batch_table", False)
+            )
             self._v2_max_batches = kwargs.pop("max_batches", None)
             self._v2_explicit_redis_key = redis_key
             self._v2_queue_backend = kwargs.pop("queue_backend", "redis")
@@ -158,6 +179,7 @@ class BatchSpider(BatchParser, Scheduler):
             self._v2_queue = kwargs.pop("queue", None)
             self._v2_pipelines = kwargs.pop("pipelines", None)
             self._v2_pipeline_factory = kwargs.pop("pipeline_factory", None)
+            self._v2_pipeline_routes = kwargs.pop("pipeline_routes", None)
             self._v2_downloader_factory = kwargs.pop("downloader_factory", None)
             self._v2_render_downloader_factory = kwargs.pop(
                 "render_downloader_factory", None
@@ -167,7 +189,9 @@ class BatchSpider(BatchParser, Scheduler):
             self._v2_queue_governance = kwargs.pop("queue_governance", None)
             self._v2_custom_setting = kwargs.pop("custom_setting", None)
             self._v2_parameters = kwargs.pop("parameters", None)
-            self._v2_strict_callbacks = bool(kwargs.pop("strict_callbacks", False))
+            self._v2_strict_callbacks = bool(kwargs.pop("strict_callbacks", True))
+            self._v2_allowed_callbacks = kwargs.pop("allowed_callbacks", None)
+            self._v2_allowed_midwares = kwargs.pop("allowed_midwares", None)
             self._v2_run_id = kwargs.pop("run_id", None)
             self._v2_worker_group_id = kwargs.pop("worker_group_id", None)
             raw_strict_run_id = kwargs.pop("strict_run_id", None)
@@ -188,6 +212,12 @@ class BatchSpider(BatchParser, Scheduler):
                 kwargs.pop("max_dispatch_retries", 3)
             )
             self._v2_queue_partitions = int(kwargs.pop("queue_partitions", 1))
+            self._v2_queue_capacity_mode = str(
+                kwargs.pop("queue_capacity_mode", "strict_global")
+            )
+            self._v2_queue_child_affinity = str(
+                kwargs.pop("queue_child_affinity", "hash")
+            )
             self._v2_enable_priority_fairness = bool(
                 kwargs.pop("enable_priority_fairness", False)
             )
@@ -198,8 +228,37 @@ class BatchSpider(BatchParser, Scheduler):
                 kwargs.pop("high_priority_burst_limit", 4)
             )
             self._v2_field_encryptor = kwargs.pop("field_encryptor", None)
+            self._v2_require_queue_encryption = bool(
+                kwargs.pop("require_queue_encryption", False)
+            )
             self._v2_hook_event_sink = kwargs.pop("hook_event_sink", None)
-            self._v2_clock = kwargs.pop("clock", time.time)
+            self._v2_event_outbox = kwargs.pop("event_outbox", None)
+            self._v2_event_handlers = kwargs.pop("event_handlers", None)
+            self._v2_event_handler_registry = kwargs.pop("event_handler_registry", None)
+            self._v2_clock = kwargs.pop("clock", None)
+            self._v2_require_idempotent_sinks = bool(
+                kwargs.pop("require_idempotent_sinks", False)
+            )
+            self._v2_allow_legacy_item_pipelines = bool(
+                kwargs.pop("allow_legacy_item_pipelines", False)
+            )
+            self._v2_sink_concurrency = int(kwargs.pop("sink_concurrency", 1))
+            self._v2_sink_timeout_seconds = float(
+                kwargs.pop("sink_timeout_seconds", 30.0)
+            )
+            self._v2_allow_degraded_queue_capabilities = bool(
+                kwargs.pop("allow_degraded_queue_capabilities", False)
+            )
+            self._v2_require_atomic_child_enqueue = kwargs.pop(
+                "require_atomic_child_enqueue", None
+            )
+            self._v2_allow_in_memory_item_dedup = bool(
+                kwargs.pop("allow_in_memory_item_dedup", False)
+            )
+            self._v2_item_dedup_backend = str(kwargs.pop("item_dedup_backend", "auto"))
+            self._v2_item_dedup_ttl_seconds = kwargs.pop(
+                "item_dedup_ttl_seconds", 86400.0 * 7
+            )
 
             validate_v2_migration_args(
                 spider_cls=self.__class__.__name__,
@@ -211,12 +270,26 @@ class BatchSpider(BatchParser, Scheduler):
                 unknown_kwargs=kwargs,
             )
 
-            merged_v2 = _merged_setting_dict(self, custom_setting=self._v2_custom_setting)
-            effective_shared_queue_id = self._v2_explicit_redis_key or merged_v2["REDIS_KEY"]
+            if not self._v2_strict_callbacks:
+                import warnings
+
+                warnings.warn(
+                    f"{self.__class__.__name__}(strict_callbacks=False) is deprecated "
+                    "(planned for removal in 1.0.0). Decorate callbacks with @strider.callback "
+                    "or pass allowed_callbacks.",
+                    DeprecationWarning,
+                    stacklevel=2,
+                )
+
+            # D19: Legacy redis_key only migrates queue namespace; NEVER implicitly relax strict_run_id.
             if raw_strict_run_id is not None:
                 self._v2_strict_run_id = bool(raw_strict_run_id)
-            elif effective_shared_queue_id and self._v2_run_id is None:
-                self._v2_strict_run_id = False
+                if not self._v2_strict_run_id:
+                    log.warning(
+                        "%s initialized with strict_run_id=False; cross-run task consumption "
+                        "is enabled. Prefer sharing an explicit run_id across cooperating workers.",
+                        self.__class__.__name__,
+                    )
             else:
                 self._v2_strict_run_id = True
 
@@ -237,9 +310,22 @@ class BatchSpider(BatchParser, Scheduler):
                 persist_task_result=self._v2_persist_task_result,
                 fail_on_start_callback_error=self._v2_fail_on_start_callback_error,
                 queue_partitions=self._v2_queue_partitions,
+                queue_capacity_mode=self._v2_queue_capacity_mode,
+                queue_child_affinity=self._v2_queue_child_affinity,
                 enable_priority_fairness=self._v2_enable_priority_fairness,
                 high_priority_threshold=self._v2_high_priority_threshold,
                 high_priority_burst_limit=self._v2_high_priority_burst_limit,
+                require_queue_encryption=self._v2_require_queue_encryption,
+                require_idempotent_sinks=self._v2_require_idempotent_sinks,
+                allow_legacy_item_pipelines=self._v2_allow_legacy_item_pipelines,
+                sink_concurrency=self._v2_sink_concurrency,
+                sink_timeout_seconds=self._v2_sink_timeout_seconds,
+                allow_non_durable_callbacks=self._v2_allow_non_durable_callbacks,
+                allow_degraded_queue_capabilities=self._v2_allow_degraded_queue_capabilities,
+                require_atomic_child_enqueue=self._v2_require_atomic_child_enqueue,
+                allow_in_memory_item_dedup=self._v2_allow_in_memory_item_dedup,
+                item_dedup_backend=self._v2_item_dedup_backend,
+                item_dedup_ttl_seconds=self._v2_item_dedup_ttl_seconds,
             )
             self._v2_config = preview_cfg
             self._redis_key = preview_cfg.queue_id
@@ -375,19 +461,31 @@ class BatchSpider(BatchParser, Scheduler):
         from strider.core.task_runtime import (
             MysqlBatchCoordinator,
             MysqlTaskSource,
+            RedisTaskSource,
             TaskBatchRunner,
         )
 
         source = self._v2_task_source
         if source is None:
-            source = MysqlTaskSource(
-                self._task_table,
-                self._task_keys,
-                task_state=self._task_state,
-                task_condition=self._task_condition,
-                task_order_by=self._task_order_by,
-                mysql_config=self._v2_config.mysql,
-            )
+            if self._v2_task_table_type == "redis":
+                source = RedisTaskSource(
+                    self._task_table,
+                    redis_config=self._v2_config.redis,
+                    lease_seconds=self._v2_task_lease_seconds,
+                    retain_seed=True,
+                )
+            else:
+                source = MysqlTaskSource(
+                    self._task_table,
+                    self._task_keys,
+                    task_state=self._task_state,
+                    task_condition=self._task_condition,
+                    task_order_by=self._task_order_by,
+                    mysql_config=self._v2_config.mysql,
+                    lease_seconds=self._v2_task_lease_seconds,
+                    auto_migrate_schema=self._v2_auto_migrate_schema,
+                    legacy_unleased_mode=self._v2_legacy_unleased_mode,
+                )
             self._v2_owned_task_source = True
             self._v2_task_source = source
 
@@ -398,29 +496,51 @@ class BatchSpider(BatchParser, Scheduler):
                 self._batch_name,
                 batch_interval_days=self._batch_interval,
                 mysql_config=self._v2_config.mysql,
+                auto_migrate_schema=self._v2_auto_migrate_schema,
+                legacy_unscoped_batch_table=self._v2_legacy_unscoped_batch_table,
             )
             self._v2_owned_batch_coordinator = True
             self._v2_batch_coordinator = coordinator
 
+        from collections.abc import Mapping as _Mapping
+
         parsers = list(self._parsers) if self._parsers else [self]
         registry = ParserRegistry(strict=self._v2_strict_callbacks)
-        for p in parsers:
-            registry.register(p)
+        for idx, p in enumerate(parsers):
+            pname = getattr(p, "name", None) or p.__class__.__name__
+            p_cbs = (
+                self._v2_allowed_callbacks.get(pname)
+                if isinstance(self._v2_allowed_callbacks, _Mapping)
+                else (self._v2_allowed_callbacks if idx == 0 else None)
+            )
+            p_mws = (
+                self._v2_allowed_midwares.get(pname)
+                if isinstance(self._v2_allowed_midwares, _Mapping)
+                else (self._v2_allowed_midwares if idx == 0 else None)
+            )
+            registry.register(p, allowed_callbacks=p_cbs, allowed_midwares=p_mws)
 
         self._task_runner = TaskBatchRunner(
             self._v2_config,
             parser_registry=registry,
             task_source=source,
             batch_coordinator=coordinator,
+            dispatch_store=self._v2_dispatch_store,
             min_task_count=self._min_task_count,
             task_limit=self._task_limit,
             check_task_interval=self._check_task_interval,
             auto_start_next_batch=self._auto_start_next_batch,
             max_batches=self._v2_max_batches,
             max_dispatch_retries=self._v2_max_dispatch_retries,
+            task_lease_seconds=self._v2_task_lease_seconds,
+            task_renew_interval_seconds=self._v2_task_renew_interval_seconds,
+            task_reap_interval_seconds=self._v2_task_reap_interval_seconds,
+            allow_non_durable_callbacks=self._v2_allow_non_durable_callbacks,
+            allow_unguarded_task_state_update=self._v2_allow_unguarded_task_state_update,
             queue=self._v2_queue,
             pipelines=self._v2_pipelines,
             pipeline_factory=self._v2_pipeline_factory,
+            pipeline_routes=self._v2_pipeline_routes,
             downloader_factory=self._v2_downloader_factory,
             render_downloader_factory=self._v2_render_downloader_factory,
             receipt_store=self._v2_receipt_store,
@@ -428,6 +548,9 @@ class BatchSpider(BatchParser, Scheduler):
             run_id=self._v2_run_id,
             field_encryptor=self._v2_field_encryptor,
             hook_event_sink=self._v2_hook_event_sink,
+            event_outbox=self._v2_event_outbox,
+            event_handlers=self._v2_event_handlers,
+            event_handler_registry=self._v2_event_handler_registry,
             clock=self._v2_clock,
         )
         return self._task_runner
