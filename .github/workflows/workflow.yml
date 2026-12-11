@@ -142,6 +142,7 @@ jobs:
             strider/__init__.py \
             strider/commands \
             strider/core/events.py \
+            strider/core/lease_processor.py \
             strider/core/runtime.py \
             strider/core/schema_limits.py \
             strider/core/serialization.py \
@@ -182,7 +183,13 @@ jobs:
             tests/test_phase1_sigkill_integration.py \
             tests/test_phase2_sink_fault_injection.py \
             tests/test_phase3_runtime_protocol_fault_injection.py \
-            tests/test_phase4_distributed_and_governance_fault_injection.py
+            tests/test_phase4_distributed_and_governance_fault_injection.py \
+            tests/test_phase1_core_review_fixes.py \
+            tests/test_phase2_core_review_fixes.py \
+            tests/test_phase3_core_review_fixes.py \
+            tests/test_phase4_core_review_fixes.py \
+            tests/test_batch_epoch_fencing.py \
+            scripts/benchmark_phase4.py
 
       - name: Build wheel and sdist and verify clean-install in isolated venvs
         run: |

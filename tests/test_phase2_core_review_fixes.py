@@ -49,7 +49,10 @@ from strider.core.serialization import (
     select_cookies_for_url,
     serialize_request_v2,
 )
-from strider.network.downloader import CurlCffiDownloader
+from strider.network.downloader import (
+    CurlCffiDownloader,
+    CurlCffiSessionDownloader,
+)
 from strider.network.downloader.base import Downloader
 from strider.network.downloader.errors import DnsError, UnsupportedTransportOption
 from strider.network.item import Item
@@ -565,16 +568,46 @@ def test_p2_4_5_cookiejar_roundtrip_encryption_and_rfc6265_url_scoping():
     assert isinstance(copied.requests_kwargs["cookies"], CookieJar)
     assert len(list(copied.requests_kwargs["cookies"])) == 5
 
-    # Real local HTTP server wire check with CurlCffiDownloader:
-    # Secure cookie & wrong-path cookie & wrong-domain cookie MUST NOT be sent over http://127.0.0.1!
-    received_cookies = []
+    # Real local HTTP server wire check with CurlCffiDownloader & CurlCffiSessionDownloader:
+    # 1. Secure cookie & wrong-path cookie & wrong-domain cookie MUST NOT be sent over http://127.0.0.1!
+    # 2. Across real 302 cross-path (/private/to_public -> /public) and cross-host
+    #    (127.0.0.1 -> localhost) redirects after V2 round-trip, scoped cookies MUST NOT leak!
+    received_a = []
+    received_b = []
+
+    class _TargetHostHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            received_b.append((self.path, self.headers.get("Cookie")))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"ok-target")
+
+        def log_message(self, *args):
+            pass
+
+    srv_b = HTTPServer(("127.0.0.1", 0), _TargetHostHandler)
+    srv_b_port = srv_b.server_address[1]
 
     class _CookieCheckHandler(BaseHTTPRequestHandler):
         def do_GET(self):
-            received_cookies.append((self.path, self.headers.get("Cookie")))
-            self.send_response(200)
-            self.end_headers()
-            self.wfile.write(b"ok")
+            received_a.append((self.path, self.headers.get("Cookie")))
+            if self.path == "/private/to_public":
+                self.send_response(302)
+                self.send_header(
+                    "Location",
+                    f"http://127.0.0.1:{self.server.server_address[1]}/public",
+                )
+                self.end_headers()
+            elif self.path == "/private/to_other_host":
+                self.send_response(302)
+                self.send_header(
+                    "Location", f"http://localhost:{srv_b_port}/landing"
+                )
+                self.end_headers()
+            else:
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"ok")
 
         def log_message(self, *args):
             pass
@@ -582,7 +615,9 @@ def test_p2_4_5_cookiejar_roundtrip_encryption_and_rfc6265_url_scoping():
     srv = HTTPServer(("127.0.0.1", 0), _CookieCheckHandler)
     srv_port = srv.server_address[1]
     srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    srv_b_thread = threading.Thread(target=srv_b.serve_forever, daemon=True)
     srv_thread.start()
+    srv_b_thread.start()
     try:
         local_jar = CookieJar()
         local_jar.set_cookie(
@@ -601,13 +636,51 @@ def test_p2_4_5_cookiejar_roundtrip_encryption_and_rfc6265_url_scoping():
             Cookie(0, "pub_tok", "ok_val", None, False, "127.0.0.1", True, False,
                    "/public", True, False, None, True, None, None, {})
         )
+        # Round-trip CookieJar through Request V2 serialization before real wire send
+        wire_req_pub = deserialize_request_v2(
+            serialize_request_v2(
+                Request(f"http://127.0.0.1:{srv_port}/public", cookies=local_jar)
+            )
+        )
+        wire_req_path_redir = deserialize_request_v2(
+            serialize_request_v2(
+                Request(
+                    f"http://127.0.0.1:{srv_port}/private/to_public", cookies=local_jar
+                )
+            )
+        )
+        wire_req_host_redir = deserialize_request_v2(
+            serialize_request_v2(
+                Request(
+                    f"http://127.0.0.1:{srv_port}/private/to_other_host",
+                    cookies=local_jar,
+                )
+            )
+        )
         with CurlCffiDownloader(use_global_setting=False) as dl:
-            resp = dl.download(Request(f"http://127.0.0.1:{srv_port}/public", cookies=local_jar))
-            assert resp.status_code == 200
-        assert received_cookies == [("/public", "pub_tok=ok_val")]
+            assert dl.download(wire_req_pub).status_code == 200
+            assert dl.download(wire_req_path_redir).status_code == 200
+            assert dl.download(wire_req_host_redir).status_code == 200
+        assert received_a == [
+            ("/public", "pub_tok=ok_val"),
+            ("/private/to_public", "priv_tok=priv"),
+            ("/public", None),
+            ("/private/to_other_host", "priv_tok=priv"),
+        ]
+        assert received_b == [("/landing", None)]
+
+        # Also verify CurlCffiSessionDownloader does not leak scoped cookies across redirects
+        received_a.clear()
+        received_b.clear()
+        with CurlCffiSessionDownloader(use_global_setting=False) as sdl:
+            assert sdl.download(wire_req_host_redir).status_code == 200
+        assert received_a == [("/private/to_other_host", "priv_tok=priv")]
+        assert received_b == [("/landing", None)]
     finally:
         srv.shutdown()
         srv.server_close()
+        srv_b.shutdown()
+        srv_b.server_close()
 
     # Malformed CookieJar envelope rejected strictly
     bad_payload = json.dumps(
