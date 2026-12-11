@@ -8,7 +8,7 @@ Created on 2021/3/4 11:01 下午
 @email: boris_liu@foxmail.com
 """
 
-from feapder.db.redisdb import RedisDB
+from strider.db.redisdb import RedisDB
 
 redis = RedisDB(ip_ports="localhost:6379", db=0)
 

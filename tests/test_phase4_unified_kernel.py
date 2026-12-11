@@ -10,8 +10,8 @@ Phase 4 regression & integration tests covering:
   preventing high-priority starvation
 - Default Runtime V2 on AirSpider/Spider/TaskSpider/BatchSpider + strict MigrationError
   for unsupported legacy parameters and __custom_setting__ keys
-- Legacy Scheduler moved into feapder.legacy.scheduler with backwards-compatible shim
-- Zero global `feapder.setting` reads in Queue V2, Control Plane, TaskRuntime, and
+- Legacy Scheduler moved into strider.legacy.scheduler with backwards-compatible shim
+- Zero global `strider.setting` reads in Queue V2, Control Plane, TaskRuntime, and
   top-level Runtime (outside RuntimeConfig.from_setting)
 """
 
@@ -29,9 +29,9 @@ import time
 import pytest
 import redis
 
-import feapder
-import feapder.setting as setting
-from feapder import (
+import strider
+import strider.setting as setting
+from strider import (
     AirSpider,
     BatchCoordinator,
     BatchParser,
@@ -48,17 +48,17 @@ from feapder import (
     TaskSource,
     TaskSpider,
 )
-from feapder.core.base_parser import BaseParser
-from feapder.core.runtime import (
+from strider.core.base_parser import BaseParser
+from strider.core.runtime import (
     RetryConfig,
     RuntimeConfig,
     RuntimeContext,
     RuntimeExecutor,
 )
-from feapder.core.serialization import ParserRegistry, callback as callback_decorator
-from feapder.core.task_runtime import RedisTaskSource
-from feapder.pipelines import BasePipeline
-from feapder.queue.base import QueueFullError, QueueGovernanceConfig
+from strider.core.serialization import ParserRegistry, callback as callback_decorator
+from strider.core.task_runtime import RedisTaskSource
+from strider.pipelines import BasePipeline
+from strider.queue.base import QueueFullError, QueueGovernanceConfig
 
 
 def _find_free_port() -> int:
@@ -73,7 +73,7 @@ def local_redis_p4():
     if not redis_bin:
         pytest.skip("redis-server not available in PATH")
     port = _find_free_port()
-    tmpdir = tempfile.mkdtemp(prefix="feapder_p4_redis_")
+    tmpdir = tempfile.mkdtemp(prefix="strider_p4_redis_")
     proc = subprocess.Popen(
         [
             redis_bin,
@@ -437,7 +437,7 @@ def test_p4_partitioned_queue_sharding_backpressure_dlq_and_priority_fairness(lo
             )
 
         # Verify Redis keys were distributed across multiple distinct partition hash tags
-        all_keys = client.keys("fq:{p4_sharded:p*}:*")
+        all_keys = client.keys("sq:{p4_sharded:p*}:*")
         hash_tags = {k.split("}")[0] for k in all_keys}
         assert len(hash_tags) >= 2
 
@@ -534,7 +534,7 @@ def test_p4_default_runtime_v2_and_strict_migration_errors():
     assert air._use_runtime_v2 is True
     air.run()
     assert seen == ["https://example.com/default_v2"]
-    # Zero mutation to global feapder.setting!
+    # Zero mutation to global strider.setting!
     assert setting.SPIDER_MAX_RETRY_TIMES == orig_retries
 
     # Default Spider uses Runtime V2
@@ -587,47 +587,47 @@ def test_p4_default_runtime_v2_and_strict_migration_errors():
 
 
 # ===========================================================================
-# 5. Legacy Scheduler in feapder.legacy & zero global setting below Runtime
+# 5. Legacy Scheduler in strider.legacy & zero global setting below Runtime
 # ===========================================================================
 
 
 def test_p4_legacy_scheduler_location_and_zero_global_setting_below_runtime():
-    from feapder.core.scheduler import Scheduler as CompatScheduler
-    from feapder.legacy import Scheduler as LegacyScheduler
+    from strider.core.scheduler import Scheduler as CompatScheduler
+    from strider.legacy import Scheduler as LegacyScheduler
 
     assert CompatScheduler is LegacyScheduler
     src_path = Path(inspect.getsourcefile(LegacyScheduler)).resolve()
-    assert src_path.parts[-3:] == ("feapder", "legacy", "scheduler.py")
+    assert src_path.parts[-3:] == ("strider", "legacy", "scheduler.py")
 
     repo_root = Path(__file__).resolve().parent.parent
 
-    # 1. Queue V2, Control Plane, and TaskRuntime must NEVER import feapder.setting
+    # 1. Queue V2, Control Plane, and TaskRuntime must NEVER import strider.setting
     strict_setting_free_files = (
-        list((repo_root / "feapder" / "queue").glob("*.py"))
-        + list((repo_root / "feapder" / "control").glob("*.py"))
-        + [repo_root / "feapder" / "core" / "task_runtime.py"]
+        list((repo_root / "strider" / "queue").glob("*.py"))
+        + list((repo_root / "strider" / "control").glob("*.py"))
+        + [repo_root / "strider" / "core" / "task_runtime.py"]
     )
     for py_file in strict_setting_free_files:
         tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
-                    assert not alias.name.startswith("feapder.setting"), (
+                    assert not alias.name.startswith("strider.setting"), (
                         f"Forbidden global setting import in {py_file}: {alias.name}"
                     )
             elif isinstance(node, ast.ImportFrom):
                 mod = node.module or ""
-                assert not mod.startswith("feapder.setting"), (
+                assert not mod.startswith("strider.setting"), (
                     f"Forbidden global setting import in {py_file}: from {mod}"
                 )
-                if mod == "feapder":
+                if mod == "strider":
                     for alias in node.names:
                         assert alias.name != "setting", (
-                            f"Forbidden global setting import in {py_file}: from feapder import setting"
+                            f"Forbidden global setting import in {py_file}: from strider import setting"
                         )
 
-    # 2. feapder/core/runtime.py may ONLY import feapder.setting inside RuntimeConfig.from_setting()
-    runtime_file = repo_root / "feapder" / "core" / "runtime.py"
+    # 2. strider/core/runtime.py may ONLY import strider.setting inside RuntimeConfig.from_setting()
+    runtime_file = repo_root / "strider" / "core" / "runtime.py"
     rt_tree = ast.parse(runtime_file.read_text(encoding="utf-8"), filename=str(runtime_file))
 
     def _collect_setting_imports(node, current_fn=None):
@@ -636,12 +636,12 @@ def test_p4_legacy_scheduler_location_and_zero_global_setting_below_runtime():
             current_fn = node.name
         if isinstance(node, ast.Import):
             for alias in node.names:
-                if alias.name.startswith("feapder.setting"):
+                if alias.name.startswith("strider.setting"):
                     found.append((current_fn, node.lineno))
         elif isinstance(node, ast.ImportFrom):
             mod = node.module or ""
-            if mod.startswith("feapder.setting") or (
-                mod == "feapder" and any(a.name == "setting" for a in node.names)
+            if mod.startswith("strider.setting") or (
+                mod == "strider" and any(a.name == "setting" for a in node.names)
             ):
                 found.append((current_fn, node.lineno))
         for child in ast.iter_child_nodes(node):
@@ -650,5 +650,5 @@ def test_p4_legacy_scheduler_location_and_zero_global_setting_below_runtime():
 
     rt_imports = _collect_setting_imports(rt_tree)
     assert all(fn == "from_setting" for fn, _ in rt_imports), (
-        f"feapder/core/runtime.py imported feapder.setting outside RuntimeConfig.from_setting: {rt_imports}"
+        f"strider/core/runtime.py imported strider.setting outside RuntimeConfig.from_setting: {rt_imports}"
     )

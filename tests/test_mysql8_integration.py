@@ -3,7 +3,7 @@
 Real MySQL 8 integration tests for transactional receipts, fencing contention,
 MysqlTaskSource (FOR UPDATE SKIP LOCKED), and MysqlBatchCoordinator.
 
-Runs automatically in CI with the MySQL 8 service container (`FEAPDER_MYSQL_TEST_HOST`);
+Runs automatically in CI with the MySQL 8 service container (`STRIDER_MYSQL_TEST_HOST`);
 skips cleanly on developer machines where MySQL test env vars are not configured.
 """
 
@@ -13,12 +13,12 @@ import uuid
 
 import pytest
 
-from feapder import BatchSpider, Request, Response
-from feapder.core.runtime import MysqlConfig
-from feapder.core.task_runtime import MysqlBatchCoordinator, MysqlTaskSource
-from feapder.db.mysqldb import MysqlDB
-from feapder.pipelines.mysql_pipeline import MysqlPipeline
-from feapder.pipelines.receipt import (
+from strider import BatchSpider, Request, Response
+from strider.core.runtime import MysqlConfig
+from strider.core.task_runtime import MysqlBatchCoordinator, MysqlTaskSource
+from strider.db.mysqldb import MysqlDB
+from strider.pipelines.mysql_pipeline import MysqlPipeline
+from strider.pipelines.receipt import (
     IdempotentPipelineWrapper,
     MysqlReceiptStore,
     SinkExecutionContext,
@@ -29,15 +29,15 @@ from feapder.pipelines.receipt import (
 
 @pytest.fixture(scope="module")
 def mysql_test_cfg():
-    host = os.environ.get("FEAPDER_MYSQL_TEST_HOST")
+    host = os.environ.get("STRIDER_MYSQL_TEST_HOST")
     if not host:
-        pytest.skip("FEAPDER_MYSQL_TEST_HOST not set; skipping real MySQL 8 integration tests")
+        pytest.skip("STRIDER_MYSQL_TEST_HOST not set; skipping real MySQL 8 integration tests")
     return MysqlConfig(
         host=host,
-        port=int(os.environ.get("FEAPDER_MYSQL_TEST_PORT", "3306")),
-        database=os.environ.get("FEAPDER_MYSQL_TEST_DB", "feapder_test"),
-        username=os.environ.get("FEAPDER_MYSQL_TEST_USER", "root"),
-        password=os.environ.get("FEAPDER_MYSQL_TEST_PASS", "feapder_test_pw"),
+        port=int(os.environ.get("STRIDER_MYSQL_TEST_PORT", "3306")),
+        database=os.environ.get("STRIDER_MYSQL_TEST_DB", "strider_test"),
+        username=os.environ.get("STRIDER_MYSQL_TEST_USER", "root"),
+        password=os.environ.get("STRIDER_MYSQL_TEST_PASS", "strider_test_pw"),
     )
 
 

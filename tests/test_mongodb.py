@@ -1,14 +1,14 @@
 import unittest
 
-from feapder.db.mongodb import MongoDB
+from strider.db.mongodb import MongoDB
 
 
 class TestMongoDB(unittest.TestCase):
     coll_name = "test"
 
     def setUp(self) -> None:
-        # self.db = MongoDB(ip="localhost", port=27017, db="feapder")
-        self.db = MongoDB.from_url("mongodb://localhost:27017/feapder")
+        # self.db = MongoDB(ip="localhost", port=27017, db="strider")
+        self.db = MongoDB.from_url("mongodb://localhost:27017/strider")
 
     def test_create_index(self):
         self.db.drop_collection(coll_name=self.coll_name)

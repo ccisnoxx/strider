@@ -1,10 +1,10 @@
-import feapder
+import strider
 
 
-class XueQiuSpider(feapder.AirSpider):
+class XueQiuSpider(strider.AirSpider):
     def start_requests(self):
         for i in range(10):
-            yield feapder.Request("https://baidu.com/#{}".format(i), render=True)
+            yield strider.Request("https://baidu.com/#{}".format(i), render=True)
 
     def parse(self, request, response):
         print(response.cookies.get_dict())

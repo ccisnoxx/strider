@@ -8,8 +8,8 @@ Created on 2021/7/15 5:00 下午
 @email: boris_liu@foxmail.com
 """
 
-from feapder.utils.redis_lock import RedisLock
-from feapder.db.redisdb import RedisDB
+from strider.utils.redis_lock import RedisLock
+from strider.db.redisdb import RedisDB
 import time
 
 def test_lock():

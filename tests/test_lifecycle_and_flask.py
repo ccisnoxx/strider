@@ -10,15 +10,15 @@ from unittest.mock import MagicMock
 
 import pytest
 
-import feapder
-from feapder import AirSpider, Request
-import feapder.setting as setting
-from feapder.core.base_parser import BatchParser
-from feapder.core.exceptions import SpiderRuntimeError
-from feapder.core.scheduler import Scheduler
-from feapder.core.spiders.batch_spider import BatchSpider
-from feapder.core.spiders.task_spider import TaskSpider
-from feapder.utils.tail_thread import TailThread
+import strider
+from strider import AirSpider, Request
+import strider.setting as setting
+from strider.core.base_parser import BatchParser
+from strider.core.exceptions import SpiderRuntimeError
+from strider.core.scheduler import Scheduler
+from strider.core.spiders.batch_spider import BatchSpider
+from strider.core.spiders.task_spider import TaskSpider
+from strider.utils.tail_thread import TailThread
 
 
 def test_tail_thread_start_is_non_blocking_with_live_flask_like_thread(monkeypatch):
@@ -127,13 +127,13 @@ def test_air_spider_start_stop_join_and_cleanup_without_blocking_external_thread
 
 
 def test_task_spider_and_batch_spider_raise_runtime_error_instead_of_os_exit(monkeypatch):
-    monkeypatch.setattr("feapder.core.scheduler.RedisDB", lambda *a, **kw: MagicMock())
-    monkeypatch.setattr("feapder.core.collector.RedisDB", lambda *a, **kw: MagicMock())
-    monkeypatch.setattr("feapder.buffer.request_buffer.RedisDB", lambda *a, **kw: MagicMock())
-    monkeypatch.setattr("feapder.core.spiders.task_spider.RedisDB", lambda *a, **kw: MagicMock())
-    monkeypatch.setattr("feapder.core.spiders.batch_spider.RedisDB", lambda *a, **kw: MagicMock())
-    monkeypatch.setattr("feapder.core.spiders.batch_spider.MysqlDB", lambda *a, **kw: MagicMock())
-    monkeypatch.setattr("feapder.core.scheduler.metrics.init", lambda **kw: None)
+    monkeypatch.setattr("strider.core.scheduler.RedisDB", lambda *a, **kw: MagicMock())
+    monkeypatch.setattr("strider.core.collector.RedisDB", lambda *a, **kw: MagicMock())
+    monkeypatch.setattr("strider.buffer.request_buffer.RedisDB", lambda *a, **kw: MagicMock())
+    monkeypatch.setattr("strider.core.spiders.task_spider.RedisDB", lambda *a, **kw: MagicMock())
+    monkeypatch.setattr("strider.core.spiders.batch_spider.RedisDB", lambda *a, **kw: MagicMock())
+    monkeypatch.setattr("strider.core.spiders.batch_spider.MysqlDB", lambda *a, **kw: MagicMock())
+    monkeypatch.setattr("strider.core.scheduler.metrics.init", lambda **kw: None)
     monkeypatch.setattr(setting, "ITEM_PIPELINES", [])
 
     # TaskSpider: fatal exception cleans up resources and raises SpiderRuntimeError(exit_code=137)
@@ -183,7 +183,7 @@ def test_batch_parser_and_render_downloader_and_user_pools_do_not_call_os_exit(m
     monkeypatch.delenv("batch_date", raising=False)
     fake_db = MagicMock()
     fake_db.find.return_value = ()
-    monkeypatch.setattr("feapder.core.base_parser.MysqlDB", lambda *a, **kw: fake_db)
+    monkeypatch.setattr("strider.core.base_parser.MysqlDB", lambda *a, **kw: fake_db)
     bp = BatchParser("task_tbl", "batch_rec", "state", "%Y-%m-%d", mysqldb=fake_db)
     with pytest.raises(SpiderRuntimeError) as exc_info:
         _ = bp.batch_date
@@ -191,7 +191,7 @@ def test_batch_parser_and_render_downloader_and_user_pools_do_not_call_os_exit(m
 
     # Request._render_downloader raises ImportError instead of os._exit(0)
     monkeypatch.setattr(Request, "render_downloader", None)
-    monkeypatch.setattr(setting, "RENDER_DOWNLOADER", "feapder.network.downloader.NonExistentRenderer")
+    monkeypatch.setattr(setting, "RENDER_DOWNLOADER", "strider.network.downloader.NonExistentRenderer")
     req = Request("https://example.com", render=True)
     with pytest.raises(ImportError):
         _ = req._render_downloader
@@ -199,13 +199,13 @@ def test_batch_parser_and_render_downloader_and_user_pools_do_not_call_os_exit(m
     # GoldUserPool / NormalUserPool propagate NotImplementedError instead of os._exit(0)
     import types
 
-    if "feapder.utils.webdriver" not in sys.modules:
-        fake_wd = types.ModuleType("feapder.utils.webdriver")
+    if "strider.utils.webdriver" not in sys.modules:
+        fake_wd = types.ModuleType("strider.utils.webdriver")
         fake_wd.WebDriver = object
-        monkeypatch.setitem(sys.modules, "feapder.utils.webdriver", fake_wd)
+        monkeypatch.setitem(sys.modules, "strider.utils.webdriver", fake_wd)
 
-    from feapder.network.user_pool.gold_user_pool import GoldUserPool
-    from feapder.network.user_pool.normal_user_pool import NormalUserPool
+    from strider.network.user_pool.gold_user_pool import GoldUserPool
+    from strider.network.user_pool.normal_user_pool import NormalUserPool
 
     class FakeLock:
         locked = True
@@ -216,8 +216,8 @@ def test_batch_parser_and_render_downloader_and_user_pools_do_not_call_os_exit(m
         def __exit__(self, *args):
             return False
 
-    monkeypatch.setattr("feapder.network.user_pool.gold_user_pool.RedisLock", lambda **kw: FakeLock())
-    monkeypatch.setattr("feapder.network.user_pool.normal_user_pool.RedisLock", lambda **kw: FakeLock())
+    monkeypatch.setattr("strider.network.user_pool.gold_user_pool.RedisLock", lambda **kw: FakeLock())
+    monkeypatch.setattr("strider.network.user_pool.normal_user_pool.RedisLock", lambda **kw: FakeLock())
 
     fake_user = MagicMock(
         username="u1",
@@ -246,10 +246,10 @@ def test_batch_parser_and_render_downloader_and_user_pools_do_not_call_os_exit(m
 
 
 def test_scheduler_stop_all_thread_joins_only_owned_threads_and_honors_join_timeout(monkeypatch):
-    monkeypatch.setattr("feapder.core.scheduler.RedisDB", lambda *a, **kw: MagicMock())
-    monkeypatch.setattr("feapder.core.collector.RedisDB", lambda *a, **kw: MagicMock())
-    monkeypatch.setattr("feapder.buffer.request_buffer.RedisDB", lambda *a, **kw: MagicMock())
-    monkeypatch.setattr("feapder.core.scheduler.metrics.init", lambda **kw: None)
+    monkeypatch.setattr("strider.core.scheduler.RedisDB", lambda *a, **kw: MagicMock())
+    monkeypatch.setattr("strider.core.collector.RedisDB", lambda *a, **kw: MagicMock())
+    monkeypatch.setattr("strider.buffer.request_buffer.RedisDB", lambda *a, **kw: MagicMock())
+    monkeypatch.setattr("strider.core.scheduler.metrics.init", lambda **kw: None)
     monkeypatch.setattr(setting, "ITEM_PIPELINES", [])
 
     sched = Scheduler(redis_key="sched_owned_test")
@@ -297,8 +297,8 @@ def test_scheduler_stop_all_thread_joins_only_owned_threads_and_honors_join_time
         ext_thread.join(timeout=2.0)
 
 
-def test_no_os_exit_or_started_clear_remaining_in_feapder_package():
-    pkg_root = Path(__file__).resolve().parents[1] / "feapder"
+def test_no_os_exit_or_started_clear_remaining_in_strider_package():
+    pkg_root = Path(__file__).resolve().parents[1] / "strider"
     os_exit_hits = []
     started_clear_hits = []
     for py_file in pkg_root.rglob("*.py"):

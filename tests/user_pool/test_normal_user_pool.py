@@ -10,8 +10,8 @@ Created on 2021/9/13 2:33 下午
 
 import unittest
 
-from feapder.network.user_pool import NormalUser
-from feapder.network.user_pool import NormalUserPool
+from strider.network.user_pool import NormalUser
+from strider.network.user_pool import NormalUserPool
 
 
 class TestUserPool(unittest.TestCase):

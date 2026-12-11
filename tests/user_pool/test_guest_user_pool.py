@@ -12,8 +12,8 @@ import time
 import unittest
 from typing import Optional
 
-from feapder.network.user_pool import GuestUser
-from feapder.network.user_pool import GuestUserPool
+from strider.network.user_pool import GuestUser
+from strider.network.user_pool import GuestUserPool
 
 
 class TestUserPool(unittest.TestCase):

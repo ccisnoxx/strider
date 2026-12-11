@@ -9,22 +9,22 @@ Created on 2022/9/15 8:47 PM
 """
 
 from playwright.sync_api import Response
-from feapder.utils.webdriver import (
+from strider.utils.webdriver import (
     PlaywrightDriver,
     InterceptResponse,
     InterceptRequest,
 )
 
-import feapder
+import strider
 
 
 def on_response(response: Response):
     print(response.url)
 
 
-class TestPlaywright(feapder.AirSpider):
+class TestPlaywright(strider.AirSpider):
     __custom_setting__ = dict(
-        RENDER_DOWNLOADER="feapder.network.downloader.PlaywrightDownloader",
+        RENDER_DOWNLOADER="strider.network.downloader.PlaywrightDownloader",
         PLAYWRIGHT=dict(
             user_agent=None,  # 字符串 或 无参函数，返回值为user_agent
             proxy=None,  # xxx.xxx.xxx.xxx:xxxx 或 无参函数，返回值为代理地址
@@ -46,7 +46,7 @@ class TestPlaywright(feapder.AirSpider):
     )
 
     def start_requests(self):
-        yield feapder.Request(
+        yield strider.Request(
             "http://www.soutushenqi.com/image/search/?searchWord=%E6%A0%91%E5%8F%B6",
             render=True,
         )

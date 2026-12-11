@@ -35,11 +35,11 @@ from unittest.mock import MagicMock
 import pytest
 import redis
 
-import feapder.setting as setting
-from feapder import Item, Request, Response
-from feapder.buffer.item_buffer import ItemBuffer
-from feapder.buffer.request_buffer import AirSpiderRequestBuffer, RequestBuffer
-from feapder.control import (
+import strider.setting as setting
+from strider import Item, Request, Response
+from strider.buffer.item_buffer import ItemBuffer
+from strider.buffer.request_buffer import AirSpiderRequestBuffer, RequestBuffer
+from strider.control import (
     InMemoryCommandQueue,
     InMemoryRunStore,
     QuotaExceededError,
@@ -52,8 +52,8 @@ from feapder.control import (
     WorkerSupervisor,
     create_control_app,
 )
-from feapder.core.base_parser import BaseParser
-from feapder.core.runtime import (
+from strider.core.base_parser import BaseParser
+from strider.core.runtime import (
     MysqlConfig,
     PipelineConfig,
     RedisConfig,
@@ -63,8 +63,8 @@ from feapder.core.runtime import (
     RuntimeExecutor,
     TransportConfig,
 )
-from feapder.core.scheduler import Scheduler
-from feapder.core.serialization import (
+from strider.core.scheduler import Scheduler
+from strider.core.serialization import (
     DeserializationError,
     ParserRegistry,
     callback as callback_decorator,
@@ -72,12 +72,12 @@ from feapder.core.serialization import (
     download_midware as midware_decorator,
     safe_dumps,
 )
-from feapder.core.spiders.spider import Spider
-from feapder.db.redisdb import RedisDB
-from feapder.network.downloader.errors import ProxyUnavailable
-from feapder.pipelines import BasePipeline
-from feapder.pipelines.mysql_pipeline import MysqlPipeline
-from feapder.queue import InMemoryLeaseQueue, RedisLeaseQueue
+from strider.core.spiders.spider import Spider
+from strider.db.redisdb import RedisDB
+from strider.network.downloader.errors import ProxyUnavailable
+from strider.pipelines import BasePipeline
+from strider.pipelines.mysql_pipeline import MysqlPipeline
+from strider.queue import InMemoryLeaseQueue, RedisLeaseQueue
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -95,7 +95,7 @@ def local_redis():
         pytest.skip("redis-server not available in PATH")
 
     port = _find_free_port()
-    tmp_dir = tempfile.mkdtemp(prefix="feapder_audit_redis_")
+    tmp_dir = tempfile.mkdtemp(prefix="strider_audit_redis_")
     proc = subprocess.Popen(
         [
             redis_bin,
@@ -159,7 +159,7 @@ class _StubDownloader:
 
 def test_b1_spider_run_exception_preserves_original_error_and_closes_metrics(monkeypatch):
     closed = []
-    monkeypatch.setattr("feapder.core.spiders.spider.metrics.close", lambda: closed.append(True))
+    monkeypatch.setattr("strider.core.spiders.spider.metrics.close", lambda: closed.append(True))
 
     spider = object.__new__(Spider)
     spider._parsers = []
@@ -180,10 +180,10 @@ def test_b1_spider_run_exception_preserves_original_error_and_closes_metrics(mon
 
 def test_b1_scheduler_uses_normalized_redis_key_for_all_components(monkeypatch):
     fake_redis = MagicMock()
-    monkeypatch.setattr("feapder.core.scheduler.RedisDB", lambda *a, **kw: fake_redis)
-    monkeypatch.setattr("feapder.core.collector.RedisDB", lambda *a, **kw: fake_redis)
-    monkeypatch.setattr("feapder.buffer.request_buffer.RedisDB", lambda *a, **kw: fake_redis)
-    monkeypatch.setattr("feapder.core.scheduler.metrics.init", lambda **kw: None)
+    monkeypatch.setattr("strider.core.scheduler.RedisDB", lambda *a, **kw: fake_redis)
+    monkeypatch.setattr("strider.core.collector.RedisDB", lambda *a, **kw: fake_redis)
+    monkeypatch.setattr("strider.buffer.request_buffer.RedisDB", lambda *a, **kw: fake_redis)
+    monkeypatch.setattr("strider.core.scheduler.metrics.init", lambda **kw: None)
     monkeypatch.setattr(setting, "ITEM_PIPELINES", [])
     monkeypatch.setattr(setting, "REDIS_KEY", "normalized_ns")
     monkeypatch.setattr(setting, "DELETE_KEYS", [])
@@ -293,26 +293,25 @@ def test_b1_ci_workflow_version_and_requirements_alignment():
     assert "pytest" in wf
     assert "redis-server" in wf
 
-    ver = (REPO_ROOT / "feapder" / "VERSION").read_text(encoding="utf-8").strip()
-    assert ver.startswith("2.0.")
+    ver = (REPO_ROOT / "strider" / "VERSION").read_text(encoding="utf-8").strip()
+    assert ver.startswith("1.0.")
 
-    setup_src = (REPO_ROOT / "setup.py").read_text(encoding="utf-8")
-    tree = ast.parse(setup_src)
-    setup_requires = []
-    for node in tree.body:
-        if isinstance(node, ast.Assign):
-            for t in node.targets:
-                if isinstance(t, ast.Name) and t.id == "requires":
-                    setup_requires = ast.literal_eval(node.value)
+    try:
+        import tomllib
+    except ModuleNotFoundError:  # Python 3.10 fallback
+        import tomli as tomllib
+
+    pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    project_deps = pyproject["project"]["dependencies"]
 
     req_lines = [
         line.strip()
-        for line in (REPO_ROOT / "feapder" / "requirements.txt")
+        for line in (REPO_ROOT / "strider" / "requirements.txt")
         .read_text(encoding="utf-8")
         .splitlines()
         if line.strip() and not line.strip().startswith("#")
     ]
-    assert req_lines == setup_requires
+    assert req_lines == project_deps
 
 
 # ===========================================================================
@@ -464,7 +463,7 @@ def test_b2_deterministic_child_ids_and_partial_multi_pipeline_retry(local_redis
         run_id="run_fixed_det",
     )
     try:
-        from feapder.core.runtime import ParserWorker
+        from strider.core.runtime import ParserWorker
 
         parent_id = q.enqueue_request(
             Request(
@@ -584,7 +583,7 @@ def test_b2_runtime_shutdown_does_not_close_shared_resources_under_hung_worker()
     assert pos_cfg.thread_count == 4
     assert pos_cfg.queue_backend == "memory"
 
-    rt_src = (REPO_ROOT / "feapder" / "core" / "runtime.py").read_text(encoding="utf-8")
+    rt_src = (REPO_ROOT / "strider" / "core" / "runtime.py").read_text(encoding="utf-8")
     tree = ast.parse(rt_src)
     for node in ast.walk(tree):
         if isinstance(node, ast.ClassDef) and node.name == "RuntimeExecutor":
@@ -626,7 +625,7 @@ def test_b2_runtime_config_complete_isolation_downloader_mysql_and_redis_factory
             default_useragent="ISOLATED-UA/2.0",
         ),
         pipeline=PipelineConfig(
-            pipelines=("feapder.pipelines.mysql_pipeline.MysqlPipeline",)
+            pipelines=("strider.pipelines.mysql_pipeline.MysqlPipeline",)
         ),
     )
 
@@ -662,7 +661,7 @@ def test_b2_runtime_config_complete_isolation_downloader_mysql_and_redis_factory
             captured_mysql_kwargs.update(kwargs)
             return MagicMock()
 
-        monkeypatch.setattr("feapder.pipelines.mysql_pipeline.MysqlDB", _fake_mysql_db)
+        monkeypatch.setattr("strider.pipelines.mysql_pipeline.MysqlDB", _fake_mysql_db)
         _ = pipe.to_db
         assert captured_mysql_kwargs["ip"] == "10.1.2.3"
         assert captured_mysql_kwargs["port"] == 3307

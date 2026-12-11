@@ -10,9 +10,9 @@ import time
 
 import pytest
 
-import feapder.setting as setting
-from feapder import Item, Request
-from feapder.control import (
+import strider.setting as setting
+from strider import Item, Request
+from strider.control import (
     InMemoryCommandQueue,
     InMemoryRunStore,
     RunService,
@@ -20,17 +20,17 @@ from feapder.control import (
     WorkerSupervisor,
     create_control_app,
 )
-from feapder.core.base_parser import BaseParser
-from feapder.core.runtime import (
+from strider.core.base_parser import BaseParser
+from strider.core.runtime import (
     RetryConfig,
     RuntimeConfig,
     RuntimeContext,
     RuntimeExecutor,
     TransportConfig,
 )
-from feapder.core.serialization import ParserRegistry, callback as callback_decorator
-from feapder.pipelines import BasePipeline
-from feapder.queue import InMemoryLeaseQueue
+from strider.core.serialization import ParserRegistry, callback as callback_decorator
+from strider.pipelines import BasePipeline
+from strider.queue import InMemoryLeaseQueue
 
 
 class _DemoHandler(BaseHTTPRequestHandler):
@@ -150,7 +150,7 @@ def test_runtime_executor_end_to_end_with_queue_v2_and_curl_cffi(demo_http_serve
         spider_name="catalog",
         thread_count=2,
         transport=TransportConfig(
-            downloader="feapder.network.downloader.CurlCffiDownloader",
+            downloader="strider.network.downloader.CurlCffiDownloader",
             impersonate="chrome152",
             verify=True,
         ),

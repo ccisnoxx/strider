@@ -1,14 +1,14 @@
-import feapder
+import strider
 
 
-class XueQiuSpider(feapder.Spider):
+class XueQiuSpider(strider.Spider):
     __custom_setting__ = dict(
         REDISDB_IP_PORTS="localhost:6379", REDISDB_USER_PASS="", REDISDB_DB=0
     )
 
     def start_requests(self):
         for i in range(10):
-            yield feapder.Request("https://news.qq.com/#{}".format(i), render=True)
+            yield strider.Request("https://news.qq.com/#{}".format(i), render=True)
 
     def parse(self, request, response):
         print(response.cookies.get_dict())

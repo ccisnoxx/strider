@@ -12,23 +12,23 @@ import time
 
 from playwright.sync_api import Page
 
-import feapder
-from feapder.utils.webdriver import PlaywrightDriver
+import strider
+from strider.utils.webdriver import PlaywrightDriver
 
 
-class TestPlaywright(feapder.AirSpider):
+class TestPlaywright(strider.AirSpider):
     __custom_setting__ = dict(
-        RENDER_DOWNLOADER="feapder.network.downloader.PlaywrightDownloader",
+        RENDER_DOWNLOADER="strider.network.downloader.PlaywrightDownloader",
     )
 
     def start_requests(self):
-        yield feapder.Request("https://www.baidu.com", render=True)
+        yield strider.Request("https://www.baidu.com", render=True)
 
     def parse(self, reqeust, response):
         driver: PlaywrightDriver = response.driver
         page: Page = driver.page
 
-        page.type("#kw", "feapder")
+        page.type("#kw", "strider")
         page.click("#su")
         page.wait_for_load_state("networkidle")
         time.sleep(1)

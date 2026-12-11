@@ -7,11 +7,11 @@ Created on 2022-08-04 17:58:45
 @author: Boris
 """
 
-import feapder
-from feapder import ArgumentParser
+import strider
+from strider import ArgumentParser
 
 
-class TestSpider(feapder.TaskSpider):
+class TestSpider(strider.TaskSpider):
     # 自定义数据库，若项目中有setting.py文件，此自定义可删除
     __custom_setting__ = dict(
         REDISDB_IP_PORTS="localhost:6379",
@@ -27,7 +27,7 @@ class TestSpider(feapder.TaskSpider):
     def start_requests(self, task):
         task_id = task.id
         url = task.url
-        yield feapder.Request(url, task_id=task_id)
+        yield strider.Request(url, task_id=task_id)
 
     def parse(self, request, response):
         # 提取网站title

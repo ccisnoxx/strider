@@ -8,7 +8,7 @@ Created on 2023/9/21 13:59
 @email: boris_liu@foxmail.com
 """
 
-import feapder
+import strider
 
 
 def download_midware(request):
@@ -16,9 +16,9 @@ def download_midware(request):
     return request
 
 
-class TestAirSpider(feapder.AirSpider):
+class TestAirSpider(strider.AirSpider):
     def start_requests(self):
-        yield feapder.Request(
+        yield strider.Request(
             "https://www.baidu.com", download_midware=download_midware
         )
 
@@ -26,9 +26,9 @@ class TestAirSpider(feapder.AirSpider):
         print(request, response)
 
 
-class TestSpiderSpider(feapder.Spider):
+class TestSpiderSpider(strider.Spider):
     def start_requests(self):
-        yield feapder.Request(
+        yield strider.Request(
             "https://www.baidu.com", download_midware=[download_midware, self.download_midware]
         )
 

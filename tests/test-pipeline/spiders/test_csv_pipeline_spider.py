@@ -7,14 +7,14 @@ Created on 2025-12-16 14:52:29
 @author: Boris
 """
 
-import feapder
+import strider
 from items import *
 
 
-class TestCsvPipelineSpider(feapder.AirSpider):
+class TestCsvPipelineSpider(strider.AirSpider):
     def start_requests(self):
         for i in range(100):
-            yield feapder.Request("https://baidu.com", page=i)
+            yield strider.Request("https://baidu.com", page=i)
 
     def parse(self, request, response):
         # 提取网站title

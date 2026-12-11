@@ -21,13 +21,13 @@ from unittest.mock import MagicMock
 
 import pytest
 
-import feapder.buffer.request_buffer as request_buffer_mod
-import feapder.setting as setting
-from feapder import Item, Request, Response
-from feapder.buffer.item_buffer import ItemBuffer
-from feapder.buffer.request_buffer import AirSpiderRequestBuffer, RequestBuffer
-from feapder.core.base_parser import BaseParser, RunParser, WorkerParser
-from feapder.core.runtime import (
+import strider.buffer.request_buffer as request_buffer_mod
+import strider.setting as setting
+from strider import Item, Request, Response
+from strider.buffer.item_buffer import ItemBuffer
+from strider.buffer.request_buffer import AirSpiderRequestBuffer, RequestBuffer
+from strider.core.base_parser import BaseParser, RunParser, WorkerParser
+from strider.core.runtime import (
     HookEvent,
     PipelineConfig,
     RetryConfig,
@@ -37,7 +37,7 @@ from feapder.core.runtime import (
     SinkCircuitOpenError,
     SinkTimeoutError,
 )
-from feapder.core.serialization import (
+from strider.core.serialization import (
     DeserializationError,
     ParserRegistry,
     callback as callback_decorator,
@@ -45,10 +45,10 @@ from feapder.core.serialization import (
     download_midware as midware_decorator,
     serialize_request_v2,
 )
-from feapder.db.memorydb import MemoryDB
-from feapder.pipelines import BasePipeline
-from feapder.queue.base import InMemoryLeaseQueue
-from feapder.utils.redact import (
+from strider.db.memorydb import MemoryDB
+from strider.pipelines import BasePipeline
+from strider.queue.base import InMemoryLeaseQueue
+from strider.utils.redact import (
     QueueFieldEncryptor,
     RedactedException,
     SecretRef,
@@ -745,9 +745,9 @@ def test_p3_item_buffer_retry_batch_rollback_and_instance_isolation(monkeypatch)
 
     monkeypatch.setattr(setting, "ITEM_FILTER_ENABLE", True)
     monkeypatch.setattr(setting, "REQUEST_FILTER_ENABLE", True)
-    monkeypatch.setattr("feapder.buffer.item_buffer.Dedup", _FakeDedup)
-    monkeypatch.setattr("feapder.buffer.item_buffer.RedisDB", _FakeRedisDB)
-    monkeypatch.setattr("feapder.buffer.request_buffer.Dedup", _FakeDedup)
+    monkeypatch.setattr("strider.buffer.item_buffer.Dedup", _FakeDedup)
+    monkeypatch.setattr("strider.buffer.item_buffer.RedisDB", _FakeRedisDB)
+    monkeypatch.setattr("strider.buffer.request_buffer.Dedup", _FakeDedup)
     monkeypatch.setattr(ItemBuffer, "dedup", None)
     monkeypatch.setattr(ItemBuffer, "_ItemBuffer__redis_db", None)
     monkeypatch.setattr(AirSpiderRequestBuffer, "dedup", None)

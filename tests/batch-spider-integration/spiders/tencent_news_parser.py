@@ -7,10 +7,10 @@ Created on 2021-03-02 23:42:40
 @author: Boris
 """
 
-import feapder
+import strider
 
 
-class TencentNewsParser(feapder.BatchParser):
+class TencentNewsParser(strider.BatchParser):
     """
     注意 这里继承的是BatchParser，而不是BatchSpider
     """
@@ -18,7 +18,7 @@ class TencentNewsParser(feapder.BatchParser):
     def start_requests(self, task):
         task_id = task[0]
         url = task[1]
-        yield feapder.Request(url, task_id=task_id)
+        yield strider.Request(url, task_id=task_id)
 
     def parse(self, request, response):
         title = response.xpath("//title/text()").extract_first()

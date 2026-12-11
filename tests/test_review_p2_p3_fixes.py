@@ -23,7 +23,7 @@ from unittest.mock import MagicMock
 import pytest
 import redis
 
-from feapder import (
+from strider import (
     AirSpider,
     BatchParser,
     BatchSpider,
@@ -37,27 +37,27 @@ from feapder import (
     TaskParser,
     TaskSpider,
 )
-from feapder.buffer.request_buffer import RequestBuffer
-from feapder.control.flask_app import create_control_app
-from feapder.control.models import RunCommand, RunRecord, RunStatus
-from feapder.control.process_identity import _get_posix_ps_identity
-from feapder.control.service import RunService
-from feapder.control.store import (
+from strider.buffer.request_buffer import RequestBuffer
+from strider.control.flask_app import create_control_app
+from strider.control.models import RunCommand, RunRecord, RunStatus
+from strider.control.process_identity import _get_posix_ps_identity
+from strider.control.service import RunService
+from strider.control.store import (
     InMemoryCommandQueue,
     InMemoryRunStore,
     RedisCommandQueue,
     RedisRunStore,
 )
-from feapder.control.supervisor import WorkerSupervisor
-from feapder.core.base_parser import BaseParser
-from feapder.core.runtime import (
+from strider.control.supervisor import WorkerSupervisor
+from strider.core.base_parser import BaseParser
+from strider.core.runtime import (
     RetryConfig,
     RuntimeConfig,
     RuntimeContext,
     RuntimeExecutor,
 )
-from feapder.core.scheduler import Scheduler
-from feapder.core.serialization import (
+from strider.core.scheduler import Scheduler
+from strider.core.serialization import (
     DeserializationError,
     ParserRegistry,
     callback as callback_decorator,
@@ -67,18 +67,18 @@ from feapder.core.serialization import (
     safe_loads,
     serialize_request_v2,
 )
-from feapder.core.task_runtime import RedisTaskSource, TaskBatchRunner
-from feapder.pipelines import BasePipeline
-from feapder.pipelines.mysql_pipeline import MysqlPipeline
-from feapder.pipelines.receipt import MysqlReceiptStore
-from feapder.queue.base import (
+from strider.core.task_runtime import RedisTaskSource, TaskBatchRunner
+from strider.pipelines import BasePipeline
+from strider.pipelines.mysql_pipeline import MysqlPipeline
+from strider.pipelines.receipt import MysqlReceiptStore
+from strider.queue.base import (
     InMemoryLeaseQueue,
     Lease,
     LeaseRenewer,
     QueueGovernanceConfig,
 )
-from feapder.queue.redis_lease import RedisLeaseQueue
-from feapder.utils.redact import QueueFieldEncryptor, redact_value
+from strider.queue.redis_lease import RedisLeaseQueue
+from strider.utils.redact import QueueFieldEncryptor, redact_value
 
 
 def _find_free_port() -> int:
@@ -93,7 +93,7 @@ def local_redis_p2p3():
     if not redis_bin:
         pytest.skip("redis-server not available in PATH")
     port = _find_free_port()
-    tmpdir = tempfile.mkdtemp(prefix="feapder_p2p3_redis_")
+    tmpdir = tempfile.mkdtemp(prefix="strider_p2p3_redis_")
     proc = subprocess.Popen(
         [
             redis_bin,
@@ -298,23 +298,23 @@ def test_p2_p3_runtime_serialization_redaction_mysql_user_and_playwright(monkeyp
     ct = enc_ba.encrypt_value({"x": 1})
     assert enc_mv.decrypt_value(ct) == {"x": 1}
 
-    # 3. Literal {"__feapder_enc__": "..."} round-trips safely without encryption,
+    # 3. Literal {"__strider_enc__": "..."} round-trips safely without encryption,
     #    while raw unescaped encrypted envelope without encryptor still raises DeserializationError
     req_lit = Request(
         "https://example.com/lit",
-        json={"__feapder_enc__": "literal_user_payload"},
+        json={"__strider_enc__": "literal_user_payload"},
     )
     raw_plain = serialize_request_v2(req_lit, field_encryptor=None)
     restored_no_enc = deserialize_request_v2(raw_plain, field_encryptor=None)
-    assert restored_no_enc.json == {"__feapder_enc__": "literal_user_payload"}
+    assert restored_no_enc.json == {"__strider_enc__": "literal_user_payload"}
     restored_with_enc = deserialize_request_v2(raw_plain, field_encryptor=enc_ba)
-    assert restored_with_enc.json == {"__feapder_enc__": "literal_user_payload"}
+    assert restored_with_enc.json == {"__strider_enc__": "literal_user_payload"}
 
     tampered = safe_dumps(
         {
             "schema_version": 2,
             "url": "https://example.com/t",
-            "json": {"__feapder_enc__": "not_valid_token"},
+            "json": {"__strider_enc__": "not_valid_token"},
         }
     )
     with pytest.raises(DeserializationError, match="requires a field_encryptor"):
@@ -454,24 +454,24 @@ def test_p2_p3_runtime_serialization_redaction_mysql_user_and_playwright(monkeyp
     injected = False
     added = []
     try:
-        from feapder.network.downloader._playwright import PlaywrightDownloader
+        from strider.network.downloader._playwright import PlaywrightDownloader
     except ModuleNotFoundError:
         injected = True
-        pw_mod = types.ModuleType("feapder.utils.webdriver.playwright_driver")
+        pw_mod = types.ModuleType("strider.utils.webdriver.playwright_driver")
         pw_mod.PlaywrightDriver = _FakePWDriver
-        sel_mod = types.ModuleType("feapder.utils.webdriver.selenium_driver")
+        sel_mod = types.ModuleType("strider.utils.webdriver.selenium_driver")
         sel_mod.SeleniumDriver = _FakePWDriver
-        monkeypatch.setitem(sys.modules, "feapder.utils.webdriver.playwright_driver", pw_mod)
-        monkeypatch.setitem(sys.modules, "feapder.utils.webdriver.selenium_driver", sel_mod)
+        monkeypatch.setitem(sys.modules, "strider.utils.webdriver.playwright_driver", pw_mod)
+        monkeypatch.setitem(sys.modules, "strider.utils.webdriver.selenium_driver", sel_mod)
         for m in (
-            "feapder.utils.webdriver",
-            "feapder.utils.webdriver.webdriver_pool",
-            "feapder.network.downloader._playwright",
+            "strider.utils.webdriver",
+            "strider.utils.webdriver.webdriver_pool",
+            "strider.network.downloader._playwright",
         ):
             if m not in sys.modules:
                 added.append(m)
         PlaywrightDownloader = importlib.import_module(
-            "feapder.network.downloader._playwright"
+            "strider.network.downloader._playwright"
         ).PlaywrightDownloader
     try:
         pw_dl = PlaywrightDownloader(use_global_setting=False)
@@ -544,10 +544,10 @@ def test_p2_p3_control_plane_pagination_poison_tz_supervisor_and_flask(
         captured_env.update(kwargs.get("env", {}))
         return types.SimpleNamespace(
             returncode=0,
-            stdout="S+   Thu Jan 01 00:00:10 1970     python3 -m feapder.control.worker_entry\n",
+            stdout="S+   Thu Jan 01 00:00:10 1970     python3 -m strider.control.worker_entry\n",
         )
 
-    monkeypatch.setattr("feapder.control.process_identity.subprocess.run", _fake_run)
+    monkeypatch.setattr("strider.control.process_identity.subprocess.run", _fake_run)
     ident = _get_posix_ps_identity(999)
     assert captured_env.get("TZ") == "UTC"
     assert ident is not None
@@ -593,8 +593,8 @@ def test_p2_p3_control_plane_pagination_poison_tz_supervisor_and_flask(
             proc.wait(timeout=3)
 
     # 5. Supervisor reap_finished respects store terminal_receipt status="stopped" AND isolates per-run errors
-    td1 = tempfile.mkdtemp(prefix="feapder_reap_td1_")
-    td2 = tempfile.mkdtemp(prefix="feapder_reap_td2_")
+    td1 = tempfile.mkdtemp(prefix="strider_reap_td1_")
+    td2 = tempfile.mkdtemp(prefix="strider_reap_td2_")
     rec_stopped = RunRecord(
         run_id="run_receipt_stopped",
         spider_name="demo",

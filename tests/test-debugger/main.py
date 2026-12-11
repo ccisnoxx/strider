@@ -7,13 +7,13 @@ Created on 2023-06-09 20:26:29
 @author: Boris
 """
 
-import feapder
+import strider
 
 from spiders import *
 
 
 if __name__ == "__main__":
     test_debugger.TestDebugger.to_DebugSpider(
-        request=feapder.Request("https://spidertools.cn", render=True),
+        request=strider.Request("https://spidertools.cn", render=True),
         redis_key="test:xxx",
     ).start()

@@ -10,7 +10,7 @@ Comprehensive regression & fault-injection test suite for Audit Remediation Batc
         pre_to_db, item.pipelines, item dedup, request_sync, render=True, exception_request,
         failed_request, start_requests yielding Item/callable)
 - B3-5: LegacySpiderAdapter & AirSpider/Spider `use_runtime_v2=True` unified kernel execution
-        with zero global `feapder.setting` pollution
+        with zero global `strider.setting` pollution
 """
 
 import ast
@@ -31,22 +31,22 @@ import pymysql
 import pytest
 import redis
 
-import feapder.setting as setting
-from feapder import AirSpider, FingerprintPolicy, Item, Request, Response, Spider, UpdateItem
-from feapder.core.base_parser import BaseParser
-from feapder.core.legacy_adapter import LegacySpiderAdapter
-from feapder.core.runtime import (
+import strider.setting as setting
+from strider import AirSpider, FingerprintPolicy, Item, Request, Response, Spider, UpdateItem
+from strider.core.base_parser import BaseParser
+from strider.core.legacy_adapter import LegacySpiderAdapter
+from strider.core.runtime import (
     PipelineConfig,
     RetryConfig,
     RuntimeConfig,
     RuntimeContext,
     RuntimeExecutor,
 )
-from feapder.core.serialization import ParserRegistry, callback as callback_decorator
-from feapder.db.mysqldb import MysqlDB
-from feapder.db.redisdb import RedisDB
-from feapder.pipelines import BasePipeline
-from feapder.pipelines.receipt import (
+from strider.core.serialization import ParserRegistry, callback as callback_decorator
+from strider.db.mysqldb import MysqlDB
+from strider.db.redisdb import RedisDB
+from strider.pipelines import BasePipeline
+from strider.pipelines.receipt import (
     ChildRequestOutboxPublisher,
     IdempotentPipelineWrapper,
     InMemoryOutboxStore,
@@ -56,14 +56,14 @@ from feapder.pipelines.receipt import (
     StaleFencingTokenError,
     sink_execution_context,
 )
-from feapder.queue import (
+from strider.queue import (
     InMemoryLeaseQueue,
     QueueFullError,
     QueueGovernanceConfig,
     QueueLimitError,
     RedisLeaseQueue,
 )
-from feapder.utils.redact import redact_mapping, redact_sql, redact_text, redact_value
+from strider.utils.redact import redact_mapping, redact_sql, redact_text, redact_value
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -81,7 +81,7 @@ def local_redis_b3():
         pytest.skip("redis-server not available in PATH")
 
     port = _find_free_port()
-    tmp_dir = tempfile.mkdtemp(prefix="feapder_b3_redis_")
+    tmp_dir = tempfile.mkdtemp(prefix="strider_b3_redis_")
     proc = subprocess.Popen(
         [
             redis_bin,
@@ -155,7 +155,7 @@ def test_b3_redisdb_no_global_encoder_patch_no_per_op_ping_bounded_reconnect_and
     raw_client.flushdb()
 
     # 1. Global redis.connection.Encoder must NEVER be monkey-patched
-    src = (REPO_ROOT / "feapder" / "db" / "redisdb.py").read_text(encoding="utf-8")
+    src = (REPO_ROOT / "strider" / "db" / "redisdb.py").read_text(encoding="utf-8")
     assert "redis.connection.Encoder =" not in src
     assert redis.connection.Encoder.__module__.startswith("redis.")
 
@@ -246,11 +246,11 @@ def test_b3_redisdb_no_global_encoder_patch_no_per_op_ping_bounded_reconnect_and
 
 
 def test_b3_log_redaction_and_no_sys_path_mutation_on_import(caplog):
-    # 1. Importing feapder must NOT mutate sys.path[0]
+    # 1. Importing strider must NOT mutate sys.path[0]
     code = """
 import sys
 before = list(sys.path)
-import feapder
+import strider
 after = list(sys.path)
 assert before == after, f"sys.path mutated: {before[:2]} -> {after[:2]}"
 print("SYS_PATH_CLEAN")
@@ -847,7 +847,7 @@ def test_b3_review_fencing_stale_classification_save_vs_update_and_item_pipeline
     executor.seed_start_requests()
     lease = ctx.queue.claim("w1", lease_seconds=5.0, count=1)[0]
     assert lease.fencing_token == 1
-    from feapder.core.runtime import ParserWorker
+    from strider.core.runtime import ParserWorker
 
     worker = ParserWorker("w1", ctx, threading.Event())
     worker.process_lease(lease)
@@ -1260,11 +1260,11 @@ def test_b3_review_spider_v2_contracts_redisdb_close_kwargs_and_cli_sys_path(loc
         setting.REDISDB_KWARGS = orig_redis_kwargs
 
     # 4. CLI helper restores project root to sys.path on demand without mutating on library import
-    from feapder.commands import cmdline
+    from strider.commands import cmdline
 
     orig_sys_path = list(sys.path)
     orig_cwd = os.getcwd()
-    tmp_proj = tempfile.mkdtemp(prefix="feapder_cli_proj_")
+    tmp_proj = tempfile.mkdtemp(prefix="strider_cli_proj_")
     try:
         spiders_dir = os.path.join(tmp_proj, "spiders")
         os.makedirs(spiders_dir, exist_ok=True)

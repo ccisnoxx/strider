@@ -8,12 +8,12 @@ Created on 2021-02-08 16:02:02
 """
 
 from spiders import *
-from feapder import ArgumentParser
+from strider import ArgumentParser
 
 
 def crawl_test(args):
     spider = test_spider.TestSpider(
-        redis_key="feapder:test_batch_spider",  # 分布式爬虫调度信息存储位置
+        redis_key="strider:test_batch_spider",  # 分布式爬虫调度信息存储位置
         task_table="batch_spider_task",  # mysql中的任务表
         task_keys=["id", "url"],  # 需要获取任务表里的字段名，可添加多个
         task_state="state",  # mysql中任务状态字段

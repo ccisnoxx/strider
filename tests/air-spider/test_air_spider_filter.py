@@ -8,10 +8,10 @@ Created on 2020/4/22 10:41 PM
 @email: boris_liu@foxmail.com
 """
 
-import feapder
+import strider
 
 
-class TestAirSpider(feapder.AirSpider):
+class TestAirSpider(strider.AirSpider):
     __custom_setting__ = dict(
         REQUEST_FILTER_ENABLE=True,  # request 去重
         # REQUEST_FILTER_SETTING=dict(
@@ -25,7 +25,7 @@ class TestAirSpider(feapder.AirSpider):
 
     def start_requests(self, *args, **kws):
         for i in range(200):
-            yield feapder.Request("https://www.baidu.com")
+            yield strider.Request("https://www.baidu.com")
 
     def parse(self, request, response):
         print(response.bs4().title)

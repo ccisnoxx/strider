@@ -4,15 +4,15 @@
 import math
 from unittest.mock import MagicMock
 
-import feapder.setting as setting
-import feapder.utils.tools as tools
-from feapder.buffer.item_buffer import ItemBuffer
-from feapder.core.collector import Collector
-from feapder.core.scheduler import HEARTBEAT_TIME_KEY, Scheduler
-from feapder.core.spiders.batch_spider import BatchSpider
-from feapder.core.spiders.task_spider import TaskSpider
-from feapder.network.item import Item
-from feapder.pipelines import BasePipeline
+import strider.setting as setting
+import strider.utils.tools as tools
+from strider.buffer.item_buffer import ItemBuffer
+from strider.core.collector import Collector
+from strider.core.scheduler import HEARTBEAT_TIME_KEY, Scheduler
+from strider.core.spiders.batch_spider import BatchSpider
+from strider.core.spiders.task_spider import TaskSpider
+from strider.network.item import Item
+from strider.pipelines import BasePipeline
 
 
 class InMemoryRedisDB:
@@ -91,14 +91,14 @@ class InMemoryRedisDB:
 
 def test_new_worker_startup_does_not_reset_in_flight_tasks(monkeypatch):
     fake_redis = InMemoryRedisDB()
-    monkeypatch.setattr("feapder.core.scheduler.RedisDB", lambda *a, **kw: fake_redis)
-    monkeypatch.setattr("feapder.core.collector.RedisDB", lambda *a, **kw: fake_redis)
-    monkeypatch.setattr("feapder.buffer.request_buffer.RedisDB", lambda *a, **kw: fake_redis)
-    monkeypatch.setattr("feapder.core.spiders.task_spider.RedisDB", lambda *a, **kw: fake_redis)
-    monkeypatch.setattr("feapder.core.spiders.batch_spider.RedisDB", lambda *a, **kw: fake_redis)
-    monkeypatch.setattr("feapder.core.spiders.batch_spider.MysqlDB", lambda *a, **kw: MagicMock())
-    monkeypatch.setattr("feapder.core.spiders.task_spider.MysqlDB", lambda *a, **kw: MagicMock())
-    monkeypatch.setattr("feapder.core.scheduler.metrics.init", lambda **kw: None)
+    monkeypatch.setattr("strider.core.scheduler.RedisDB", lambda *a, **kw: fake_redis)
+    monkeypatch.setattr("strider.core.collector.RedisDB", lambda *a, **kw: fake_redis)
+    monkeypatch.setattr("strider.buffer.request_buffer.RedisDB", lambda *a, **kw: fake_redis)
+    monkeypatch.setattr("strider.core.spiders.task_spider.RedisDB", lambda *a, **kw: fake_redis)
+    monkeypatch.setattr("strider.core.spiders.batch_spider.RedisDB", lambda *a, **kw: fake_redis)
+    monkeypatch.setattr("strider.core.spiders.batch_spider.MysqlDB", lambda *a, **kw: MagicMock())
+    monkeypatch.setattr("strider.core.spiders.task_spider.MysqlDB", lambda *a, **kw: MagicMock())
+    monkeypatch.setattr("strider.core.scheduler.metrics.init", lambda **kw: None)
     monkeypatch.setattr(setting, "ITEM_PIPELINES", [])
     monkeypatch.setattr(setting, "REQUEST_LOST_TIMEOUT", 600)
 

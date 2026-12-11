@@ -2,7 +2,7 @@ import unittest
 
 from redis import Redis
 
-from feapder.dedup import Dedup
+from strider.dedup import Dedup
 
 
 class TestDedup(unittest.TestCase):

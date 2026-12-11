@@ -7,18 +7,18 @@ Created on 2022-06-10 14:30:54
 @author: Boris
 """
 
-import feapder
-from feapder import ArgumentParser
+import strider
+from strider import ArgumentParser
 
 
-class TestTaskSpider(feapder.TaskSpider):
+class TestTaskSpider(strider.TaskSpider):
     def add_task(self):
         # 加种子任务 框架会调用这个函数，方便往redis里塞任务，但不能写成死循环。实际业务中可以自己写个脚本往redis里塞任务
         self._redisdb.zadd(self._task_table, {"id": 1, "url": "https://www.baidu.com"})
 
     def start_requests(self, task):
         task_id, url = task
-        yield feapder.Request(url, task_id=task_id)
+        yield strider.Request(url, task_id=task_id)
 
     def parse(self, request, response):
         # 提取网站title

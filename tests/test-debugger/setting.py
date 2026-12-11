@@ -29,9 +29,9 @@
 #
 # # 数据入库的pipeline，可自定义，默认MysqlPipeline
 # ITEM_PIPELINES = [
-#     "feapder.pipelines.mysql_pipeline.MysqlPipeline",
-#     # "feapder.pipelines.mongo_pipeline.MongoPipeline",
-#     # "feapder.pipelines.console_pipeline.ConsolePipeline",
+#     "strider.pipelines.mysql_pipeline.MysqlPipeline",
+#     # "strider.pipelines.mongo_pipeline.MongoPipeline",
+#     # "strider.pipelines.console_pipeline.ConsolePipeline",
 # ]
 # EXPORT_DATA_MAX_FAILED_TIMES = 10  # 导出数据时最大的失败次数，包括保存和更新，超过这个次数报警
 # EXPORT_DATA_MAX_RETRY_TIMES = 10  # 导出数据时最大的重试次数，包括保存和更新，超过这个次数则放弃重试
@@ -48,10 +48,10 @@
 # KEEP_ALIVE = False  # 爬虫是否常驻
 
 # 下载
-# DOWNLOADER = "feapder.network.downloader.RequestsDownloader"
-# SESSION_DOWNLOADER = "feapder.network.downloader.RequestsSessionDownloader"
-# RENDER_DOWNLOADER = "feapder.network.downloader.SeleniumDownloader"
-# # RENDER_DOWNLOADER="feapder.network.downloader.PlaywrightDownloader"
+# DOWNLOADER = "strider.network.downloader.RequestsDownloader"
+# SESSION_DOWNLOADER = "strider.network.downloader.RequestsSessionDownloader"
+# RENDER_DOWNLOADER = "strider.network.downloader.SeleniumDownloader"
+# # RENDER_DOWNLOADER="strider.network.downloader.PlaywrightDownloader"
 # MAKE_ABSOLUTE_LINKS = True  # 自动转成绝对连接
 
 # # 浏览器渲染

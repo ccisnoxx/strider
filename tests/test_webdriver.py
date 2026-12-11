@@ -7,7 +7,7 @@ Created on 2021/3/18 7:05 下午
 @author: Boris
 @email: boris_liu@foxmail.com
 """
-from feapder.utils.webdriver import WebDriverPool, WebDriver
+from strider.utils.webdriver import WebDriverPool, WebDriver
 import threading
 
 

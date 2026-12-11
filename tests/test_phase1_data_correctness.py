@@ -23,9 +23,9 @@ from typing import Any, Dict, List, Optional, Tuple
 import pytest
 import redis
 
-from feapder import Item, Request, UpdateItem
-from feapder.core.base_parser import BaseParser
-from feapder.core.runtime import (
+from strider import Item, Request, UpdateItem
+from strider.core.base_parser import BaseParser
+from strider.core.runtime import (
     ParserWorker,
     PipelineConfig,
     QueueBackendType,
@@ -35,7 +35,7 @@ from feapder.core.runtime import (
     RuntimeContext,
     RuntimeExecutor,
 )
-from feapder.core.serialization import (
+from strider.core.serialization import (
     DeserializationError,
     ParserRegistry,
     SerializationError,
@@ -45,18 +45,18 @@ from feapder.core.serialization import (
     safe_loads,
     serialize_request_v2,
 )
-from feapder.network.downloader.base import Downloader
-from feapder.network.request import FingerprintPolicy
-from feapder.pipelines import BasePipeline
-from feapder.pipelines.mysql_pipeline import MysqlPipeline
-from feapder.pipelines.receipt import (
+from strider.network.downloader.base import Downloader
+from strider.network.request import FingerprintPolicy
+from strider.pipelines import BasePipeline
+from strider.pipelines.mysql_pipeline import MysqlPipeline
+from strider.pipelines.receipt import (
     IdempotentPipelineWrapper,
     InMemoryReceiptStore,
     MysqlReceiptStore,
     StaleFencingTokenError,
     sink_execution_context,
 )
-from feapder.queue import (
+from strider.queue import (
     InMemoryLeaseQueue,
     QueueFullError,
     QueueGovernanceConfig,
@@ -483,7 +483,7 @@ class _AcidFakeMysqlDB:
     def __init__(self, fail_business_on_call: Optional[int] = None):
         self._host = "127.0.0.1"
         self._port = 3306
-        self._db = "feapder_test"
+        self._db = "strider_test"
         self.fences: Dict[Tuple[str, str], int] = {}
         self.receipts: Dict[Tuple[str, str, str, str], int] = {}
         self.business_rows: List[Tuple[str, tuple]] = []
@@ -547,7 +547,7 @@ class _AcidFakeCursor:
                 list(b),
             )
             return 0
-        if "FEAPDER_TASK_FENCES" in upper:
+        if "STRIDER_TASK_FENCES" in upper:
             if upper.startswith("INSERT IGNORE"):
                 run_id, req_id, tok, _now = params
                 if (run_id, req_id) not in self.conn.tx_fences:
@@ -563,7 +563,7 @@ class _AcidFakeCursor:
                 tok, _now, run_id, req_id = params
                 self.conn.tx_fences[(run_id, req_id)] = int(tok)
                 return 1
-        if "FEAPDER_SINK_RECEIPTS" in upper:
+        if "STRIDER_SINK_RECEIPTS" in upper:
             if upper.startswith("SELECT ITEM_KEY"):
                 self.conn.db.select_queries += 1
                 run_id, req_id, pipe_name = params[0], params[1], params[2]
@@ -585,7 +585,7 @@ class _AcidFakeCursor:
 
     def executemany(self, sql: str, rows):
         upper = sql.strip().upper()
-        if "FEAPDER_SINK_RECEIPTS" in upper and upper.startswith("INSERT IGNORE"):
+        if "STRIDER_SINK_RECEIPTS" in upper and upper.startswith("INSERT IGNORE"):
             inserted = 0
             for params in rows:
                 run_id, req_id, ikey, pipe_name, tok, _now = params
@@ -1017,31 +1017,31 @@ def test_p1_json_schema_collisions_strict_bools_depth_bytes_escape_and_fp_policy
     with pytest.raises(DeserializationError, match="node count"):
         safe_loads(json.dumps(list(range(200))), allow_legacy_literal=False, max_nodes=50)
 
-    # 4. Bytes envelope escaping: business dicts shaped like __feapder_b64__ are NEVER corrupted into bytes
+    # 4. Bytes envelope escaping: business dicts shaped like __strider_b64__ are NEVER corrupted into bytes
     tricky_payload = {
         "real_bytes": b"hello\x00world",
-        "business_dict": {"__feapder_b64__": "YWJj"},
-        "escaped_dict": {"__feapder_escaped__": {"k": 1}},
-        "nested_business_with_bytes": {"__feapder_b64__": b"inner"},
+        "business_dict": {"__strider_b64__": "YWJj"},
+        "escaped_dict": {"__strider_escaped__": {"k": 1}},
+        "nested_business_with_bytes": {"__strider_b64__": b"inner"},
     }
     encoded = safe_dumps(tricky_payload, allow_bytes_envelope=True)
     restored = safe_loads(encoded, allow_legacy_literal=False, restore_bytes=True)
     assert restored == tricky_payload
     assert isinstance(restored["real_bytes"], bytes)
     assert isinstance(restored["business_dict"], dict)
-    assert restored["business_dict"] == {"__feapder_b64__": "YWJj"}
-    assert restored["escaped_dict"] == {"__feapder_escaped__": {"k": 1}}
-    assert restored["nested_business_with_bytes"] == {"__feapder_b64__": b"inner"}
+    assert restored["business_dict"] == {"__strider_b64__": "YWJj"}
+    assert restored["escaped_dict"] == {"__strider_escaped__": {"k": 1}}
+    assert restored["nested_business_with_bytes"] == {"__strider_b64__": b"inner"}
 
     # Request V2 body round-trip preserves both raw bytes and business dict without collision
     req_dict_body = Request(
         "https://example.com/api",
         method="POST",
-        data={"__feapder_b64__": "not_actually_bytes"},
+        data={"__strider_b64__": "not_actually_bytes"},
     )
     restored_dict_req = deserialize_request_v2(serialize_request_v2(req_dict_body))
     assert restored_dict_req.requests_kwargs["data"] == {
-        "__feapder_b64__": "not_actually_bytes"
+        "__strider_b64__": "not_actually_bytes"
     }
     req_bytes_body = Request("https://example.com/bin", method="POST", data=b"\x01\x02\x03")
     restored_bytes_req = deserialize_request_v2(serialize_request_v2(req_bytes_body))

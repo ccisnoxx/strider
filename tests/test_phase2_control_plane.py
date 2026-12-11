@@ -18,7 +18,7 @@ import time
 import pytest
 import redis
 
-from feapder.control import (
+from strider.control import (
     CommandQueueStats,
     CommandStatus,
     DEFAULT_WORKER_ENV_ALLOWLIST,
@@ -215,7 +215,7 @@ def test_p0_worker_activation_handshake_prevents_orphan_on_supervisor_crash(tmp_
         [
             sys.executable,
             "-m",
-            "feapder.control.worker_entry",
+            "strider.control.worker_entry",
             "--target",
             "tests.fixtures_worker_targets:quick_run_target",
             "--run-id",
@@ -434,9 +434,9 @@ def test_p1_run_service_stop_compensation_128bit_ids_per_run_store_and_public_vi
         parameters={"target_url": "https://example.com", "api_key": "SUPER_SECRET_KEY_999"},
     )
     assert len(r1.run_id) == len("run_") + 32
-    assert client.exists(f"fc:{{p2_svc}}:run:{r1.run_id}") == 1
-    assert client.type(f"fc:{{p2_svc}}:runs:created") == "zset"
-    assert client.sismember(f"fc:{{p2_svc}}:runs:status:queued", r1.run_id) == 1
+    assert client.exists(f"sc:{{p2_svc}}:run:{r1.run_id}") == 1
+    assert client.type(f"sc:{{p2_svc}}:runs:created") == "zset"
+    assert client.sismember(f"sc:{{p2_svc}}:runs:status:queued", r1.run_id) == 1
 
     # Duplicate run_id creation raises RunAlreadyExistsError (never silently overwrites)
     with pytest.raises(RunAlreadyExistsError):
@@ -919,7 +919,7 @@ def test_p2_atomic_reconcile_toctou_reap_fencing_pre_activate_stop_windows_and_d
     local_redis_p2, tmp_path
 ):
     import ctypes
-    from feapder.control.process_identity import (
+    from strider.control.process_identity import (
         _WINDOWS_EPOCH_DIFF_100NS,
         _WINDOWS_STILL_ACTIVE,
         _get_windows_process_identity,

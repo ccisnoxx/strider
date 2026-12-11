@@ -6,9 +6,9 @@ import os
 # MYSQL
 MYSQL_IP = "localhost"
 MYSQL_PORT = 3306
-MYSQL_DB = "feapder"
-MYSQL_USER_NAME = "feapder"
-MYSQL_USER_PASS = "feapder123"
+MYSQL_DB = "strider"
+MYSQL_USER_NAME = "strider"
+MYSQL_USER_PASS = "strider123"
 
 # REDIS
 # IP:PORT
@@ -20,7 +20,7 @@ REDISDB_DB = 0
 # 数据入库的pipeline，可自定义，默认MysqlPipeline
 ITEM_PIPELINES = [
     "pipeline.Pipeline",
-    # "feapder.pipelines.csv_pipeline.CsvPipeline"
+    # "strider.pipelines.csv_pipeline.CsvPipeline"
 ]
 
 # # 爬虫相关

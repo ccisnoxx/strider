@@ -1,4 +1,4 @@
-from feapder.utils import tools
+from strider.utils import tools
 from datetime import datetime
 
 

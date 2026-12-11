@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
-"""Offline baseline tests verifying preserved Feapder 1.x/2.0 spider authoring APIs."""
+"""Offline baseline tests verifying preserved Strider 1.x/2.0 spider authoring APIs."""
 
-from feapder.core.base_parser import BaseParser
-from feapder.network.item import Item, UpdateItem
-from feapder.network.request import Request
-from feapder.network.response import Response
+from strider.core.base_parser import BaseParser
+from strider.network.item import Item, UpdateItem
+from strider.network.request import Request
+from strider.network.response import Response
 
 
 def test_baseline_request_api():
@@ -12,13 +12,13 @@ def test_baseline_request_api():
         "https://example.com/list?b=2&a=1",
         priority=100,
         callback="parse_detail",
-        headers={"X-Client": "feapder"},
+        headers={"X-Client": "strider"},
         params={"page": 1},
     )
     assert req.url == "https://example.com/list?b=2&a=1"
     assert req.priority == 100
     assert req.callback == "parse_detail"
-    assert req.get_headers()["X-Client"] == "feapder"
+    assert req.get_headers()["X-Client"] == "strider"
     assert req.get_params() == {"page": 1}
     assert isinstance(req.fingerprint, str) and len(req.fingerprint) == 32
 
@@ -58,15 +58,15 @@ def test_baseline_item_and_update_item_api():
 def test_baseline_response_selectors_and_parser_defaults():
     html = (
         '<html><body>'
-        '<h1>Feapder</h1>'
+        '<h1>Strider</h1>'
         '<a href="/item/1">One</a>'
         '<a href="/item/2">Two</a>'
         '</body></html>'
     )
     resp = Response.from_text(html, url="https://example.com/index.html")
-    assert resp.xpath("//h1/text()").extract_first() == "Feapder"
+    assert resp.xpath("//h1/text()").extract_first() == "Strider"
     assert resp.css("a::text").extract() == ["One", "Two"]
-    assert resp.re_first(r"<h1>(.*?)</h1>") == "Feapder"
+    assert resp.re_first(r"<h1>(.*?)</h1>") == "Strider"
 
     class DemoParser(BaseParser):
         pass

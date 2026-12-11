@@ -7,7 +7,7 @@ Created on 2021-03-02 23:38:24
 @author: Boris
 """
 
-from feapder import Spider
+from strider import Spider
 
 from spiders import *
 
@@ -16,7 +16,7 @@ def spider_integration_test():
     """
     Spider集成测试
     """
-    spider = Spider(redis_key="feapder:test_spider_integration")
+    spider = Spider(redis_key="strider:test_spider_integration")
     # 集成
     spider.add_parser(sina_news_parser.SinaNewsParser)
     spider.add_parser(tencent_news_parser.TencentNewsParser)

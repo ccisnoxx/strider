@@ -7,12 +7,12 @@ Created on 2023-06-09 20:26:47
 @author: Boris
 """
 
-import feapder
+import strider
 
 
-class TestDebugger(feapder.Spider):
+class TestDebugger(strider.Spider):
     def start_requests(self):
-        yield feapder.Request("https://spidertools.cn", render=True)
+        yield strider.Request("https://spidertools.cn", render=True)
 
     def parse(self, request, response):
         # 提取网站title
@@ -24,5 +24,5 @@ class TestDebugger(feapder.Spider):
 
 if __name__ == "__main__":
     TestDebugger.to_DebugSpider(
-        request=feapder.Request("https://spidertools.cn", render=True), redis_key="test:xxx"
+        request=strider.Request("https://spidertools.cn", render=True), redis_key="test:xxx"
     ).start()

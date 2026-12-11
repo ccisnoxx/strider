@@ -8,7 +8,7 @@ Created on 2021/6/18 10:36 上午
 @email: boris_liu@foxmail.com
 """
 
-from feapder.utils.log import log
+from strider.utils.log import log
 
 log.debug("debug")
 log.info("info")

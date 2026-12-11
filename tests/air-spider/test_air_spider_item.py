@@ -7,17 +7,17 @@ Created on 2021-03-30 10:27:21
 @author: Boris
 """
 
-import feapder
-from feapder import Item
+import strider
+from strider import Item
 
 
-class TestAirSpiderItem(feapder.AirSpider):
+class TestAirSpiderItem(strider.AirSpider):
     __custom_setting__ = dict(
         MYSQL_IP="localhost",
         MYSQL_PORT=3306,
-        MYSQL_DB="feapder",
-        MYSQL_USER_NAME="feapder",
-        MYSQL_USER_PASS="feapder123",
+        MYSQL_DB="strider",
+        MYSQL_USER_NAME="strider",
+        MYSQL_USER_PASS="strider123",
         ITEM_FILTER_ENABLE=True,  # item 去重
         ITEM_FILTER_SETTING = dict(
             filter_type=4  # 永久去重（BloomFilter） = 1 、内存去重（MemoryFilter） = 2、 临时去重（ExpireFilter）= 3、轻量去重（LiteFilter）= 4
@@ -25,7 +25,7 @@ class TestAirSpiderItem(feapder.AirSpider):
     )
 
     def start_requests(self):
-        yield feapder.Request("https://www.baidu.com")
+        yield strider.Request("https://www.baidu.com")
 
     def parse(self, request, response):
         title = response.xpath("string(//title)").extract_first()

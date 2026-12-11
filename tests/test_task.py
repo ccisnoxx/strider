@@ -8,7 +8,7 @@ Created on 2021/4/8 1:06 下午
 @email: boris_liu@foxmail.com
 """
 
-from feapder.utils.perfect_dict import PerfectDict
+from strider.utils.perfect_dict import PerfectDict
 
 
 task_key = ["id", "url"]

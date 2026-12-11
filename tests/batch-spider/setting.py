@@ -6,9 +6,9 @@ import os
 # MYSQL
 MYSQL_IP = "localhost"
 MYSQL_PORT = 3306
-MYSQL_DB = "feapder"
-MYSQL_USER_NAME = "feapder"
-MYSQL_USER_PASS = "feapder123"
+MYSQL_DB = "strider"
+MYSQL_USER_NAME = "strider"
+MYSQL_USER_PASS = "strider123"
 
 # REDIS
 # IP:PORT

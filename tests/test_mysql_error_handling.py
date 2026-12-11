@@ -8,15 +8,15 @@ import pymysql
 from pymysql import err
 import pytest
 
-import feapder.setting as setting
-from feapder.buffer.item_buffer import ItemBuffer
-from feapder.db.mysqldb import (
+import strider.setting as setting
+from strider.buffer.item_buffer import ItemBuffer
+from strider.db.mysqldb import (
     MysqlConnectionError,
     MysqlDB,
     is_transient_mysql_error,
 )
-from feapder.network.item import Item
-from feapder.pipelines.mysql_pipeline import MysqlPipeline
+from strider.network.item import Item
+from strider.pipelines.mysql_pipeline import MysqlPipeline
 
 
 class FakeCursor:
@@ -116,7 +116,7 @@ def test_init_fail_fast_and_never_logs_password(monkeypatch, caplog):
     def fake_pooled_db(**kwargs):
         raise err.OperationalError(1045, "Access denied for user 'root'@'127.0.0.1'")
 
-    monkeypatch.setattr("feapder.db.mysqldb.PooledDB", fake_pooled_db)
+    monkeypatch.setattr("strider.db.mysqldb.PooledDB", fake_pooled_db)
     original_kwargs = {"connect_timeout": 5}
     monkeypatch.setattr(setting, "MYSQL_KWARGS", original_kwargs)
 
@@ -154,7 +154,7 @@ def test_from_url_redacts_password_on_error_and_handles_missing_password(monkeyp
         captured.update(kwargs)
         return MagicMock()
 
-    monkeypatch.setattr("feapder.db.mysqldb.PooledDB", fake_pooled_db)
+    monkeypatch.setattr("strider.db.mysqldb.PooledDB", fake_pooled_db)
     db = MysqlDB.from_url("mysql://alice@127.0.0.1/app?charset=utf8")
     assert captured["host"] == "127.0.0.1"
     assert captured["port"] == 3306

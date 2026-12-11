@@ -7,27 +7,27 @@ Created on 2021-03-09 20:45:36
 @author: Boris
 """
 
-import feapder
-from feapder import Item
-from feapder.utils import tools
+import strider
+from strider import Item
+from strider.utils import tools
 
 
-class JdSpider(feapder.BatchSpider):
+class JdSpider(strider.BatchSpider):
     # 自定义数据库，若项目中有setting.py文件，此自定义可删除
     __custom_setting__ = dict(
         REDISDB_IP_PORTS="localhost:6379",
         REDISDB_DB=0,
         MYSQL_IP="localhost",
         MYSQL_PORT=3306,
-        MYSQL_DB="feapder",
-        MYSQL_USER_NAME="feapder",
-        MYSQL_USER_PASS="feapder123",
+        MYSQL_DB="strider",
+        MYSQL_USER_NAME="strider",
+        MYSQL_USER_PASS="strider123",
     )
 
     def start_requests(self, task):
         task_id, item_id = task
         url = "https://item.jd.com/{}.html".format(item_id)
-        yield feapder.Request(url, task_id=task_id)  # 携带task_id字段
+        yield strider.Request(url, task_id=task_id)  # 携带task_id字段
 
     def parse(self, request, response):
         title = response.xpath("string(//div[@class='sku-name'])").extract_first(default="").strip()
@@ -43,7 +43,7 @@ class JdSpider(feapder.BatchSpider):
 
 if __name__ == "__main__":
     spider = JdSpider(
-        redis_key="feapder:jd_item",  # redis中存放任务等信息key前缀
+        redis_key="strider:jd_item",  # redis中存放任务等信息key前缀
         task_table="jd_item_task",  # mysql中的任务表
         task_keys=["id", "item_id"],  # 需要获取任务表里的字段名，可添加多个
         task_state="state",  # mysql中任务状态字段

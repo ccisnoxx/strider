@@ -1,4 +1,4 @@
-from feapder.db.redisdb import RedisDB
+from strider.db.redisdb import RedisDB
 import time
 db = RedisDB.from_url("redis://localhost:6379")
 

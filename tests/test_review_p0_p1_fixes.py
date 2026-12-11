@@ -22,8 +22,8 @@ from unittest.mock import MagicMock
 import pytest
 import redis
 
-import feapder.setting as setting
-from feapder import (
+import strider.setting as setting
+from strider import (
     AirSpider,
     BatchSpider,
     InMemoryBatchCoordinator,
@@ -38,19 +38,19 @@ from feapder import (
     TaskSpider,
     WorkerParser,
 )
-from feapder.control.models import RunCommand, RunRecord, RunStatus
-from feapder.control.process_identity import (
+from strider.control.models import RunCommand, RunRecord, RunStatus
+from strider.control.process_identity import (
     _get_linux_process_identity,
     verify_worker_process,
 )
-from feapder.control.store import (
+from strider.control.store import (
     InMemoryCommandQueue,
     InMemoryRunStore,
     RedisRunStore,
 )
-from feapder.control.supervisor import WorkerSupervisor
-from feapder.core.base_parser import BaseParser
-from feapder.core.runtime import (
+from strider.control.supervisor import WorkerSupervisor
+from strider.core.base_parser import BaseParser
+from strider.core.runtime import (
     ParserWorker,
     PipelineConfig,
     RetryConfig,
@@ -59,19 +59,19 @@ from feapder.core.runtime import (
     RuntimeExecutor,
     SinkCircuitOpenError,
 )
-from feapder.core.serialization import (
+from strider.core.serialization import (
     ParserRegistry,
     deserialize_request_v2,
     safe_dumps,
 )
-from feapder.core.task_runtime import TaskBatchRunner
-from feapder.pipelines import BasePipeline
-from feapder.pipelines.mysql_pipeline import MysqlPipeline
-from feapder.pipelines.receipt import (
+from strider.core.task_runtime import TaskBatchRunner
+from strider.pipelines import BasePipeline
+from strider.pipelines.mysql_pipeline import MysqlPipeline
+from strider.pipelines.receipt import (
     MysqlReceiptStore,
     StaleFencingTokenError,
 )
-from feapder.queue.base import (
+from strider.queue.base import (
     InMemoryLeaseQueue,
     Lease,
     QueueConnectionError,
@@ -91,7 +91,7 @@ def local_redis_review():
     if not redis_bin:
         pytest.skip("redis-server not available in PATH")
     port = _find_free_port()
-    tmpdir = tempfile.mkdtemp(prefix="feapder_p0p1_redis_")
+    tmpdir = tempfile.mkdtemp(prefix="strider_p0p1_redis_")
     proc = subprocess.Popen(
         [
             redis_bin,
@@ -484,7 +484,7 @@ def test_p0_mysql_receipt_savepoint_partial_dup_deadlock_retry_and_pipeline_defa
                 return 0
             if "SAVEPOINT" in sql:
                 return 0
-            if "INSERT IGNORE INTO `feapder_sink_receipts`" in sql:
+            if "INSERT IGNORE INTO `strider_sink_receipts`" in sql:
                 # k1 already exists (0), k2 is newly reserved (1)
                 return 0 if params[2] == "k1" else 1
             return 1
@@ -528,7 +528,7 @@ def test_p0_mysql_receipt_savepoint_partial_dup_deadlock_retry_and_pipeline_defa
     assert business_reserved == [1]
     assert deadlock_once["fired"] is True
     # Verify SELECT ... FOR UPDATE ran BEFORE any INSERT IGNORE on fence table
-    first_fence_sql = next(sql for sql, _ in executed_sqls if "feapder_task_fences" in sql)
+    first_fence_sql = next(sql for sql, _ in executed_sqls if "strider_task_fences" in sql)
     assert first_fence_sql.startswith("SELECT fencing_token FROM")
 
     # 2. MysqlPipeline: default update_keys=() and empty items=[] safety
@@ -647,29 +647,29 @@ def test_p1_custom_sink_affinity_parser_open_nack_fp_policy_and_playwright_pool(
     injected_stubs = False
     added_modules = []
     try:
-        from feapder.network.downloader._playwright import PlaywrightDownloader
-        from feapder.network.downloader._selenium import SeleniumDownloader
+        from strider.network.downloader._playwright import PlaywrightDownloader
+        from strider.network.downloader._selenium import SeleniumDownloader
     except ModuleNotFoundError:
         injected_stubs = True
-        pw_drv_mod = types.ModuleType("feapder.utils.webdriver.playwright_driver")
+        pw_drv_mod = types.ModuleType("strider.utils.webdriver.playwright_driver")
         pw_drv_mod.PlaywrightDriver = _FakeDriver
-        sel_drv_mod = types.ModuleType("feapder.utils.webdriver.selenium_driver")
+        sel_drv_mod = types.ModuleType("strider.utils.webdriver.selenium_driver")
         sel_drv_mod.SeleniumDriver = _FakeDriver
-        monkeypatch.setitem(sys.modules, "feapder.utils.webdriver.playwright_driver", pw_drv_mod)
-        monkeypatch.setitem(sys.modules, "feapder.utils.webdriver.selenium_driver", sel_drv_mod)
+        monkeypatch.setitem(sys.modules, "strider.utils.webdriver.playwright_driver", pw_drv_mod)
+        monkeypatch.setitem(sys.modules, "strider.utils.webdriver.selenium_driver", sel_drv_mod)
         for mod_name in (
-            "feapder.utils.webdriver",
-            "feapder.utils.webdriver.webdriver_pool",
-            "feapder.network.downloader._playwright",
-            "feapder.network.downloader._selenium",
+            "strider.utils.webdriver",
+            "strider.utils.webdriver.webdriver_pool",
+            "strider.network.downloader._playwright",
+            "strider.network.downloader._selenium",
         ):
             if mod_name not in sys.modules:
                 added_modules.append(mod_name)
         PlaywrightDownloader = importlib.import_module(
-            "feapder.network.downloader._playwright"
+            "strider.network.downloader._playwright"
         ).PlaywrightDownloader
         SeleniumDownloader = importlib.import_module(
-            "feapder.network.downloader._selenium"
+            "strider.network.downloader._selenium"
         ).SeleniumDownloader
 
     try:
@@ -783,13 +783,13 @@ def test_p1_redis_run_store_parameters_fidelity_cluster_time_and_process_safety(
     # identity_unavailable defers termination instead of falsely returning True (exited)
     sup = WorkerSupervisor(InMemoryRunStore(), InMemoryCommandQueue(), {}, supervisor_id="s1")
     monkeypatch.setattr(
-        "feapder.control.supervisor.verify_worker_process",
+        "strider.control.supervisor.verify_worker_process",
         lambda *a, **kw: (False, "identity_unavailable"),
     )
     assert sup._terminate_orphaned_pid(55555, "run_x", expected_birth_time=100.0) is False
 
     # AST check: worker_entry._handle_signal is strictly lock-free (no Event.set / log calls)
-    worker_src = Path(__file__).resolve().parent.parent / "feapder" / "control" / "worker_entry.py"
+    worker_src = Path(__file__).resolve().parent.parent / "strider" / "control" / "worker_entry.py"
     tree = ast.parse(worker_src.read_text(encoding="utf-8"))
     sig_fns = [
         n

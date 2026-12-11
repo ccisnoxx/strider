@@ -8,9 +8,9 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from feapder import Request, Response
-from feapder.core.base_parser import BaseParser
-from feapder.core.serialization import (
+from strider import Request, Response
+from strider.core.base_parser import BaseParser
+from strider.core.serialization import (
     REQUEST_SCHEMA_VERSION,
     DeserializationError,
     ParserRegistry,
@@ -22,7 +22,7 @@ from feapder.core.serialization import (
     safe_loads,
     serialize_request_v2,
 )
-import feapder.utils.tools as tools
+import strider.utils.tools as tools
 
 
 class SampleParser(BaseParser):
@@ -49,7 +49,7 @@ def test_request_v2_json_schema_round_trip_with_parser_registry():
         parser_name=parser.name,
         callback=parser.parse_detail,
         download_midware=parser.custom_midware,
-        headers={"X-App": "feapder2"},
+        headers={"X-App": "strider2"},
         params={"page": 2},
         json={"q": "phone"},
         cookies={"sid": "abc"},
@@ -79,7 +79,7 @@ def test_request_v2_json_schema_round_trip_with_parser_registry():
     assert restored.priority == 120
     assert restored.callback == "parse_detail"
     assert restored.download_midware == "custom_midware"
-    assert restored.requests_kwargs["headers"] == {"X-App": "feapder2"}
+    assert restored.requests_kwargs["headers"] == {"X-App": "strider2"}
     assert restored.requests_kwargs["json"] == {"q": "phone"}
     assert restored.requests_kwargs["timeout"] == (5, 15)
     assert restored.client_profile == "chrome152"
@@ -179,7 +179,7 @@ def test_response_cache_uses_safe_json_without_eval(monkeypatch):
 
 
 def test_tls_verification_enabled_by_default():
-    # Importing feapder.utils.tools must NOT replace default HTTPS context with unverified context
+    # Importing strider.utils.tools must NOT replace default HTTPS context with unverified context
     assert ssl._create_default_https_context is not ssl._create_unverified_context
 
     req = Request("https://example.com/secure")
@@ -192,8 +192,8 @@ def test_tls_verification_enabled_by_default():
     assert req_ca.requests_kwargs["verify"] == "/etc/ssl/custom-ca.pem"
 
 
-def test_no_python_eval_pickle_or_global_ssl_disable_in_feapder_package():
-    pkg_root = Path(__file__).resolve().parents[1] / "feapder"
+def test_no_python_eval_pickle_or_global_ssl_disable_in_strider_package():
+    pkg_root = Path(__file__).resolve().parents[1] / "strider"
     eval_calls = []
     pickle_imports = []
     unverified_ssl = []

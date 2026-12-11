@@ -19,20 +19,20 @@ import warnings
 import pymysql
 import pytest
 
-import feapder.setting as setting
-from feapder.buffer.item_buffer import ItemBuffer
-from feapder.buffer.request_buffer import RequestBuffer
-from feapder.control.flask_app import create_control_app
-from feapder.control.models import RunCommand, RunStatus
-from feapder.control.service import RunService
-from feapder.control.store import InMemoryCommandQueue, InMemoryRunStore
-from feapder.control.supervisor import WorkerSupervisor
-from feapder.control import worker_entry
-from feapder.core.base_parser import BaseParser
-from feapder.core.collector import Collector
-from feapder.core.exceptions import SpiderRuntimeError
-from feapder.core.parser_control import ParserControl
-from feapder.core.runtime import (
+import strider.setting as setting
+from strider.buffer.item_buffer import ItemBuffer
+from strider.buffer.request_buffer import RequestBuffer
+from strider.control.flask_app import create_control_app
+from strider.control.models import RunCommand, RunStatus
+from strider.control.service import RunService
+from strider.control.store import InMemoryCommandQueue, InMemoryRunStore
+from strider.control.supervisor import WorkerSupervisor
+from strider.control import worker_entry
+from strider.core.base_parser import BaseParser
+from strider.core.collector import Collector
+from strider.core.exceptions import SpiderRuntimeError
+from strider.core.parser_control import ParserControl
+from strider.core.runtime import (
     ParserWorker,
     RuntimeConfig,
     RuntimeContext,
@@ -40,8 +40,8 @@ from feapder.core.runtime import (
     RetryConfig,
     TransportConfig,
 )
-from feapder.core.scheduler import Scheduler
-from feapder.core.serialization import (
+from strider.core.scheduler import Scheduler
+from strider.core.serialization import (
     DeserializationError,
     download_midware as midware_decorator,
     ParserRegistry,
@@ -51,28 +51,28 @@ from feapder.core.serialization import (
     safe_dumps,
     serialize_request_v2,
 )
-from feapder.db.mysqldb import MysqlDB
-from feapder.network.downloader._curl_cffi import (
+from strider.db.mysqldb import MysqlDB
+from strider.network.downloader._curl_cffi import (
     CurlCffiDownloader,
     _build_curl_mime,
     _normalize_proxies,
 )
-from feapder.network.downloader.errors import (
+from strider.network.downloader.errors import (
     HTTPError,
     InvalidRequestError,
     TlsError,
 )
-from feapder.network.item import Item
-from feapder.network.request import Request
-from feapder.network.response import Response
-from feapder.pipelines.mysql_pipeline import MysqlPipeline
-from feapder.queue.base import (
+from strider.network.item import Item
+from strider.network.request import Request
+from strider.network.response import Response
+from strider.pipelines.mysql_pipeline import MysqlPipeline
+from strider.queue.base import (
     InMemoryLeaseQueue,
     LeaseRenewer,
     QueueConnectionError,
     QueueError,
 )
-from feapder.utils.tail_thread import TailThread
+from strider.utils.tail_thread import TailThread
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -135,10 +135,10 @@ class _Blocker:
             raise ModuleNotFoundError(f"Blocked dependency: {fullname}")
         return None
 sys.meta_path.insert(0, _Blocker())
-import feapder
-from feapder.network.selector import extract_regex
-from feapder.utils.tools import _is_listlike
-import feapder.network.proxy_pool_old as ppo
+import strider
+from strider.network.selector import extract_regex
+from strider.utils.tools import _is_listlike
+import strider.network.proxy_pool_old as ppo
 assert extract_regex(r"a(\\d+)", "a42") == ["42"]
 assert _is_listlike([1, 2]) is True
 assert _is_listlike("abc") is False
@@ -157,7 +157,7 @@ print("OK")
 
 
 def test_p1_proxy_pool_old_uses_curl_cffi_and_closes_response(monkeypatch, tmp_path):
-    import feapder.network.proxy_pool_old as ppo
+    import strider.network.proxy_pool_old as ppo
 
     closed = []
 
@@ -429,13 +429,13 @@ def test_p1_p2_parser_control_debug_log_fallback_and_retryable_semantics(monkeyp
 def test_p2_user_pool_get_user_propagates_not_implemented(monkeypatch):
     import types
 
-    if "feapder.utils.webdriver" not in sys.modules:
-        fake_wd = types.ModuleType("feapder.utils.webdriver")
+    if "strider.utils.webdriver" not in sys.modules:
+        fake_wd = types.ModuleType("strider.utils.webdriver")
         fake_wd.WebDriver = object
         fake_wd.WebDriverPool = object
-        monkeypatch.setitem(sys.modules, "feapder.utils.webdriver", fake_wd)
+        monkeypatch.setitem(sys.modules, "strider.utils.webdriver", fake_wd)
 
-    from feapder.network.user_pool.normal_user_pool import NormalUserPool
+    from strider.network.user_pool.normal_user_pool import NormalUserPool
 
     pool = object.__new__(NormalUserPool)
     pool._get_user_id = lambda: None
@@ -567,7 +567,7 @@ def test_p1_p2_item_buffer_failed_items_normalization_and_request_buffer_isolati
     row = parsed["add"][0]["datas"][0]
     assert row["created_at"] == "2026-12-10T12:00:00"
     assert row["price"] == "19.99"
-    assert "__feapder_b64__" in row["raw"]
+    assert "__strider_b64__" in row["raw"]
 
     # 2. RequestBuffer: one bad request must NOT drop valid siblings or poison dedup
     rb = object.__new__(RequestBuffer)
@@ -657,7 +657,7 @@ def test_p2_mysql_get_connection_cleanup_exception_callfunc_and_pipeline_lock(mo
         created.append(obj)
         return obj
 
-    monkeypatch.setattr("feapder.pipelines.mysql_pipeline.MysqlDB", _fake_mysql_cls)
+    monkeypatch.setattr("strider.pipelines.mysql_pipeline.MysqlDB", _fake_mysql_cls)
     pipe = MysqlPipeline()
     results = []
     threads = [threading.Thread(target=lambda: results.append(pipe.to_db)) for _ in range(8)]
@@ -821,7 +821,7 @@ def test_p1_p2_p3_queue_v2_and_runtime_resilience(monkeypatch):
 
 def test_p1_p2_p3_control_plane_cas_stdin_signal_and_flask_validation():
     # 1. worker_entry._handle_signal must NOT call log.* (AST check)
-    we_src = (REPO_ROOT / "feapder" / "control" / "worker_entry.py").read_text(encoding="utf-8")
+    we_src = (REPO_ROOT / "strider" / "control" / "worker_entry.py").read_text(encoding="utf-8")
     tree = ast.parse(we_src)
     for node in ast.walk(tree):
         if isinstance(node, ast.FunctionDef) and node.name == "_handle_signal":

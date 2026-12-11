@@ -8,7 +8,7 @@ Created on 2021/3/4 11:26 下午
 @email: boris_liu@foxmail.com
 """
 
-from feapder import Request, Response
+from strider import Request, Response
 
 
 def test_selector():
@@ -36,7 +36,7 @@ def test_from_text():
         <script src="./lib/prismjs/components/prism-python.js"></script>
         <script src="//cdn.jsdelivr.net/npm/docsify/lib/plugins/zoom-image.min.js"></script>"""
 
-    resp = Response.from_text(text=text, url="http://feapder.com/#/README")
+    resp = Response.from_text(text=text, url="https://example.com/#/README")
     print(resp.text)
     print(resp)
     print(resp.xpath("//script"))

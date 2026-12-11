@@ -13,7 +13,7 @@ import threading
 
 import pytest
 
-import feapder.setting as setting
+import strider.setting as setting
 
 
 class _AuxHandler(BaseHTTPRequestHandler):
@@ -73,12 +73,12 @@ def aux_http_server():
 
 
 def test_default_downloader_is_curl_cffi():
-    assert setting.DOWNLOADER == "feapder.network.downloader.CurlCffiDownloader"
-    assert setting.SESSION_DOWNLOADER == "feapder.network.downloader.CurlCffiSessionDownloader"
+    assert setting.DOWNLOADER == "strider.network.downloader.CurlCffiDownloader"
+    assert setting.SESSION_DOWNLOADER == "strider.network.downloader.CurlCffiSessionDownloader"
 
 
 def test_only_optional_compat_module_imports_requests_or_urllib3():
-    pkg_root = Path(__file__).resolve().parents[1] / "feapder"
+    pkg_root = Path(__file__).resolve().parents[1] / "strider"
     allowed = {"network/downloader/_requests.py"}
     violations = []
 
@@ -99,17 +99,16 @@ def test_only_optional_compat_module_imports_requests_or_urllib3():
     assert violations == []
 
 
-def test_setup_py_and_requirements_drop_requests_and_urllib3_core_deps():
-    repo_root = Path(__file__).resolve().parents[1]
-    setup_src = (repo_root / "setup.py").read_text(encoding="utf-8")
-    tree = ast.parse(setup_src, filename="setup.py")
+def test_pyproject_and_requirements_drop_requests_and_urllib3_core_deps():
+    try:
+        import tomllib
+    except ModuleNotFoundError:  # Python 3.10 fallback
+        import tomli as tomllib
 
-    requires_list = []
-    for node in tree.body:
-        if isinstance(node, ast.Assign):
-            for target in node.targets:
-                if isinstance(target, ast.Name) and target.id == "requires":
-                    requires_list = ast.literal_eval(node.value)
+    repo_root = Path(__file__).resolve().parents[1]
+    pyproject = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
+    project = pyproject["project"]
+    requires_list = project["dependencies"]
 
     pkg_names = [
         item.split(">=")[0].split("==")[0].split("<")[0].strip().lower()
@@ -118,12 +117,12 @@ def test_setup_py_and_requirements_drop_requests_and_urllib3_core_deps():
     assert "curl_cffi" in pkg_names
     assert "requests" not in pkg_names
     assert "urllib3" not in pkg_names
-    assert 'python_requires=">=3.10"' in setup_src
-    assert '"requests_compat": requests_compat_requires' in setup_src
+    assert project["requires-python"] == ">=3.10"
+    assert "requests_compat" in project["optional-dependencies"]
 
     req_lines = [
         line.strip().lower()
-        for line in (repo_root / "feapder" / "requirements.txt").read_text(encoding="utf-8").splitlines()
+        for line in (repo_root / "strider" / "requirements.txt").read_text(encoding="utf-8").splitlines()
         if line.strip() and not line.strip().startswith("#")
     ]
     assert any(l.startswith("curl_cffi") for l in req_lines)
@@ -143,14 +142,14 @@ def test_full_runtime_and_auxiliary_http_work_with_requests_and_urllib3_blocked(
         if "IPython" not in sys.modules:
             sys.modules.setdefault("IPython", types.ModuleType("IPython"))
 
-        import feapder
-        from feapder import AirSpider, Request, Response
-        from feapder.commands import cmdline
-        from feapder.control import RunService
-        from feapder.core.runtime import RuntimeConfig, RuntimeContext
-        from feapder.network.proxy_pool import ProxyPool
-        from feapder.queue import InMemoryLeaseQueue, RedisLeaseQueue
-        import feapder.utils.tools as tools
+        import strider
+        from strider import AirSpider, Request, Response
+        from strider.commands import cmdline
+        from strider.control import RunService
+        from strider.core.runtime import RuntimeConfig, RuntimeContext
+        from strider.network.proxy_pool import ProxyPool
+        from strider.queue import InMemoryLeaseQueue, RedisLeaseQueue
+        import strider.utils.tools as tools
 
         base_url = {aux_http_server!r}
 

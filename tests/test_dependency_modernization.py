@@ -1,7 +1,7 @@
 import inspect
 
-from feapder.db.redisdb import RedisDB
-from feapder.utils.webdriver.selenium_driver import SeleniumDriver
+from strider.db.redisdb import RedisDB
+from strider.utils.webdriver.selenium_driver import SeleniumDriver
 
 
 class OldStyleService:

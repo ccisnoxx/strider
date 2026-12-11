@@ -8,7 +8,7 @@ Created on 2021/3/18 12:39 上午
 @email: boris_liu@foxmail.com
 """
 
-from feapder.pipelines import BasePipeline
+from strider.pipelines import BasePipeline
 from typing import Dict, List, Tuple
 
 

@@ -1,10 +1,10 @@
 import time
 
-import feapder
-from feapder.utils.webdriver import WebDriver
+import strider
+from strider.utils.webdriver import WebDriver
 
 
-class TestRender(feapder.AirSpider):
+class TestRender(strider.AirSpider):
     __custom_setting__ = dict(
         WEBDRIVER=dict(
             pool_size=1,  # 浏览器的数量
@@ -25,7 +25,7 @@ class TestRender(feapder.AirSpider):
     )
 
     def start_requests(self):
-        yield feapder.Request("http://www.spidertools.cn", render=True)
+        yield strider.Request("http://www.spidertools.cn", render=True)
 
     def parse(self, request, response):
         browser: WebDriver = response.browser

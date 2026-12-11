@@ -8,12 +8,12 @@ Created on 2020/4/22 10:41 PM
 @email: boris_liu@foxmail.com
 """
 
-import feapder
+import strider
 
 
-class TestAirSpider(feapder.AirSpider):
+class TestAirSpider(strider.AirSpider):
     def start_requests(self, *args, **kws):
-        yield feapder.Request("https://www.baidu.com", render=True)
+        yield strider.Request("https://www.baidu.com", render=True)
 
     # def download_midware(self, request):
     #     request.proxies = {

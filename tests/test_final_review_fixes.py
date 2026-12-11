@@ -31,7 +31,7 @@ from unittest.mock import MagicMock
 import pytest
 import redis
 
-from feapder import (
+from strider import (
     BatchSpider,
     InMemoryBatchCoordinator,
     InMemoryTaskSource,
@@ -42,42 +42,42 @@ from feapder import (
     Spider,
     TaskSpider,
 )
-from feapder.control.flask_app import create_control_app
-from feapder.control.models import RunCommand, RunRecord, RunStatus
-from feapder.control.process_identity import verify_worker_process
-from feapder.control.service import RunService
-from feapder.control.store import (
+from strider.control.flask_app import create_control_app
+from strider.control.models import RunCommand, RunRecord, RunStatus
+from strider.control.process_identity import verify_worker_process
+from strider.control.service import RunService
+from strider.control.store import (
     InMemoryCommandQueue,
     InMemoryRunStore,
     RedisRunStore,
 )
-from feapder.control.supervisor import WorkerSupervisor
-from feapder.core.base_parser import BaseParser
-from feapder.core.runtime import (
+from strider.control.supervisor import WorkerSupervisor
+from strider.core.base_parser import BaseParser
+from strider.core.runtime import (
     RetryConfig,
     RuntimeConfig,
     RuntimeContext,
     RuntimeExecutor,
     _PerSinkWorker,
 )
-from feapder.core.serialization import ParserRegistry, safe_dumps
-from feapder.core.task_runtime import (
+from strider.core.serialization import ParserRegistry, safe_dumps
+from strider.core.task_runtime import (
     MysqlBatchCoordinator,
     MysqlTaskSource,
     RedisTaskSource,
     TaskBatchRunner,
 )
-from feapder.pipelines import BasePipeline
-from feapder.pipelines.receipt import MysqlReceiptStore
-from feapder.queue.base import (
+from strider.pipelines import BasePipeline
+from strider.pipelines.receipt import MysqlReceiptStore
+from strider.queue.base import (
     InMemoryLeaseQueue,
     Lease,
     LeaseRenewer,
     QueueGovernanceConfig,
     QueueLimitError,
 )
-from feapder.queue.redis_lease import RedisLeaseQueue
-from feapder.utils.redact import QueueFieldEncryptor
+from strider.queue.redis_lease import RedisLeaseQueue
+from strider.utils.redact import QueueFieldEncryptor
 
 
 def _find_free_port() -> int:
@@ -92,7 +92,7 @@ def local_redis_final():
     if not redis_bin:
         pytest.skip("redis-server not available in PATH")
     port = _find_free_port()
-    tmpdir = tempfile.mkdtemp(prefix="feapder_final_redis_")
+    tmpdir = tempfile.mkdtemp(prefix="strider_final_redis_")
     proc = subprocess.Popen(
         [
             redis_bin,
@@ -408,7 +408,9 @@ def test_final_p1_runtime_encrypted_digest_future_cancel_sigint_and_webdriver_po
             th.join(timeout=2.0)
 
     # 3. RuntimeExecutor.run_blocking() handles KeyboardInterrupt cleanly (joins workers, sets stopped)
+    main_thread = threading.current_thread()
     worker_started = threading.Event()
+    interrupt_fired = threading.Event()
 
     class SlowInterruptParser(BaseParser):
         def start_requests(self):
@@ -416,7 +418,7 @@ def test_final_p1_runtime_encrypted_digest_future_cancel_sigint_and_webdriver_po
 
         def parse(self, request, response):
             worker_started.set()
-            time.sleep(0.15)
+            interrupt_fired.wait(timeout=2.0)
             return []
 
     q_ki = InMemoryLeaseQueue()
@@ -429,11 +431,14 @@ def test_final_p1_runtime_encrypted_digest_future_cancel_sigint_and_webdriver_po
     )
     ex_ki = RuntimeExecutor(ctx_ki)
     orig_wait = ex_ki._stop_event.wait
-    fired = {"done": False}
 
     def _interrupt_wait(timeout=None):
-        if worker_started.is_set() and not fired["done"]:
-            fired["done"] = True
+        if (
+            threading.current_thread() is main_thread
+            and worker_started.is_set()
+            and not interrupt_fired.is_set()
+        ):
+            interrupt_fired.set()
             raise KeyboardInterrupt()
         return orig_wait(timeout)
 
@@ -496,22 +501,22 @@ def test_final_p1_runtime_encrypted_digest_future_cancel_sigint_and_webdriver_po
     injected = False
     added = []
     try:
-        from feapder.utils.webdriver.webdriver_pool import IsolatedWebDriverPool
+        from strider.utils.webdriver.webdriver_pool import IsolatedWebDriverPool
     except ModuleNotFoundError:
         injected = True
-        sel_mod = types.ModuleType("feapder.utils.webdriver.selenium_driver")
+        sel_mod = types.ModuleType("strider.utils.webdriver.selenium_driver")
         sel_mod.SeleniumDriver = _CrashDriver
-        pw_mod = types.ModuleType("feapder.utils.webdriver.playwright_driver")
+        pw_mod = types.ModuleType("strider.utils.webdriver.playwright_driver")
         pw_mod.PlaywrightDriver = _CrashDriver
-        monkeypatch.setitem(sys.modules, "feapder.utils.webdriver.selenium_driver", sel_mod)
-        monkeypatch.setitem(sys.modules, "feapder.utils.webdriver.playwright_driver", pw_mod)
-        for m in ("feapder.utils.webdriver", "feapder.utils.webdriver.webdriver_pool"):
+        monkeypatch.setitem(sys.modules, "strider.utils.webdriver.selenium_driver", sel_mod)
+        monkeypatch.setitem(sys.modules, "strider.utils.webdriver.playwright_driver", pw_mod)
+        for m in ("strider.utils.webdriver", "strider.utils.webdriver.webdriver_pool"):
             if m not in sys.modules:
                 added.append(m)
         import importlib
 
         IsolatedWebDriverPool = importlib.import_module(
-            "feapder.utils.webdriver.webdriver_pool"
+            "strider.utils.webdriver.webdriver_pool"
         ).IsolatedWebDriverPool
     try:
         pool_ts = IsolatedWebDriverPool(driver_cls=_CrashDriver, thread_safe=True)
@@ -571,9 +576,9 @@ def test_final_p1_control_plane_cluster_zombie_supervisor_store_and_flask(
     assert extracted["password"] == "pw"
 
     # 2. macOS/POSIX zombie returns (False, "not_running"), NEVER "identity_unavailable"
-    monkeypatch.setattr("feapder.control.process_identity.pid_is_alive", lambda pid: True)
+    monkeypatch.setattr("strider.control.process_identity.pid_is_alive", lambda pid: True)
     monkeypatch.setattr(
-        "feapder.control.process_identity.subprocess.run",
+        "strider.control.process_identity.subprocess.run",
         lambda *a, **kw: types.SimpleNamespace(returncode=0, stdout="Z+   <defunct>\n"),
     )
     if os.name == "posix":
@@ -613,7 +618,7 @@ def test_final_p1_control_plane_cluster_zombie_supervisor_store_and_flask(
         created_dirs.append(d)
         return d
 
-    monkeypatch.setattr("feapder.control.supervisor.tempfile.mkdtemp", _track_mkdtemp)
+    monkeypatch.setattr("strider.control.supervisor.tempfile.mkdtemp", _track_mkdtemp)
     monkeypatch.setattr(
         mem_store,
         "confirm_worker_activation",
@@ -860,7 +865,7 @@ def test_final_p1_task_runtime_resurrection_redis_cap_explicit_reset_and_spiders
         assert dbg_b.__class__.__custom_setting__["ITEM_PIPELINES"] == ["pipe_b"]
     except Exception:
         # Even if legacy Redis init fails, check DebugSpider.__custom_setting__ was cleanly rebuilt for SpiderB
-        from feapder.core.spiders.spider import DebugSpider
+        from strider.core.spiders.spider import DebugSpider
 
         assert DebugSpider.__custom_setting__["CUSTOM_MARKER"] == "B"
         assert DebugSpider.__custom_setting__["ITEM_PIPELINES"] == ["pipe_b"]

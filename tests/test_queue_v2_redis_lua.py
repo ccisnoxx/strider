@@ -11,10 +11,10 @@ import time
 import pytest
 import redis
 
-from feapder import Request
-from feapder.core.base_parser import BaseParser
-from feapder.core.serialization import ParserRegistry, callback as callback_decorator
-from feapder.queue import (
+from strider import Request
+from strider.core.base_parser import BaseParser
+from strider.core.serialization import ParserRegistry, callback as callback_decorator
+from strider.queue import (
     InMemoryLeaseQueue,
     LeaseRenewer,
     QueueConnectionError,
@@ -35,7 +35,7 @@ def redis_instance():
         pytest.skip("redis-server not available in PATH")
 
     port = _find_free_port()
-    tmp_dir = tempfile.mkdtemp(prefix="feapder_redis_test_")
+    tmp_dir = tempfile.mkdtemp(prefix="strider_redis_test_")
     proc = subprocess.Popen(
         [
             redis_bin,

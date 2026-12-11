@@ -12,21 +12,21 @@ import time
 import pytest
 import requests
 
-import feapder
-from feapder import AirSpider, Request, Response
-import feapder.setting as setting
-from feapder.buffer.item_buffer import ItemBuffer
-from feapder.buffer.request_buffer import AirSpiderRequestBuffer
-from feapder.core.base_parser import BaseParser
-from feapder.core.parser_control import AirSpiderParserControl, ParserControl
-from feapder.db.memorydb import MemoryDB
-from feapder.network.downloader import (
+import strider
+from strider import AirSpider, Request, Response
+import strider.setting as setting
+from strider.buffer.item_buffer import ItemBuffer
+from strider.buffer.request_buffer import AirSpiderRequestBuffer
+from strider.core.base_parser import BaseParser
+from strider.core.parser_control import AirSpiderParserControl, ParserControl
+from strider.db.memorydb import MemoryDB
+from strider.network.downloader import (
     CurlCffiDownloader,
     CurlCffiSessionDownloader,
     RequestsDownloader,
 )
-from feapder.network.downloader._curl_cffi import map_curl_cffi_error
-from feapder.network.downloader.errors import (
+from strider.network.downloader._curl_cffi import map_curl_cffi_error
+from strider.network.downloader.errors import (
     ConnectTimeout,
     DnsError,
     InvalidRequestError,
@@ -37,7 +37,7 @@ from feapder.network.downloader.errors import (
     TransportError,
     UnsupportedTransportOption,
 )
-import feapder.utils.tools as tools
+import strider.utils.tools as tools
 
 
 class _TestHandler(BaseHTTPRequestHandler):
@@ -57,7 +57,7 @@ class _TestHandler(BaseHTTPRequestHandler):
         if self.path == "/html":
             html = (
                 '<!doctype html><html><head><meta charset="utf-8"><title>测试页</title></head>'
-                '<body><h1>Feapder Dual Stack</h1><a href="/detail/1">Item 1</a></body></html>'
+                '<body><h1>Strider Dual Stack</h1><a href="/detail/1">Item 1</a></body></html>'
             ).encode("utf-8")
             self._send(200, html, {"Content-Type": "text/html; charset=utf-8"})
         elif self.path == "/gbk":
@@ -154,9 +154,9 @@ def http_server():
 
 @pytest.fixture(autouse=True)
 def reset_downloader_state(monkeypatch):
-    monkeypatch.setattr(setting, "DOWNLOADER", "feapder.network.downloader.RequestsDownloader")
+    monkeypatch.setattr(setting, "DOWNLOADER", "strider.network.downloader.RequestsDownloader")
     monkeypatch.setattr(
-        setting, "SESSION_DOWNLOADER", "feapder.network.downloader.RequestsSessionDownloader"
+        setting, "SESSION_DOWNLOADER", "strider.network.downloader.RequestsSessionDownloader"
     )
     monkeypatch.setattr(setting, "USE_SESSION", False)
     monkeypatch.setattr(setting, "RANDOM_HEADERS", True)
@@ -184,11 +184,11 @@ def test_requests_and_curl_cffi_response_parity(http_server):
 
             if path == "/html":
                 assert r_curl.is_html is True
-                assert r_req.xpath("//h1/text()").extract_first() == "Feapder Dual Stack"
-                assert r_curl.xpath("//h1/text()").extract_first() == "Feapder Dual Stack"
+                assert r_req.xpath("//h1/text()").extract_first() == "Strider Dual Stack"
+                assert r_curl.xpath("//h1/text()").extract_first() == "Strider Dual Stack"
                 assert r_curl.css("a::attr(href)").extract_first() == f"{http_server}/detail/1"
-                assert r_curl.re_first(r"<h1>(.*?)</h1>") == "Feapder Dual Stack"
-                assert r_curl.bs4().find("h1").get_text() == "Feapder Dual Stack"
+                assert r_curl.re_first(r"<h1>(.*?)</h1>") == "Strider Dual Stack"
+                assert r_curl.bs4().find("h1").get_text() == "Strider Dual Stack"
             elif path == "/gbk":
                 assert "中文GBK页面" in r_curl.text
                 assert r_curl.encoding.lower() == "gbk"
@@ -308,7 +308,7 @@ def test_fingerprint_consistency_and_floating_alias_guard(http_server):
                 downloader=dl
             )
 
-        # Explicit pinned profile keeps curl_cffi's browser UA instead of Feapder random/Chrome73 UA
+        # Explicit pinned profile keeps curl_cffi's browser UA instead of Strider random/Chrome73 UA
         resp = Request(
             f"{http_server}/echo-headers",
             client_profile="chrome152",
@@ -469,7 +469,7 @@ def test_parser_control_classifies_transport_errors_and_closes_worker_downloader
             super().close(response=response)
 
     FailingDownloader.closed_instances.clear()
-    monkeypatch.setattr(setting, "DOWNLOADER", "feapder.network.downloader.CurlCffiDownloader")
+    monkeypatch.setattr(setting, "DOWNLOADER", "strider.network.downloader.CurlCffiDownloader")
     monkeypatch.setattr(setting, "SPIDER_MAX_RETRY_TIMES", 1)
 
     memory_db = MemoryDB()
@@ -512,13 +512,13 @@ def test_air_spider_end_to_end_with_curl_cffi_downloader(http_server, monkeypatc
 
     class LocalCurlSpider(AirSpider):
         __custom_setting__ = dict(
-            DOWNLOADER="feapder.network.downloader.CurlCffiDownloader",
+            DOWNLOADER="strider.network.downloader.CurlCffiDownloader",
             ITEM_PIPELINES=[],
         )
 
         def start_requests(self):
-            yield feapder.Request(f"{http_server}/html")
-            yield feapder.Request(f"{http_server}/json", callback=self.parse_json)
+            yield strider.Request(f"{http_server}/html")
+            yield strider.Request(f"{http_server}/json", callback=self.parse_json)
 
         def parse(self, request, response):
             collected.append(("html", response.xpath("//h1/text()").extract_first()))
@@ -530,7 +530,7 @@ def test_air_spider_end_to_end_with_curl_cffi_downloader(http_server, monkeypatc
     # Run synchronously inside test thread to avoid TailThread interaction in Python 3.12+
     spider.run()
 
-    assert ("html", "Feapder Dual Stack") in collected
+    assert ("html", "Strider Dual Stack") in collected
     assert ("json", "爬虫") in collected
     # Every worker thread must have closed its downloader upon exit
     assert len(spider._parser_controls) == 2

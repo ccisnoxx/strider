@@ -1,13 +1,13 @@
 import asyncio
 
-from feapder.utils import metrics
+from strider.utils import metrics
 
 # 初始化打点系统
 metrics.init(
     influxdb_host="localhost",
     influxdb_port="8086",
     influxdb_udp_port="8089",
-    influxdb_database="feapder",
+    influxdb_database="strider",
     influxdb_user="***",
     influxdb_password="***",
     influxdb_measurement="test_metrics",
