@@ -320,6 +320,50 @@ def test_p1_p2_curl_cffi_concurrent_close_short_threads_proxy_and_mime(local_ser
     assert dl.active_session_count == 0
     dl.close()
 
+    # Deterministic epoch-race regression: close() bumping epoch while get_session()
+    # creates a session must never self-deadlock when replacing self._local.holder.
+    race_barrier = threading.Barrier(2)
+    factory_calls = 0
+
+    class _NoopSession:
+        def close(self):
+            pass
+
+    def _epoch_race_factory(**kwargs):
+        nonlocal factory_calls
+        factory_calls += 1
+        if factory_calls == 2:
+            race_barrier.wait(timeout=3)
+            time.sleep(0.05)
+        return _NoopSession()
+
+    race_dl = CurlCffiDownloader(
+        session_factory=_epoch_race_factory, curl_mime_cls=object
+    )
+    race_errors = []
+
+    def _race_worker():
+        try:
+            k1, sk1, _, _ = race_dl.build_session_key_and_options(
+                Request("https://epoch-a.example")
+            )
+            race_dl.get_session(k1, sk1)
+            k2, sk2, _, _ = race_dl.build_session_key_and_options(
+                Request("https://epoch-b.example")
+            )
+            race_dl.get_session(k2, sk2)
+        except Exception as exc:
+            race_errors.append(exc)
+
+    race_thread = threading.Thread(target=_race_worker, daemon=True)
+    race_thread.start()
+    race_barrier.wait(timeout=3)
+    race_dl.close()
+    race_thread.join(timeout=3)
+    assert not race_thread.is_alive(), "get_session() deadlocked on concurrent close()"
+    assert not race_errors
+    race_dl.close()
+
 
 # ---------------------------------------------------------------------------
 # Batch 2: Lifecycle, TailThread, Scheduler, ParserControl, UserPool
@@ -649,11 +693,19 @@ def test_p2_mysql_get_connection_cleanup_exception_callfunc_and_pipeline_lock(mo
     assert len(cb_calls) == 1
 
     # 3. MysqlPipeline.to_db lock prevents duplicate MysqlDB creation under concurrency
+    # and close() only closes self-owned MysqlDB instances (never externally injected db).
     created = []
+
+    class _CloseableFakeDB:
+        def __init__(self):
+            self.closed = False
+
+        def close(self):
+            self.closed = True
 
     def _fake_mysql_cls():
         time.sleep(0.02)
-        obj = object()
+        obj = _CloseableFakeDB()
         created.append(obj)
         return obj
 
@@ -667,6 +719,14 @@ def test_p2_mysql_get_connection_cleanup_exception_callfunc_and_pipeline_lock(mo
         t.join(timeout=5)
     assert len(created) == 1
     assert all(r is created[0] for r in results)
+    pipe.close()
+    assert created[0].closed is True
+
+    external_db = _CloseableFakeDB()
+    injected_pipe = MysqlPipeline(db=external_db)
+    assert injected_pipe.to_db is external_db
+    injected_pipe.close()
+    assert external_db.closed is False
 
 
 # ---------------------------------------------------------------------------

@@ -345,7 +345,7 @@ class _ThreadSessionHolder:
 def _cleanup_thread_sessions(
     sessions_dict: OrderedDict,
     all_sessions: Dict[int, Any],
-    lock: threading.Lock,
+    lock: Any,
 ):
     with lock:
         to_close = []
@@ -420,7 +420,7 @@ class CurlCffiDownloader(Downloader):
         self._curl_exceptions = None
 
         self._local = threading.local()
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._epoch = 0
         self._all_sessions: Dict[int, Any] = {}
         self.worker_context = None
@@ -666,8 +666,12 @@ class CurlCffiDownloader(Downloader):
             self._close_single_session(evicted)
 
         session = self._session_factory(**session_kwargs)
+        old_holder = None
         with self._lock:
             if holder.epoch != self._epoch:
+                # Keep the previous holder alive until self._lock is released so
+                # its weakref.finalize callback never runs synchronously under lock.
+                old_holder = holder
                 holder = _ThreadSessionHolder(self._epoch)
                 weakref.finalize(
                     holder,
@@ -680,6 +684,7 @@ class CurlCffiDownloader(Downloader):
                 cache = holder.sessions
             cache[session_key] = session
             self._all_sessions[id(session)] = session
+        del old_holder
         return session
 
     def _close_single_session(self, session):

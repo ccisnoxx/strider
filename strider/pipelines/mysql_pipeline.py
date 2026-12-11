@@ -181,6 +181,7 @@ class MysqlPipeline(TransactionalPipeline):
     ):
         self._mysql_config = mysql_config
         self._to_db = db
+        self._owns_db = db is None
         self._db_lock = threading.Lock()
         if pipeline_id is not None:
             self.pipeline_id = pipeline_id
@@ -337,6 +338,7 @@ class MysqlPipeline(TransactionalPipeline):
                         )
                     else:
                         self._to_db = MysqlDB()
+                    self._owns_db = True
 
         return self._to_db
 
@@ -420,6 +422,8 @@ class MysqlPipeline(TransactionalPipeline):
     def close(self):
         with self._db_lock:
             db = self._to_db
+            owns_db = self._owns_db
             self._to_db = None
-        if db is not None:
+            self._owns_db = False
+        if db is not None and owns_db:
             db.close()

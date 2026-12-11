@@ -191,7 +191,9 @@ def test_requests_and_curl_cffi_response_parity(http_server):
                 assert r_curl.bs4().find("h1").get_text() == "Strider Dual Stack"
             elif path == "/gbk":
                 assert "中文GBK页面" in r_curl.text
-                assert r_curl.encoding.lower() == "gbk"
+                # w3lib 2.5 (Python 3.10) normalizes GBK charset to WHATWG canonical "gb18030",
+                # while w3lib 2.6+ preserves "gbk". Both decode GBK identically.
+                assert r_curl.encoding.lower() in ("gbk", "gb18030")
             elif path == "/json":
                 assert r_req.json == r_curl.json == {"ok": True, "name": "爬虫", "count": 42}
             elif path == "/redirect":
