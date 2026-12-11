@@ -1,0 +1,105 @@
+[build-system]
+requires = ["setuptools>=77.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "strider"
+dynamic = ["version"]
+description = "Strider 是一款原生 curl_cffi、统一 Runtime V2 内核、支持分布式租约队列与控制面解耦的 Python 爬虫框架"
+readme = { file = "README.md", content-type = "text/markdown" }
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+authors = [
+    { name = "ccisnoxx", email = "50921099+ccisnoxx@users.noreply.github.com" },
+]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+]
+dependencies = [
+    "better-exceptions>=0.2.2",
+    "DBUtils>=3.0",
+    "parsel>=1.8.1",
+    "PyMySQL>=1.1.0",
+    "redis>=5.0.0,<9.0.0",
+    "curl_cffi>=0.14.0",
+    "beautifulsoup4>=4.12.0",
+    "ipython>=8.0.0",
+    "cryptography>=41.0.0",
+    "loguru>=0.5.3",
+    "pyperclip>=1.8.2",
+    "terminal-layout>=2.1.3",
+    "packaging>=21.0",
+]
+
+[project.optional-dependencies]
+render = [
+    "webdriver-manager>=4.0.0",
+    "playwright>=1.40.0",
+    "selenium>=4.10.0",
+]
+curl_cffi = [
+    "curl_cffi>=0.14.0",
+]
+requests_compat = [
+    "requests>=2.31.0",
+]
+control = [
+    "flask>=3.0.0",
+]
+metrics = [
+    "influxdb>=5.3.1",
+]
+all = [
+    "bitarray>=2.8.0",
+    "PyExecJS>=1.5.1",
+    "pymongo>=4.0.0",
+    "webdriver-manager>=4.0.0",
+    "playwright>=1.40.0",
+    "selenium>=4.10.0",
+    "flask>=3.0.0",
+    "influxdb>=5.3.1",
+]
+
+[project.urls]
+Homepage = "https://github.com/ccisnoxx/strider"
+Repository = "https://github.com/ccisnoxx/strider"
+Issues = "https://github.com/ccisnoxx/strider/issues"
+
+[project.scripts]
+strider = "strider.commands.cmdline:execute"
+
+[tool.setuptools]
+include-package-data = false
+
+[tool.setuptools.dynamic]
+version = { file = ["strider/VERSION"] }
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["strider*"]
+exclude = ["strider.templates*"]
+
+[tool.setuptools.package-data]
+"strider" = [
+    "VERSION",
+    "requirements.txt",
+    "templates/*.tmpl",
+    "templates/project_template/*.md",
+    "templates/project_template/*.py",
+    "templates/project_template/items/*.py",
+    "templates/project_template/spiders/*.py",
+]
+"strider.dedup" = ["README.md"]
+"strider.queue" = ["lua/*.lua"]
+"strider.utils" = ["js/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py310"
