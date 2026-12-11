@@ -70,10 +70,10 @@ jobs:
             --ignore=tests/test_task.py \
             --ignore=tests/test_tools.py \
             --ignore=tests/test_webdriver.py \
-            --cov=feapder.core \
-            --cov=feapder.queue \
-            --cov=feapder.control \
-            --cov=feapder.pipelines.receipt \
+            --cov=strider.core \
+            --cov=strider.queue \
+            --cov=strider.control \
+            --cov=strider.pipelines.receipt \
             --cov-report=term-missing \
             -v
 
@@ -83,12 +83,12 @@ jobs:
       mysql:
         image: mysql:8.0
         env:
-          MYSQL_ROOT_PASSWORD: feapder_test_pw
-          MYSQL_DATABASE: feapder_test
+          MYSQL_ROOT_PASSWORD: strider_test_pw
+          MYSQL_DATABASE: strider_test
         ports:
           - 3306:3306
         options: >-
-          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -pfeapder_test_pw"
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -pstrider_test_pw"
           --health-interval=10s
           --health-timeout=5s
           --health-retries=10
@@ -109,11 +109,11 @@ jobs:
 
       - name: Run real MySQL 8 transactional receipt, TaskSource & BatchCoordinator tests
         env:
-          FEAPDER_MYSQL_TEST_HOST: 127.0.0.1
-          FEAPDER_MYSQL_TEST_PORT: "3306"
-          FEAPDER_MYSQL_TEST_DB: feapder_test
-          FEAPDER_MYSQL_TEST_USER: root
-          FEAPDER_MYSQL_TEST_PASS: feapder_test_pw
+          STRIDER_MYSQL_TEST_HOST: 127.0.0.1
+          STRIDER_MYSQL_TEST_PORT: "3306"
+          STRIDER_MYSQL_TEST_DB: strider_test
+          STRIDER_MYSQL_TEST_USER: root
+          STRIDER_MYSQL_TEST_PASS: strider_test_pw
         run: |
           pytest tests/test_mysql8_integration.py -v
 
@@ -128,33 +128,36 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Run ruff critical lint checks on Feapder 2.0 core & tests
+      - name: Run ruff critical lint checks on Strider core & tests
         run: |
-          python -m pip install ruff build wheel setuptools
+          python -m pip install --upgrade pip "setuptools>=77.0" wheel build ruff
           ruff check --select E9,F63,F7,F82 \
-            feapder/__init__.py \
-            feapder/core/runtime.py \
-            feapder/core/serialization.py \
-            feapder/core/task_runtime.py \
-            feapder/core/legacy_adapter.py \
-            feapder/core/exceptions.py \
-            feapder/core/base_parser.py \
-            feapder/core/scheduler.py \
-            feapder/core/spiders \
-            feapder/db/mysqldb.py \
-            feapder/db/memorydb.py \
-            feapder/queue \
-            feapder/control \
-            feapder/legacy \
-            feapder/pipelines/receipt.py \
-            feapder/pipelines/mysql_pipeline.py \
-            feapder/buffer/item_buffer.py \
-            feapder/buffer/request_buffer.py \
-            feapder/network/item.py \
-            feapder/network/downloader/_playwright.py \
-            feapder/network/downloader/_selenium.py \
-            feapder/utils/webdriver/webdriver_pool.py \
-            feapder/utils/redact.py \
+            strider/__init__.py \
+            strider/commands \
+            strider/core/runtime.py \
+            strider/core/serialization.py \
+            strider/core/task_runtime.py \
+            strider/core/legacy_adapter.py \
+            strider/core/exceptions.py \
+            strider/core/base_parser.py \
+            strider/core/scheduler.py \
+            strider/core/spiders \
+            strider/db/mysqldb.py \
+            strider/db/memorydb.py \
+            strider/queue \
+            strider/control \
+            strider/legacy \
+            strider/pipelines/receipt.py \
+            strider/pipelines/mysql_pipeline.py \
+            strider/buffer/item_buffer.py \
+            strider/buffer/request_buffer.py \
+            strider/network/item.py \
+            strider/network/downloader/_playwright.py \
+            strider/network/downloader/_selenium.py \
+            strider/utils/webdriver/webdriver_pool.py \
+            strider/utils/redact.py \
+            tests/test_zero_requests_core.py \
+            tests/test_audit_remediation_batch1_batch2.py \
             tests/test_phase1_data_correctness.py \
             tests/test_phase2_control_plane.py \
             tests/test_phase3_runtime_and_buffers.py \
@@ -164,20 +167,47 @@ jobs:
             tests/test_review_p2_p3_fixes.py \
             tests/test_final_review_fixes.py
 
-      - name: Build wheel and verify clean-install in isolated venv
+      - name: Build wheel and sdist and verify clean-install in isolated venvs
         run: |
-          python -m build --wheel --no-isolation --outdir dist .
-          python -m venv /tmp/feapder_clean_venv
-          /tmp/feapder_clean_venv/bin/pip install --upgrade pip
-          /tmp/feapder_clean_venv/bin/pip install dist/feapder-*.whl
-          /tmp/feapder_clean_venv/bin/python -I -c "
-          import pathlib, feapder
-          from feapder import AirSpider, Spider, TaskSpider, BatchSpider, PartitionedQueueBackend, MigrationError, RunParser, WorkerParser, TaskSource, BatchCoordinator
-          from feapder.legacy import Scheduler
-          pkg_dir = pathlib.Path(feapder.__file__).resolve().parent
+          python -m build --no-isolation --outdir dist .
+          python -m venv /tmp/strider_clean_venv
+          /tmp/strider_clean_venv/bin/pip install --upgrade pip
+          /tmp/strider_clean_venv/bin/pip install dist/strider-*.whl
+          (cd /tmp && /tmp/strider_clean_venv/bin/strider | grep -q "Version:")
+          (cd /tmp && /tmp/strider_clean_venv/bin/python -I -c "
+          import importlib, pathlib, strider
+          from strider import AirSpider, Spider, TaskSpider, BatchSpider, PartitionedQueueBackend, MigrationError, RunParser, WorkerParser, TaskSource, BatchCoordinator
+          from strider.legacy import Scheduler
+          pkg_dir = pathlib.Path(strider.__file__).resolve().parent
           assert 'site-packages' in str(pkg_dir), f'Imported non-installed package: {pkg_dir}'
-          lua_dir = pkg_dir / 'queue' / 'lua'
-          lua_files = sorted(p.name for p in lua_dir.glob('*.lua'))
+          lua_files = sorted(p.name for p in (pkg_dir / 'queue' / 'lua').glob('*.lua'))
           assert len(lua_files) == 11, f'Expected 11 Lua scripts, got {lua_files}'
-          print('CLEAN_WHEEL_INSTALL_OK', len(lua_files), pkg_dir)
-          "
+          js_files = sorted(p.name for p in (pkg_dir / 'utils' / 'js').glob('*'))
+          assert len(js_files) == 2, f'Expected 2 JS files, got {js_files}'
+          assert (pkg_dir / 'templates' / 'air_spider_template.tmpl').is_file()
+          assert (pkg_dir / 'templates' / 'project_template' / 'setting.py').is_file()
+          assert (pkg_dir / 'templates' / 'project_template' / 'main.py').is_file()
+          assert (pkg_dir / 'VERSION').is_file()
+          assert (pkg_dir / 'requirements.txt').is_file()
+          assert (pkg_dir / 'dedup' / 'README.md').is_file()
+          dist_infos = list(pkg_dir.parent.glob('strider-*.dist-info'))
+          assert dist_infos and list(dist_infos[0].rglob('LICENSE')), 'LICENSE missing from wheel'
+          try:
+              importlib.import_module('feapder')
+              raise AssertionError('feapder should not be importable')
+          except ModuleNotFoundError:
+              pass
+          print('CLEAN_WHEEL_INSTALL_OK', len(lua_files), len(js_files), pkg_dir)
+          ")
+          python -m venv /tmp/strider_sdist_venv
+          /tmp/strider_sdist_venv/bin/pip install --upgrade pip "setuptools>=77.0" wheel
+          /tmp/strider_sdist_venv/bin/pip install --no-build-isolation dist/strider-*.tar.gz
+          (cd /tmp && /tmp/strider_sdist_venv/bin/strider | grep -q "Version:")
+          (cd /tmp && /tmp/strider_sdist_venv/bin/python -I -c "
+          import pathlib, strider
+          pkg_dir = pathlib.Path(strider.__file__).resolve().parent
+          assert 'site-packages' in str(pkg_dir), f'Imported non-installed package: {pkg_dir}'
+          assert len(list((pkg_dir / 'queue' / 'lua').glob('*.lua'))) == 11
+          assert (pkg_dir / 'templates' / 'project_template' / 'setting.py').is_file()
+          print('CLEAN_SDIST_INSTALL_OK', pkg_dir)
+          ")

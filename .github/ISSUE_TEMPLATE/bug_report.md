@@ -9,8 +9,8 @@ assignees: ''
 
 **需知**
 
-升级feapder，保证feapder是最新版，若BUG仍然存在，则详细描述问题
-> pip install --upgrade feapder
+请先升级到最新版 Strider，若问题仍然存在，请补充复现步骤与环境信息：
+> pip install --upgrade strider
 
 **问题**
 
