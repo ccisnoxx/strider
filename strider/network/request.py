@@ -10,7 +10,6 @@ Created on 2018-07-25 11:49:08
 
 import copy
 from dataclasses import dataclass
-import http.cookiejar as cookiejar
 import os
 import re
 import threading
@@ -22,9 +21,12 @@ import strider.utils.tools as tools
 from strider.core.serialization import (
     DeserializationError,
     SerializationError,
+    clone_cookiejar,
     ensure_json_safe,
+    extract_cookiejar,
     safe_dumps,
     safe_loads,
+    select_cookies_for_url,
 )
 from strider.db.redisdb import RedisDB
 from strider.network import user_agent
@@ -365,10 +367,11 @@ class Request:
                 continue
 
             if value is not None:
-                if hasattr(value, "get_dict") and callable(value.get_dict):
+                jar = extract_cookiejar(value)
+                if jar is not None:
+                    value = select_cookies_for_url(jar, self.__dict__.get("url", ""))
+                elif hasattr(value, "get_dict") and callable(value.get_dict):
                     value = value.get_dict()
-                elif isinstance(value, cookiejar.CookieJar):
-                    value = {c.name: c.value for c in value}
                 value = ensure_json_safe(value, path=key)
 
             request_dict[key] = value
@@ -595,10 +598,11 @@ class Request:
     def get_cookies(self) -> dict:
         cookies = self.requests_kwargs.get("cookies")
         if cookies:
-            if hasattr(cookies, "get_dict") and callable(cookies.get_dict):
+            jar = extract_cookiejar(cookies)
+            if jar is not None:
+                cookies = select_cookies_for_url(jar, self.__dict__.get("url", ""))
+            elif hasattr(cookies, "get_dict") and callable(cookies.get_dict):
                 cookies = cookies.get_dict()
-            elif isinstance(cookies, cookiejar.CookieJar):
-                cookies = {c.name: c.value for c in cookies}
 
         if not cookies:
             cookie_str = self.get_headers().get("Cookie") or self.get_headers().get(
@@ -745,6 +749,9 @@ class Request:
         data = copy.deepcopy(self.to_dict)
         data.pop("request_id", None)
         copied = self.__class__.from_dict(data)
+        raw_jar = extract_cookiejar(self.requests_kwargs.get("cookies"))
+        if raw_jar is not None:
+            copied.requests_kwargs["cookies"] = clone_cookiejar(raw_jar)
         if self.__dict__.get("fingerprint_policy") is not None:
             copied.fingerprint_policy = self.__dict__["fingerprint_policy"]
         return copied

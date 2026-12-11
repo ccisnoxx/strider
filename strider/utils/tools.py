@@ -2196,7 +2196,12 @@ def make_update_sql(table, data, condition):
 
 
 def make_batch_sql(
-    table, datas, auto_update=False, update_columns=(), update_columns_value=()
+    table,
+    datas,
+    auto_update=False,
+    update_columns=(),
+    update_columns_value=(),
+    ignore=True,
 ):
     """
     @summary: 生产批量的sql
@@ -2206,13 +2211,14 @@ def make_batch_sql(
     @param auto_update: 使用的是replace into， 为完全覆盖已存在的数据
     @param update_columns: 需要更新的列 默认全部，当指定值时，auto_update设置无效，当duplicate key冲突时更新指定的列
     @param update_columns_value: 需要更新的列的值 默认为datas里边对应的值, 注意 如果值为字符串类型 需要主动加单引号， 如 update_columns_value=("'test'",)
+    @param ignore: 默认 True 生成 `insert ignore into`；设为 False 时生成严格 `insert into`
     ---------
     @result:
     """
     if not datas:
         return
 
-    keys = list(set([key for data in datas for key in data]))
+    keys = list(dict.fromkeys(key for data in datas for key in data))
     values_placeholder = ["%s"] * len(keys)
 
     values = []
@@ -2255,8 +2261,12 @@ def make_batch_sql(
         sql = "replace into `{table}` {keys} values {values_placeholder}".format(
             table=table, keys=keys, values_placeholder=values_placeholder
         )
-    else:
+    elif ignore:
         sql = "insert ignore into `{table}` {keys} values {values_placeholder}".format(
+            table=table, keys=keys, values_placeholder=values_placeholder
+        )
+    else:
+        sql = "insert into `{table}` {keys} values {values_placeholder}".format(
             table=table, keys=keys, values_placeholder=values_placeholder
         )
 

@@ -7,7 +7,7 @@ Strider 是一款面向生产环境的企业级 Python 分布式爬虫框架（�
 - **统一 Runtime V2 隔离内核**：`AirSpider`、`Spider`、`TaskSpider` 与 `BatchSpider` 均默认运行在单一 `RuntimeExecutor + Queue V2` 内核之上；不可变 `RuntimeConfig` / `RuntimeContext` 彻底消除全局 `setting` 污染，支持每 Sink 独立工作线程、背压限流、超时控制与熔断器。
 - **原生 `curl_cffi` 传输层与独立 `Response`**：默认每 Worker 线程独占 `curl_cffi.Session`，按业务/账号/代理/指纹/地区多维 `SessionKey` 严格隔离、LRU 淘汰关闭，默认开启 TLS 校验与 `stream=False`；核心依赖彻底移除 `requests` 与 `urllib3`，提供统一 `TransportError` 异常体系与解耦的 `Response` 模型。
 - **Queue V2 原子租约状态机与分片公平调度**：基于同 hash-tag Redis Key（`sq:{queue_id}:*`）与 11 个原子 Lua 脚本（统一采用 Redis 服务端 `TIME`），提供单调 `fencing_token`、`lease_token` 防 stale ack、长任务后台自动续租（`LeaseRenewer`）、子请求确定性追踪、死信治理与 `PartitionedQueueBackend` 多分片优先级公平调度。
-- **事务幂等收据与 MySQL 治理**：`MysqlDB` 支持 Fail-Fast 初始化、日志与 URL 密码自动脱敏、仅对瞬时 `errno` 重试、写失败自动回滚与连接防泄漏；`MysqlReceiptStore` + `IdempotentPipelineWrapper` 通过 `UNIQUE(run_id, request_id, item_key, pipeline_name)` 与单调 `fencing_token` 保障非幂等外部存储不重复写入。
+- **事务幂等收据与 MySQL 治理**：`MysqlDB` 支持 Fail-Fast 初始化、日志与 URL 密码自动脱敏、仅对瞬时 `errno` 重试、写失败自动回滚与连接防泄漏；交付语义按 `resolve_delivery_guarantee()` 明确分级：同库 `MysqlPipeline + MysqlReceiptStore` 在同一数据库事务内提交业务写入与收据（`transactional`），支持 `InsertPolicy`（`strict` / `ignore_duplicate` / `upsert`）并区分收据数与真实业务写入行数；支持 `write_with_idempotency_keys()` 的外部存储依赖目标端原生幂等键（`native_idempotent`）；普通非事务外部存储搭配独立收据表仍为 `at_least_once`（关键业务可开启 `require_idempotent_sinks=True` 强制拦截）。
 - **序列化与运行安全**：全面移除 `eval()`、`pickle` 与全局禁用 SSL；引入严格 `schema_version=2` JSON 协议、显式 `ParserRegistry`（`@callback` / `@download_midware` 白名单）及可选敏感字段加密（`QueueFieldEncryptor`）；日志与异常统一脱敏。
 - **控制面与子进程监管解耦**：`strider.control` 提供默认强制鉴权（fail-closed）的 Flask HTTP 控制面（`POST /runs` 返回 `202`）与独立 `WorkerSupervisor`（`sc:{namespace}:*`、可靠命令队列与命令 DLQ、服务端时间 Owner Lease、OS 进程身份防误杀校验与 `SIGTERM` 优雅停机）。
 

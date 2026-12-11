@@ -44,7 +44,13 @@ class CommitResult:
     ok: bool
     committed_count: int = 0
     duplicate_count: int = 0
-    status: str = "committed"  # "committed" | "duplicate" | "stale_fence" | "failed"
+    status: str = "committed"  # "committed" | "duplicate" | "ignored" | "partial_ignored" | "stale_fence" | "failed"
+    receipt_reserved_count: int = 0
+    inserted_count: int = 0
+    updated_count: int = 0
+    ignored_count: int = 0
+    warning_count: int = 0
+    failed_count: int = 0
 
 
 @dataclass(frozen=True)

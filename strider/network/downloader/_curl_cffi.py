@@ -17,13 +17,16 @@ Key guarantees:
 
 from collections import OrderedDict, namedtuple
 from collections.abc import Mapping
-import http.cookiejar as cookiejar
 import threading
 import weakref
 from typing import Any, Callable, Dict, Optional
 from urllib.parse import urlparse
 
 import strider.setting as setting
+from strider.core.serialization import (
+    extract_cookiejar,
+    filter_cookiejar_for_url,
+)
 from strider.network.downloader.base import Downloader
 from strider.network.downloader.errors import (
     ConnectionError as TransportConnectionError,
@@ -103,6 +106,32 @@ SUPPORTED_REQUEST_OPTIONS = frozenset(
     }
 )
 
+SUPPORTED_CURL_CFFI_CONFIG_KEYS = frozenset(
+    {
+        "impersonate",
+        "verify",
+        "trust_env",
+        "default_headers",
+        "retry",
+        "max_sessions",
+        "allow_floating_impersonate",
+        "http_version",
+        "ja3",
+        "akamai",
+        "extra_fp",
+        "allow_redirects",
+        "max_redirects",
+        "proxies",
+        "proxy",
+        "proxy_auth",
+        "cert",
+        "timeout",
+        "random_headers",
+        "user_agent_type",
+        "default_useragent",
+    }
+)
+
 
 def _load_curl_cffi():
     try:
@@ -166,13 +195,14 @@ def _normalize_proxies(proxy: Optional[str], proxies: Optional[Mapping]):
     return None, cleaned, tuple(sorted(cleaned.items()))
 
 
-def _normalize_cookies(cookies: Any):
+def _normalize_cookies(cookies: Any, *, url: Optional[str] = None):
     if cookies is None:
         return None
+    jar = extract_cookiejar(cookies)
+    if jar is not None:
+        return filter_cookiejar_for_url(jar, url, normalize_for_curl=True)
     if hasattr(cookies, "get_dict") and callable(cookies.get_dict):
         return cookies.get_dict()
-    if isinstance(cookies, cookiejar.CookieJar):
-        return {c.name: c.value for c in cookies}
     if isinstance(cookies, Mapping):
         return dict(cookies)
     return cookies
@@ -392,6 +422,13 @@ class CurlCffiDownloader(Downloader):
         )
         if config:
             base_cfg.update(config)
+
+        unknown_cfg = sorted(set(base_cfg.keys()) - SUPPORTED_CURL_CFFI_CONFIG_KEYS)
+        if unknown_cfg:
+            raise UnsupportedTransportOption(
+                unknown_cfg[0],
+                f"Unsupported CURL_CFFI config option(s): {', '.join(repr(k) for k in unknown_cfg)}",
+            )
 
         retry_cfg = base_cfg.get("retry", 0)
         if retry_cfg not in (0, None, False):
@@ -635,7 +672,9 @@ class CurlCffiDownloader(Downloader):
         if "json" in req_kwargs and req_kwargs["json"] is not None:
             request_options["json"] = req_kwargs["json"]
         if "cookies" in req_kwargs and req_kwargs["cookies"] is not None:
-            request_options["cookies"] = _normalize_cookies(req_kwargs["cookies"])
+            request_options["cookies"] = _normalize_cookies(
+                req_kwargs["cookies"], url=request.url
+            )
         if "auth" in req_kwargs and req_kwargs["auth"] is not None:
             request_options["auth"] = req_kwargs["auth"]
         if "referer" in req_kwargs and req_kwargs["referer"] is not None:

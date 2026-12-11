@@ -9,10 +9,11 @@ Created on 2018-07-29 22:48:30
 """
 from contextlib import contextmanager
 import threading
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import strider.utils.tools as tools
 from strider.db.mysqldb import MysqlDB
+from strider.pipelines import InsertPolicy
 from strider.pipelines.receipt import (
     CommitResult,
     MysqlReceiptStore,
@@ -171,6 +172,12 @@ def _bounded_mysql_socket_timeout(conn: Any, remaining_seconds: Optional[float])
                     pass
 
 
+def _extract_non_negative_int(value: Any) -> Optional[int]:
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return None
+
+
 class MysqlPipeline(TransactionalPipeline):
     def __init__(
         self,
@@ -178,13 +185,36 @@ class MysqlPipeline(TransactionalPipeline):
         *,
         db: Optional[MysqlDB] = None,
         pipeline_id: Optional[str] = None,
+        insert_policy: Union[InsertPolicy, str] = InsertPolicy.IGNORE_DUPLICATE,
     ):
         self._mysql_config = mysql_config
         self._to_db = db
         self._owns_db = db is None
         self._db_lock = threading.Lock()
+        self.insert_policy = (
+            insert_policy
+            if isinstance(insert_policy, InsertPolicy)
+            else InsertPolicy(str(insert_policy).strip().lower())
+        )
         if pipeline_id is not None:
             self.pipeline_id = pipeline_id
+
+    def _build_batch_sql(
+        self,
+        table: str,
+        rows: List[Dict[str, Any]],
+        *,
+        operation: str,
+        update_keys: Tuple[str, ...] = (),
+    ):
+        if operation == "update" or self.insert_policy == InsertPolicy.UPSERT:
+            cols = update_keys or list(dict.fromkeys(k for r in rows for k in r))
+            return tools.make_batch_sql(table, rows, update_columns=cols)
+        return tools.make_batch_sql(
+            table,
+            rows,
+            ignore=(self.insert_policy == InsertPolicy.IGNORE_DUPLICATE),
+        )
 
     def supports_receipt_store(self, receipt_store: SinkReceiptStore) -> bool:
         if not isinstance(receipt_store, MysqlReceiptStore):
@@ -258,6 +288,11 @@ class MysqlPipeline(TransactionalPipeline):
             execution_context, label="MysqlPipeline.commit_with_receipts"
         )
 
+        dml_metrics: Dict[str, Optional[int]] = {
+            "affected_rows": None,
+            "warning_count": 0,
+        }
+
         def _business_fn(conn: Any, cursor: Any, reserved_indices: List[int]) -> None:
             rows_to_write = [items[i] for i in reserved_indices]
             if not rows_to_write:
@@ -265,16 +300,20 @@ class MysqlPipeline(TransactionalPipeline):
             rem = _check_sink_context_deadline(
                 execution_context, label="MysqlPipeline.commit_with_receipts"
             )
-            if operation == "update":
-                sql, datas = tools.make_batch_sql(
-                    table,
-                    rows_to_write,
-                    update_columns=update_keys or list(rows_to_write[0].keys()),
-                )
-            else:
-                sql, datas = tools.make_batch_sql(table, rows_to_write)
+            sql, datas = self._build_batch_sql(
+                table,
+                rows_to_write,
+                operation=operation,
+                update_keys=update_keys,
+            )
             with _bounded_mysql_socket_timeout(conn, rem):
-                cursor.executemany(sql, datas)
+                ret = cursor.executemany(sql, datas)
+            affected = _extract_non_negative_int(ret)
+            if affected is None:
+                affected = _extract_non_negative_int(getattr(cursor, "rowcount", None))
+            dml_metrics["affected_rows"] = affected
+            warn_cnt = _extract_non_negative_int(getattr(cursor, "warning_count", None))
+            dml_metrics["warning_count"] = warn_cnt or 0
 
         try:
             status, reserved = receipt_store.execute_batch_in_transaction(
@@ -289,13 +328,14 @@ class MysqlPipeline(TransactionalPipeline):
             raise
         except Exception as exc:
             log.error(
-                "MysqlPipeline transactional %s failed: table=%s error_type=%s error=%s",
+                "MysqlPipeline transactional %s failed: table=%s policy=%s error_type=%s error=%s",
                 operation,
                 table,
+                self.insert_policy.value,
                 type(exc).__name__,
                 exc,
             )
-            return CommitResult(ok=False, status="failed")
+            return CommitResult(ok=False, status="failed", failed_count=len(items))
 
         if status == "stale_fence":
             return CommitResult(ok=False, status="stale_fence")
@@ -305,17 +345,71 @@ class MysqlPipeline(TransactionalPipeline):
                 committed_count=0,
                 duplicate_count=len(items),
                 status="duplicate",
+                receipt_reserved_count=0,
             )
+
+        n_reserved = len(reserved)
+        receipt_dups = max(0, len(items) - n_reserved)
+        affected = dml_metrics["affected_rows"]
+        warning_count = int(dml_metrics["warning_count"] or 0)
+        is_upsert = operation == "update" or self.insert_policy == InsertPolicy.UPSERT
+
+        if affected is None:
+            inserted_count = 0 if is_upsert else n_reserved
+            updated_count = n_reserved if is_upsert else 0
+            committed_count = n_reserved
+            ignored_count = 0
+        elif is_upsert:
+            # MySQL ON DUPLICATE KEY UPDATE returns 1 per insert, 2 per update, 0 per unchanged row.
+            updated_count = max(0, min(n_reserved, affected - n_reserved))
+            inserted_count = max(0, min(n_reserved, affected) - updated_count)
+            committed_count = min(n_reserved, inserted_count + updated_count)
+            ignored_count = max(0, n_reserved - committed_count)
+        else:
+            inserted_count = min(n_reserved, affected)
+            updated_count = 0
+            committed_count = inserted_count
+            ignored_count = max(0, n_reserved - inserted_count)
+
+        if n_reserved > 0 and committed_count == 0 and ignored_count > 0:
+            result_status = "ignored"
+        elif ignored_count > 0:
+            result_status = "partial_ignored"
+        else:
+            result_status = "committed"
+
+        if ignored_count > 0 or warning_count > 0:
+            log.warning(
+                "MysqlPipeline transactional %s table=%s policy=%s reserved=%d committed=%d "
+                "inserted=%d updated=%d ignored=%d warnings=%d",
+                operation,
+                table,
+                self.insert_policy.value,
+                n_reserved,
+                committed_count,
+                inserted_count,
+                updated_count,
+                ignored_count,
+                warning_count,
+            )
+
         return CommitResult(
             ok=True,
-            committed_count=len(reserved),
-            duplicate_count=max(0, len(items) - len(reserved)),
-            status="committed",
+            committed_count=committed_count,
+            duplicate_count=receipt_dups,
+            status=result_status,
+            receipt_reserved_count=n_reserved,
+            inserted_count=inserted_count,
+            updated_count=updated_count,
+            ignored_count=ignored_count,
+            warning_count=warning_count,
         )
 
     @classmethod
     def from_runtime_config(cls, config: Any) -> "MysqlPipeline":
-        return cls(mysql_config=getattr(config, "mysql", None))
+        mysql_cfg = getattr(config, "mysql", None)
+        policy = getattr(mysql_cfg, "insert_policy", InsertPolicy.IGNORE_DUPLICATE)
+        return cls(mysql_config=mysql_cfg, insert_policy=policy)
 
     @property
     def to_db(self):
@@ -358,7 +452,7 @@ class MysqlPipeline(TransactionalPipeline):
         _check_sink_context_deadline(
             get_sink_execution_context(), label="MysqlPipeline.save_items"
         )
-        sql, datas = tools.make_batch_sql(table, items)
+        sql, datas = self._build_batch_sql(table, items, operation="save")
         try:
             add_count = self.to_db.add_batch(sql, datas)
         except Exception as e:
