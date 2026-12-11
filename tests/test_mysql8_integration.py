@@ -492,3 +492,253 @@ def test_mysql8_sk06_transactional_sink_in_flight_timeout_and_progress_failure_z
             except Exception:
                 pass
         db.close()
+
+
+def test_mysql8_concurrent_sibling_finish_under_repeatable_read_and_event_events_migration(
+    mysql_test_cfg,
+):
+    """
+    Real MySQL 8 verification for:
+    1. 9.1: Two InnoDB REPEATABLE READ connections concurrently finishing the last two
+       sibling nodes of a dispatch after BOTH establish pre-commit ReadViews. With
+       locking current reads (`FOR UPDATE`), strictly ONE connection emits the terminal
+       completion decision (ack / nack_dead) and ZERO dispatches hang in PUBLISHED.
+    2. P0-2: Legacy dispatch table lacking `event_events_json` migrates cleanly via
+       `ensure_schema()` and round-trips `event_events` intact.
+    """
+    import threading
+    from strider.core.task_dispatch import (
+        MysqlTaskDispatchStore,
+        TaskDispatchRecord,
+        TaskDispatchStatus,
+    )
+
+    suffix = uuid.uuid4().hex[:8]
+    dispatch_tbl = f"it_disp_{suffix}"
+    tree_tbl = f"it_tree_{suffix}"
+    epoch_tbl = f"it_epoch_{suffix}"
+    db = _make_db(mysql_test_cfg)
+
+    try:
+        # 1. Legacy dispatch table missing `event_events_json`
+        db.execute(
+            f"""
+            CREATE TABLE `{dispatch_tbl}` (
+                `dispatch_id` VARCHAR(96) PRIMARY KEY,
+                `run_id` VARCHAR(96) NOT NULL,
+                `batch_id` VARCHAR(64) NOT NULL DEFAULT '',
+                `task_table` VARCHAR(64) NOT NULL DEFAULT '',
+                `task_id` VARCHAR(128) NOT NULL,
+                `task_stable_key` VARCHAR(128) NOT NULL,
+                `user_task_id` VARCHAR(128) NULL DEFAULT NULL,
+                `claim_token` VARCHAR(96) NOT NULL,
+                `status` VARCHAR(24) NOT NULL,
+                `request_events_json` MEDIUMTEXT NOT NULL,
+                `item_events_json` MEDIUMTEXT NOT NULL,
+                `seed_items_committed` TINYINT NOT NULL DEFAULT 0,
+                `explicit_updated` TINYINT NOT NULL DEFAULT 0,
+                `batch_explicit_updated` TINYINT NOT NULL DEFAULT 0,
+                `source_settled` TINYINT NOT NULL DEFAULT 0,
+                `superseded_prior` TINYINT NOT NULL DEFAULT 0,
+                `last_error` VARCHAR(1024) NULL DEFAULT NULL,
+                `created_at` DOUBLE NOT NULL,
+                `updated_at` DOUBLE NOT NULL
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+            """
+        )
+        store = MysqlTaskDispatchStore(
+            db,
+            dispatch_table=dispatch_tbl,
+            tree_table=tree_tbl,
+            requeue_epoch_table=epoch_tbl,
+        )
+        store.ensure_schema()
+
+        # Verify event_events round-trip on real MySQL 8
+        ev_rec = TaskDispatchRecord(
+            dispatch_id=f"dsp_ev_{suffix}",
+            run_id=f"run_{suffix}",
+            batch_id="",
+            task_id="t_ev",
+            task_stable_key="mysql:t_ev",
+            claim_token="tok_ev",
+            status=TaskDispatchStatus.STAGED,
+            request_events=(),
+            event_events=(
+                {"event_type": "task_state", "payload": {"state": -1}},
+                {"event_type": "post_commit", "handler_name": "h", "payload": {"id": 7}},
+            ),
+        )
+        st, _ = store.stage_dispatch(ev_rec)
+        assert st == "staged"
+        loaded = store.get_dispatch(ev_rec.dispatch_id)
+        assert loaded is not None and loaded.event_events == ev_rec.event_events
+
+        # 2. Real MySQL 8 REPEATABLE READ dual-connection barrier test for 9.1
+        for case_label, outcomes, expected_action, expected_status in (
+            ("both_succeeded", ("succeeded", "succeeded"), "ack", TaskDispatchStatus.COMPLETED),
+            ("one_dead", ("dead", "succeeded"), "nack_dead", TaskDispatchStatus.FAILED),
+        ):
+            dsp_id = f"dsp_{case_label}_{suffix}"
+            req_a = f"req_a_{case_label}_{suffix}"
+            req_b = f"req_b_{case_label}_{suffix}"
+            rec = TaskDispatchRecord(
+                dispatch_id=dsp_id,
+                run_id=f"run_{suffix}",
+                batch_id="",
+                task_id=f"t_{case_label}",
+                task_stable_key=f"mysql:t_{case_label}",
+                claim_token=f"tok_{case_label}",
+                status=TaskDispatchStatus.STAGED,
+                request_events=(
+                    {"request_id": req_a, "payload_json": "{}", "priority": 1, "explicit_id": True},
+                    {"request_id": req_b, "payload_json": "{}", "priority": 1, "explicit_id": True},
+                ),
+            )
+            assert store.stage_dispatch(rec)[0] == "staged"
+            assert store.mark_published(dsp_id, claim_token=rec.claim_token).action == "none"
+
+            # Synchronize two independent connections right after their initial non-locking
+            # SELECT (establishing REPEATABLE READ snapshots BEFORE either acquires FOR UPDATE!)
+            barrier = threading.Barrier(2)
+
+            class _BarrierDB:
+                def get_connection(self_inner):
+                    conn, cur = db.get_connection()
+
+                    class _BarrierCursor:
+                        def execute(self_c, sql, params=()):
+                            res = cur.execute(sql, params)
+                            if (
+                                f"FROM `{tree_tbl}`" in sql
+                                and "SELECT `dispatch_id`" in sql
+                            ):
+                                barrier.wait(timeout=5.0)
+                            return res
+
+                        def __getattr__(self_c, name):
+                            return getattr(cur, name)
+
+                    return conn, _BarrierCursor()
+
+                def close_connection(self_inner, conn, cur):
+                    db.close_connection(conn, cur)
+
+                def execute(self_inner, sql):
+                    return db.execute(sql)
+
+            barrier_store = MysqlTaskDispatchStore(
+                _BarrierDB(),
+                dispatch_table=dispatch_tbl,
+                tree_table=tree_tbl,
+                requeue_epoch_table=epoch_tbl,
+            )
+            barrier_store._schema_ensured = True
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                f1 = pool.submit(
+                    barrier_store.finish_node, f"run_{suffix}", req_a, outcomes[0], "boom" if outcomes[0] == "dead" else None
+                )
+                f2 = pool.submit(
+                    barrier_store.finish_node, f"run_{suffix}", req_b, outcomes[1], "boom" if outcomes[1] == "dead" else None
+                )
+                d1, d2 = f1.result(), f2.result()
+
+            actions = [d.action for d in (d1, d2) if d.action != "none"]
+            assert actions == [expected_action], f"{case_label}: got actions={actions}"
+            final_disp = store.get_dispatch(dsp_id)
+            assert final_disp is not None and final_disp.status == expected_status
+    finally:
+        for tbl in (dispatch_tbl, tree_tbl, epoch_tbl):
+            try:
+                db.execute(f"DROP TABLE IF EXISTS `{tbl}`")
+            except Exception:
+                pass
+        db.close()
+
+
+def test_mysql8_batch_epoch_fencing_and_atomic_open(mysql_test_cfg):
+    """
+    Section 9.2 real MySQL 8 integration check:
+    - Same-DB `MysqlBatchCoordinator.open_batch(task_source=...)` atomically inserts the batch
+      row and resets `MysqlTaskSource` rows with `batch_epoch = N` in ONE InnoDB transaction.
+    - A paused old executor holding `batch_epoch = 1` claims 0 rows after Batch 2 (`batch_epoch = 2`)
+      opens, and stale `renew_task` / `ack_task` / `nack_task` / `close_batch` all return False.
+    """
+    suffix = uuid.uuid4().hex[:8]
+    task_table = f"strider_it_ep_tasks_{suffix}"
+    batch_table = f"strider_it_ep_batches_{suffix}"
+    db = MysqlDB(
+        ip=mysql_test_cfg.host,
+        port=mysql_test_cfg.port,
+        db=mysql_test_cfg.database,
+        user_name=mysql_test_cfg.username,
+        user_pass=mysql_test_cfg.password,
+    )
+    try:
+        db.execute(
+            f"CREATE TABLE `{task_table}` ("
+            "`id` INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,"
+            "`url` VARCHAR(255) NOT NULL,"
+            "`state` TINYINT NOT NULL DEFAULT 0"
+            ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"
+        )
+        for i in range(4):
+            db.execute(
+                f"INSERT INTO `{task_table}` (`url`, `state`) VALUES ('https://example.com/ep/{i}', 0)"
+            )
+
+        src = MysqlTaskSource(
+            task_table,
+            ["id", "url"],
+            mysql_config=mysql_test_cfg,
+            lease_seconds=60.0,
+            auto_migrate_schema=True,
+        )
+        coord = MysqlBatchCoordinator(
+            batch_table,
+            "mysql8_epoch_job",
+            batch_interval_days=1e-6,
+            mysql_config=mysql_test_cfg,
+            auto_migrate_schema=True,
+        )
+        try:
+            assert coord.shares_database(src) is True
+            b1 = coord.open_batch(task_source=src)
+            assert b1 is not None and b1.batch_epoch == 1 and b1.opening_stage == "ready"
+            # Old executor claims 1 task in Batch 1 and pauses
+            c1 = src.claim_tasks(limit=1, batch_id=b1.batch_id, batch_epoch=1)
+            assert len(c1) == 1 and c1[0].batch_epoch == 1
+            stale_tid, stale_tok = c1[0].task_id, c1[0].lease_token
+
+            # Second executor closes Batch 1 and opens Batch 2 (same-DB atomic TX -> epoch=2)
+            assert coord.close_batch(b1.batch_id, total_count=4, done_count=0, fail_count=0) is True
+            time.sleep(0.15)
+            b2 = coord.open_batch(task_source=src)
+            assert b2 is not None and b2.batch_epoch == 2 and b2.opening_stage == "ready"
+
+            # Paused old executor resumes with batch_epoch=1 -> 0 claims, stale ops rejected!
+            assert src.claim_tasks(limit=10, batch_id=b1.batch_id, batch_epoch=1) == []
+            assert src.renew_task(stale_tid, lease_token=stale_tok, batch_epoch=1) is False
+            assert src.ack_task(stale_tid, lease_token=stale_tok, batch_epoch=1) is False
+            assert src.nack_task(stale_tid, lease_token=stale_tok, batch_epoch=1, permanent=True) is False
+            assert src.reset_for_new_batch(batch_epoch=1) == 0
+            assert coord.close_batch(b1.batch_id, total_count=99, done_count=0, fail_count=99) is False
+
+            # Batch 2 executor claims & ACKs all 4 tasks with batch_epoch=2
+            c2 = src.claim_tasks(limit=10, batch_id=b2.batch_id, batch_epoch=2)
+            assert len(c2) == 4 and all(r.batch_epoch == 2 for r in c2)
+            for rec in c2:
+                assert src.ack_task(rec.task_id, lease_token=rec.lease_token, batch_epoch=2) is True
+            assert src.task_counts(batch_epoch=2)["done"] == 4
+            assert coord.close_batch(b2.batch_id, total_count=4, done_count=4, fail_count=0) is True
+        finally:
+            src.close()
+            coord.close()
+    finally:
+        for tbl in (task_table, batch_table):
+            try:
+                db.execute(f"DROP TABLE IF EXISTS `{tbl}`")
+            except Exception:
+                pass
+        db.close()

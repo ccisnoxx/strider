@@ -642,7 +642,12 @@ def test_b3_runtime_executor_full_legacy_contracts():
     executor = RuntimeExecutor(ctx)
     executor.run_blocking(seed=True)
 
-    assert executor.status == "succeeded"
+    assert executor.result is not None
+    assert executor.result.execution_status == "succeeded"
+    assert executor.result.delivery_status == "partial_failure"
+    assert executor.result.succeeded == 2
+    assert executor.result.dead == 1
+    assert executor.status == "partial_failure"
     assert events[0] == "start_callback"
     assert "seed_callback" in events
     assert "sync_executed" in events

@@ -553,7 +553,16 @@ def test_p1_p2_p3_serialization_meta_injection_nan_cookies_bytes_and_copy():
     req_v2 = Request("https://example.com", cookies=jar, data=b"\x00\x01bin")
     v2_str = serialize_request_v2(req_v2)
     restored = deserialize_request_v2(v2_str)
-    assert restored.requests_kwargs["cookies"] == {"sid": "abc123"}
+    assert isinstance(restored.requests_kwargs["cookies"], cookiejar.CookieJar)
+    restored_cookies = list(restored.requests_kwargs["cookies"])
+    assert len(restored_cookies) == 1
+    assert restored_cookies[0].name == "sid"
+    assert restored_cookies[0].value == "abc123"
+    assert restored_cookies[0].domain == "example.com"
+    assert restored_cookies[0].domain_initial_dot is False
+    assert restored_cookies[0].path == "/"
+    assert restored_cookies[0].secure is False
+    assert restored.get_cookies() == {"sid": "abc123"}
     assert restored.requests_kwargs["data"] == b"\x00\x01bin"
 
     # Request.copy() must strip parent request_id
