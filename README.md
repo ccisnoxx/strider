@@ -1,15 +1,15 @@
-# Feapder 2.0
+# Strider
 
-保留 Feapder 经典的爬虫开发 API（`AirSpider` / `Spider` / `TaskSpider` / `BatchSpider`、`yield Request / Item`、callback、XPath / CSS / Pipeline），全面重写运行时内核的企业级 Python 爬虫框架。
+Strider 是一款面向生产环境的企业级 Python 分布式爬虫框架（当前版本 `1.0.0a1`），原生基于 `curl_cffi` 传输层与统一的 Runtime V2 隔离内核构建，同时保留简洁直观的爬虫开发体验（`AirSpider` / `Spider` / `TaskSpider` / `BatchSpider`、`yield Request / Item`、`callback`、XPath / CSS / Pipeline）。
 
 ## 核心特性
 
-- **原生 `curl_cffi` 传输层**：默认采用同步 `curl_cffi.Session`（每 Worker 线程独占 Session、按业务/代理/指纹上下文隔离、LRU 淘汰关闭、默认开启 TLS 校验与 `stream=False`），核心依赖已移除 `requests` 与 `urllib3`。
-- **独立 `Response` 与统一 `TransportError`**：`Response` 不再继承 `requests.models.Response`，提供统一异常体系（`DnsError`、`ProxyError`、`ConnectTimeout`、`ReadTimeout`、`TlsError`、`UnsupportedTransportOption` 等）。
-- **Queue V2 原子租约状态机**：基于同 hash-tag Redis Key（`fq:{queue_id}:*`）与 6 个原子 Lua 脚本（`enqueue` / `claim` / `renew` / `ack` / `nack` / `reap`），提供 `lease_token` 防 stale ack、长任务后台续租（`LeaseRenewer`）、延迟退避与死信队列。
-- **序列化与传输安全**：全面移除 `eval()`、`pickle` 与全局禁用 SSL，引入严格 `schema_version=2` JSON 协议与显式 `ParserRegistry`。
-- **可靠生命周期与 MySQL 治理**：移除 `TailThread` 全局线程阻塞和全部 `os._exit()`；`MysqlDB` 支持 Fail-Fast 初始化、日志/URL 密码脱敏、按 `errno` 仅重试瞬时错误、失败自动回滚与连接防泄漏。
-- **配置隔离与 Flask 控制面解耦**：不可变 `RuntimeConfig` / `RuntimeContext` 消除全局 `setting` 污染；Flask 控制面仅写入运行记录、发布命令并返回 HTTP `202`，由 `WorkerSupervisor` 以独立子进程执行爬虫并响应 `SIGTERM` 优雅停机。
+- **统一 Runtime V2 隔离内核**：`AirSpider`、`Spider`、`TaskSpider` 与 `BatchSpider` 均默认运行在单一 `RuntimeExecutor + Queue V2` 内核之上；不可变 `RuntimeConfig` / `RuntimeContext` 彻底消除全局 `setting` 污染，支持每 Sink 独立工作线程、背压限流、超时控制与熔断器。
+- **原生 `curl_cffi` 传输层与独立 `Response`**：默认每 Worker 线程独占 `curl_cffi.Session`，按业务/账号/代理/指纹/地区多维 `SessionKey` 严格隔离、LRU 淘汰关闭，默认开启 TLS 校验与 `stream=False`；核心依赖彻底移除 `requests` 与 `urllib3`，提供统一 `TransportError` 异常体系与解耦的 `Response` 模型。
+- **Queue V2 原子租约状态机与分片公平调度**：基于同 hash-tag Redis Key（`sq:{queue_id}:*`）与 11 个原子 Lua 脚本（统一采用 Redis 服务端 `TIME`），提供单调 `fencing_token`、`lease_token` 防 stale ack、长任务后台自动续租（`LeaseRenewer`）、子请求确定性追踪、死信治理与 `PartitionedQueueBackend` 多分片优先级公平调度。
+- **事务幂等收据与 MySQL 治理**：`MysqlDB` 支持 Fail-Fast 初始化、日志与 URL 密码自动脱敏、仅对瞬时 `errno` 重试、写失败自动回滚与连接防泄漏；`MysqlReceiptStore` + `IdempotentPipelineWrapper` 通过 `UNIQUE(run_id, request_id, item_key, pipeline_name)` 与单调 `fencing_token` 保障非幂等外部存储不重复写入。
+- **序列化与运行安全**：全面移除 `eval()`、`pickle` 与全局禁用 SSL；引入严格 `schema_version=2` JSON 协议、显式 `ParserRegistry`（`@callback` / `@download_midware` 白名单）及可选敏感字段加密（`QueueFieldEncryptor`）；日志与异常统一脱敏。
+- **控制面与子进程监管解耦**：`strider.control` 提供默认强制鉴权（fail-closed）的 Flask HTTP 控制面（`POST /runs` 返回 `202`）与独立 `WorkerSupervisor`（`sc:{namespace}:*`、可靠命令队列与命令 DLQ、服务端时间 Owner Lease、OS 进程身份防误杀校验与 `SIGTERM` 优雅停机）。
 
 ## 环境要求与安装
 
@@ -30,20 +30,20 @@ pip install ".[all]"             # 全量扩展
 
 ## 快速开始
 
-### 1. 兼容既有 `AirSpider` 写法
+### 1. 声明式爬虫写法（`AirSpider`）
 
 ```python
-import feapder
+import strider
 
 
-class DemoSpider(feapder.AirSpider):
+class DemoSpider(strider.AirSpider):
     __custom_setting__ = dict(
         CURL_CFFI=dict(impersonate="chrome152", verify=True, max_sessions=64),
         ITEM_PIPELINES=[],
     )
 
     def start_requests(self):
-        yield feapder.Request("https://example.com")
+        yield strider.Request("https://example.com")
 
     def parse(self, request, response):
         print(response.status_code, response.xpath("//title/text()").extract_first())
@@ -53,29 +53,34 @@ if __name__ == "__main__":
     DemoSpider(thread_count=2).run_blocking()
 ```
 
-### 2. 2.0 推荐写法：`RuntimeConfig` + `Queue V2` + `RuntimeExecutor`
+### 2. 显式运行时写法（`RuntimeConfig` + `Queue V2` + `RuntimeExecutor`）
 
 ```python
-from feapder import Item, Request
-from feapder.core.base_parser import BaseParser
-from feapder.core.runtime import (
+from strider import Item, Request
+from strider.core.base_parser import BaseParser
+from strider.core.runtime import (
     RetryConfig,
     RuntimeConfig,
     RuntimeContext,
     RuntimeExecutor,
     TransportConfig,
 )
-from feapder.core.serialization import ParserRegistry
-from feapder.queue import RedisLeaseQueue
+from strider.core.serialization import ParserRegistry, callback
+from strider.queue import RedisLeaseQueue
+
+
+class ProductItem(Item):
+    __table_name__ = "products"
 
 
 class ProductParser(BaseParser):
     def start_requests(self):
         yield Request("https://example.com/api/products", callback=self.parse_list)
 
+    @callback
     def parse_list(self, request, response):
         for row in response.json.get("items", []):
-            yield Item(table_name="products", **row)
+            yield ProductItem(**row)
 
 
 cfg = RuntimeConfig(
@@ -92,12 +97,30 @@ ctx = RuntimeContext(
 RuntimeExecutor(ctx).run_blocking()
 ```
 
+### 3. CLI 脚手架工具
+
+安装后可直接使用 `strider` 命令创建项目、爬虫、Item、在线调试响应或重试失败任务：
+
+```bash
+strider create -p my_crawler        # 创建爬虫项目
+strider create -s demo_spider       # 创建爬虫模板
+strider create -i table_name        # 从 MySQL 表结构生成 Item
+strider shell --url https://example.com/
+strider retry --request <redis_key>
+```
+
+可选环境变量：
+- `STRIDER_USER`：覆盖模板生成时的作者名（默认读取系统用户名）。
+- `STRIDER_PYPI_SIMPLE_URL`：可选指向私有 PyPI Simple 索引地址，用于 CLI 提示新版本（默认未设置时不发起外网版本探测）。
+
 ## 文档导航
 
-- [Feapder 2.0 升级指南](docs/upgrade-guide-2.0.md)
-- [Feapder 2.0 API 使用文档](docs/api-reference.md)
-- [PR-01 ~ PR-11 分批提交与合入方案](docs/pr-split-plan.md)
+- [Strider API 使用文档](docs/api-reference.md)
+- [从 Feapder 迁移到 Strider 指南](docs/migration-from-feapder.md)
+- [Dedup 去重模块说明](strider/dedup/README.md)
 
-## License
+## 致谢与开源协议
 
-[MIT](./LICENSE)
+Strider 衍生并深度重构自 [Feapder](https://github.com/Boris-code/feapder)（MIT License），感谢原作者 Boris 的开源贡献。
+
+本项目继续基于 [MIT License](./LICENSE) 开源。
