@@ -1,8 +1,24 @@
 # -*- coding: utf-8 -*-
 """Strider Control Plane (Flask API, RunService, and isolated WorkerSupervisor)."""
 
-from strider.control.flask_app import create_control_app
+from strider.control.execution import (
+    DockerExecutionBackend,
+    ExecutionBackend,
+    ExecutionProbeResult,
+    HostAgentExecutionBackend,
+    KubernetesJobExecutionBackend,
+    LocalProcessExecutionBackend,
+    SpawnedExecution,
+    TerminateResult,
+    sign_host_agent_request,
+    verify_host_agent_signature,
+)
+from strider.control.flask_app import (
+    RedisSlidingWindowRateLimiter,
+    create_control_app,
+)
 from strider.control.models import (
+    AdminRunView,
     CommandQueueStats,
     CommandStatus,
     DeadCommandEntry,
@@ -40,18 +56,26 @@ from strider.control.supervisor import (
 )
 
 __all__ = [
+    "AdminRunView",
     "CommandQueueStats",
     "CommandStatus",
     "DEFAULT_WORKER_ENV_ALLOWLIST",
     "DeadCommandEntry",
+    "DockerExecutionBackend",
+    "ExecutionBackend",
+    "ExecutionProbeResult",
+    "HostAgentExecutionBackend",
     "InMemoryCommandQueue",
     "InMemoryRunStore",
     "InternalRunView",
+    "KubernetesJobExecutionBackend",
+    "LocalProcessExecutionBackend",
     "ProcessIdentity",
     "PublicRunView",
     "QuotaExceededError",
     "RedisCommandQueue",
     "RedisRunStore",
+    "RedisSlidingWindowRateLimiter",
     "RunAlreadyExistsError",
     "RunCommand",
     "RunCommandQueue",
@@ -60,11 +84,15 @@ __all__ = [
     "RunService",
     "RunStatus",
     "RunStore",
+    "SpawnedExecution",
+    "TerminateResult",
     "UnknownSpiderError",
     "WorkerSupervisor",
     "create_control_app",
     "get_process_birth_time",
     "get_process_identity",
     "pid_is_alive",
+    "sign_host_agent_request",
+    "verify_host_agent_signature",
     "verify_worker_process",
 ]

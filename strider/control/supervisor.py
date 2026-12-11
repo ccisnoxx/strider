@@ -8,27 +8,27 @@ process birth-time identity verification.
 import json
 import os
 import shutil
-import signal
 import socket
 import subprocess
 import sys
-import tempfile
 import threading
 import time
-from typing import Any, Collection, Dict, FrozenSet, Optional, Set, Tuple
+from typing import Any, Collection, Dict, FrozenSet, Optional, Set
 import uuid
 
+from strider.control.execution import (
+    ExecutionBackend,
+    LocalProcessExecutionBackend,
+    SpawnedExecution,
+)
 from strider.control.models import RunCommand, RunRecord, RunStatus
 from strider.control.process_identity import (
-    get_process_birth_time,
     pid_is_alive,
-    terminate_windows_pid,
     verify_worker_process,
 )
 from strider.control.store import RedisRunStore, RunCommandQueue, RunStore
-from strider.core.serialization import safe_dumps
 from strider.utils.log import log
-from strider.utils.redact import redact_exception, redact_value
+from strider.utils.redact import redact_exception
 
 DEFAULT_WORKER_ENV_ALLOWLIST: FrozenSet[str] = frozenset(
     {
@@ -98,11 +98,22 @@ class WorkerSupervisor:
         activation_timeout_seconds: float = 10.0,
         worker_heartbeat_interval_seconds: Optional[float] = None,
         remote_dead_grace_seconds: float = 60.0,
+        execution_backend: Optional[ExecutionBackend] = None,
     ):
         self.store = store
         self.command_queue = command_queue
         self.spider_registry = dict(spider_registry)
         self.python_executable = python_executable or sys.executable
+        self.execution_backend: ExecutionBackend = (
+            execution_backend
+            if execution_backend is not None
+            else LocalProcessExecutionBackend(python_executable=self.python_executable)
+        )
+        self._local_backend = (
+            self.execution_backend
+            if isinstance(self.execution_backend, LocalProcessExecutionBackend)
+            else LocalProcessExecutionBackend(python_executable=self.python_executable)
+        )
         self.grace_period_seconds = float(grace_period_seconds)
         self.env = env
         self.inherit_parent_env = bool(inherit_parent_env)
@@ -132,6 +143,7 @@ class WorkerSupervisor:
 
         self._lock = threading.Lock()
         self._processes: Dict[str, subprocess.Popen] = {}
+        self._executions: Dict[str, SpawnedExecution] = {}
         self._process_meta: Dict[str, Dict[str, Any]] = {}
         self._stop_requested: Dict[str, bool] = {}
         self._stop_event = threading.Event()
@@ -232,7 +244,11 @@ class WorkerSupervisor:
         now = self.store.server_time()
 
         def _mark_stopped(rec: RunRecord):
-            if rec.supervisor_id is not None or rec.pid is not None:
+            if (
+                rec.supervisor_id is not None
+                or rec.pid is not None
+                or rec.execution_ref is not None
+            ):
                 return False
             rec.status = RunStatus.STOPPED
             rec.finished_at = now
@@ -261,40 +277,24 @@ class WorkerSupervisor:
         expected_token: str,
         expected_epoch: int,
     ) -> Optional[Dict[str, Any]]:
-        deadline = time.monotonic() + self.activation_timeout_seconds
-        while time.monotonic() < deadline:
-            if os.path.exists(ready_file):
-                try:
-                    with open(ready_file, "r", encoding="utf-8") as fh:
-                        data = json.load(fh)
-                    if (
-                        isinstance(data, dict)
-                        and int(data.get("pid", -1)) == proc.pid
-                        and data.get("run_id") == expected_run_id
-                        and data.get("activation_token") == expected_token
-                        and int(data.get("owner_epoch", -1)) == expected_epoch
-                    ):
-                        return data
-                    log.error(
-                        "Worker ready handshake mismatch for run_id=%s: %r",
-                        expected_run_id,
-                        redact_value(data),
-                    )
-                    return None
-                except (OSError, ValueError, TypeError):
-                    pass
-            if proc.poll() is not None:
-                return None
-            time.sleep(0.01)
-        return None
+        return LocalProcessExecutionBackend._wait_for_worker_ready(
+            proc,
+            ready_file,
+            expected_run_id=expected_run_id,
+            expected_token=expected_token,
+            expected_epoch=expected_epoch,
+            timeout_seconds=self.activation_timeout_seconds,
+        )
 
     def _handle_start(self, cmd: RunCommand) -> bool:
         if self._stop_event.is_set():
             return False
 
         with self._lock:
-            existing = self._processes.get(cmd.run_id)
-            if existing is not None and existing.poll() is None:
+            existing_exec = self._executions.get(cmd.run_id)
+            if existing_exec is not None and (
+                existing_exec.proc is None or existing_exec.proc.poll() is None
+            ):
                 log.warning(
                     "Supervisor %s skipping duplicate start for active run_id=%s",
                     self.supervisor_id,
@@ -303,7 +303,9 @@ class WorkerSupervisor:
                 return True
             if self.max_concurrent_runs is not None:
                 active_local = sum(
-                    1 for p in self._processes.values() if p.poll() is None
+                    1
+                    for ex in self._executions.values()
+                    if ex.proc is None or ex.proc.poll() is None
                 )
                 if active_local >= self.max_concurrent_runs:
                     log.debug(
@@ -325,7 +327,7 @@ class WorkerSupervisor:
 
         allow_expired_takeover = False
         if record.status == RunStatus.RUNNING:
-            if record.pid is not None:
+            if record.pid is not None or record.execution_ref is not None:
                 # Worker was already activated; skip duplicate start
                 return True
             _, lease_active = self.store.check_owner_lease_active(cmd.run_id)
@@ -344,6 +346,7 @@ class WorkerSupervisor:
             def _mark_unregistered(rec: RunRecord):
                 if rec.status == RunStatus.RUNNING and (
                     rec.pid is not None
+                    or rec.execution_ref is not None
                     or (
                         rec.owner_lease_expires_at is not None
                         and float(rec.owner_lease_expires_at) > now
@@ -370,6 +373,7 @@ class WorkerSupervisor:
             activation_token=activation_token,
             expected_statuses=(RunStatus.QUEUED,),
             allow_expired_takeover=allow_expired_takeover,
+            execution_backend=self.execution_backend.backend_name,
         )
         if not claimed or claimed_record is None:
             if claimed_record is not None:
@@ -378,6 +382,7 @@ class WorkerSupervisor:
                 elif (
                     claimed_record.status == RunStatus.RUNNING
                     and claimed_record.pid is None
+                    and claimed_record.execution_ref is None
                 ):
                     # Winner has not yet completed activation handshake; keep command
                     # retryable so another supervisor can take over if winner crashes pre-activation.
@@ -385,27 +390,7 @@ class WorkerSupervisor:
             return True
 
         owner_epoch = claimed_record.owner_epoch
-        temp_dir = tempfile.mkdtemp(prefix=f"strider_run_")
-        try:
-            os.chmod(temp_dir, 0o700)
-        except OSError:
-            pass
-        ready_file = os.path.join(temp_dir, "ready.json")
-        receipt_file = os.path.join(temp_dir, "receipt.json")
-
         proc_env = self._build_proc_env()
-        popen_kwargs: Dict[str, Any] = {
-            "env": proc_env,
-            "cwd": self.cwd,
-            "stdin": subprocess.PIPE,
-        }
-        if os.name == "nt":
-            popen_kwargs["creationflags"] = getattr(
-                subprocess, "CREATE_NEW_PROCESS_GROUP", 0
-            )
-        else:
-            popen_kwargs["start_new_session"] = True
-
         bootstrap_envelope = {
             "parameters": claimed_record.parameters,
             "activation_token": activation_token,
@@ -413,34 +398,25 @@ class WorkerSupervisor:
             "heartbeat_interval": self.worker_heartbeat_interval_seconds,
             "store_config": self._extract_worker_store_config(),
         }
-        bootstrap_line = (safe_dumps(bootstrap_envelope) + "\n").encode("utf-8")
 
         try:
-            proc = subprocess.Popen(
-                [
-                    self.python_executable,
-                    "-m",
-                    "strider.control.worker_entry",
-                    "--target",
-                    target,
-                    "--run-id",
-                    claimed_record.run_id,
-                    "--params-stdin",
-                    "--activation-handshake",
-                    "--ready-file",
-                    ready_file,
-                    "--receipt-file",
-                    receipt_file,
-                    "--activation-timeout",
-                    str(self.activation_timeout_seconds),
-                ],
-                **popen_kwargs,
+            execution = self.execution_backend.spawn(
+                run_id=claimed_record.run_id,
+                target=target,
+                bootstrap_envelope=bootstrap_envelope,
+                owner_epoch=owner_epoch,
+                activation_token=activation_token,
+                activation_timeout_seconds=self.activation_timeout_seconds,
+                env=proc_env,
+                cwd=self.cwd,
+                host_id=self.host_id,
             )
         except Exception as exc:
-            self._cleanup_temp_dir(temp_dir)
             redacted_exc = redact_exception(exc)
+            rc = getattr(exc, "exit_code", None)
             log.error(
-                "Failed to spawn worker subprocess for run_id=%s: %s",
+                "Failed to spawn worker (%s) for run_id=%s: %s",
+                self.execution_backend.backend_name,
                 claimed_record.run_id,
                 redacted_exc,
             )
@@ -449,113 +425,44 @@ class WorkerSupervisor:
                 self.supervisor_id,
                 owner_epoch,
                 final_status=RunStatus.FAILED,
+                exit_code=rc,
                 error=f"Spawn failed: {redacted_exc}",
             )
             return True
 
-        # Phase 1: send bootstrap line over stdin (keep stdin open until ACTIVATE)
         registered = False
         try:
-            try:
-                assert proc.stdin is not None
-                proc.stdin.write(bootstrap_line)
-                proc.stdin.flush()
-            except OSError as exc:
-                redacted_exc = redact_exception(exc)
-                log.error(
-                    "Failed to deliver worker bootstrap for run_id=%s: %s",
-                    claimed_record.run_id,
-                    redacted_exc,
-                )
-                try:
-                    if proc.stdin is not None:
-                        proc.stdin.close()
-                except Exception:
-                    pass
-                self._terminate_process(proc, claimed_record.run_id)
-                self._cleanup_temp_dir(temp_dir)
-                self.store.release_owner(
-                    claimed_record.run_id,
-                    self.supervisor_id,
-                    owner_epoch,
-                    final_status=RunStatus.FAILED,
-                    error=f"Worker bootstrap failed: {redacted_exc}",
-                )
-                return True
-
-            # Phase 2: wait for Worker to register its PID + OS process birth time
-            ready_data = self._wait_for_worker_ready(
-                proc,
-                ready_file,
-                expected_run_id=claimed_record.run_id,
-                expected_token=activation_token,
-                expected_epoch=owner_epoch,
-            )
-            try:
-                if os.path.exists(ready_file):
-                    os.remove(ready_file)
-            except OSError:
-                pass
-
-            if ready_data is None:
-                rc = proc.poll()
-                try:
-                    if proc.stdin is not None:
-                        proc.stdin.close()
-                except Exception:
-                    pass
-                self._terminate_process(proc, claimed_record.run_id)
-                self._cleanup_temp_dir(temp_dir)
-                self.store.release_owner(
-                    claimed_record.run_id,
-                    self.supervisor_id,
-                    owner_epoch,
-                    final_status=RunStatus.FAILED,
-                    exit_code=rc,
-                    error="Worker failed activation handshake before execution",
-                )
-                return True
-
-            birth_time = ready_data.get("birth_time")
-            if birth_time is None:
-                birth_time = get_process_birth_time(proc.pid)
-
-            # Phase 3: atomically persist (pid, OS birth_time, activation_token) under owner_epoch
             updated, confirmed = self.store.confirm_worker_activation(
                 claimed_record.run_id,
                 self.supervisor_id,
                 owner_epoch,
-                pid=proc.pid,
-                process_birth_time=birth_time,
+                pid=execution.pid,
+                process_birth_time=execution.process_birth_time,
                 activation_token=activation_token,
                 owner_lease_seconds=self.owner_lease_seconds,
+                execution_backend=execution.execution_backend,
+                execution_ref=execution.execution_ref,
             )
             if not confirmed or updated is None:
                 log.warning(
-                    "Supervisor %s lost ownership before activating run_id=%s (epoch=%s); aborting child",
+                    "Supervisor %s lost ownership before activating run_id=%s (epoch=%s); aborting worker",
                     self.supervisor_id,
                     claimed_record.run_id,
                     owner_epoch,
                 )
-                try:
-                    if proc.stdin is not None:
-                        proc.stdin.close()
-                except Exception:
-                    pass
-                self._terminate_process(proc, claimed_record.run_id)
-                self._cleanup_temp_dir(temp_dir)
+                self.execution_backend.abort_spawn(
+                    execution,
+                    run_id=claimed_record.run_id,
+                    grace_period_seconds=self.grace_period_seconds,
+                )
                 return True
 
             if updated.status == RunStatus.STOPPING or self._stop_event.is_set():
-                # Run or supervisor was stopped while completing handshake -> abort BEFORE sending ACTIVATE
-                # so Worker exits cleanly without ever launching the Spider!
-                try:
-                    if proc.stdin is not None:
-                        proc.stdin.close()
-                except Exception:
-                    pass
-                self._terminate_process(proc, claimed_record.run_id)
-                self._cleanup_temp_dir(temp_dir)
+                self.execution_backend.abort_spawn(
+                    execution,
+                    run_id=claimed_record.run_id,
+                    grace_period_seconds=self.grace_period_seconds,
+                )
                 self.store.release_owner(
                     claimed_record.run_id,
                     self.supervisor_id,
@@ -565,96 +472,40 @@ class WorkerSupervisor:
                 return True
 
             with self._lock:
-                self._processes[claimed_record.run_id] = proc
+                self._executions[claimed_record.run_id] = execution
+                if execution.proc is not None:
+                    self._processes[claimed_record.run_id] = execution.proc
                 self._process_meta[claimed_record.run_id] = {
                     "owner_epoch": owner_epoch,
-                    "birth_time": birth_time,
+                    "birth_time": execution.process_birth_time,
                     "activation_token": activation_token,
-                    "receipt_file": receipt_file,
-                    "temp_dir": temp_dir,
+                    "receipt_file": execution.receipt_file,
+                    "temp_dir": execution.temp_dir,
+                    "execution_backend": execution.execution_backend,
+                    "execution_ref": execution.execution_ref,
                 }
                 self._stop_requested[claimed_record.run_id] = False
                 registered = True
         except BaseException:
             if not registered:
-                try:
-                    if proc.stdin is not None:
-                        proc.stdin.close()
-                except Exception:
-                    pass
-                self._terminate_process(proc, claimed_record.run_id)
-                self._cleanup_temp_dir(temp_dir)
+                self.execution_backend.abort_spawn(
+                    execution,
+                    run_id=claimed_record.run_id,
+                    grace_period_seconds=self.grace_period_seconds,
+                )
             raise
 
-        # Phase 4: send ACTIVATE so Worker begins executing Spider ONLY after ownership is persisted
-        activate_line = (
-            safe_dumps(
-                {
-                    "action": "ACTIVATE",
-                    "activation_token": activation_token,
-                    "owner_epoch": owner_epoch,
-                }
-            )
-            + "\n"
-        ).encode("utf-8")
-        try:
-            if proc.stdin is not None:
-                proc.stdin.write(activate_line)
-                proc.stdin.flush()
-        except OSError:
-            pass
-        finally:
-            try:
-                if proc.stdin is not None:
-                    proc.stdin.close()
-            except Exception:
-                pass
-
+        self.execution_backend.activate(
+            execution,
+            activation_token=activation_token,
+            owner_epoch=owner_epoch,
+        )
         return True
 
     def _terminate_process(self, proc: subprocess.Popen, run_id: str) -> None:
-        if proc.poll() is not None:
-            return
-        try:
-            if os.name == "nt":
-                proc.send_signal(getattr(signal, "CTRL_BREAK_EVENT", signal.SIGTERM))
-            else:
-                os.killpg(proc.pid, signal.SIGTERM)
-        except (ProcessLookupError, PermissionError, OSError):
-            try:
-                proc.send_signal(signal.SIGTERM)
-            except (ProcessLookupError, OSError):
-                pass
-
-        try:
-            proc.wait(timeout=self.grace_period_seconds)
-            return
-        except subprocess.TimeoutExpired:
-            log.warning(
-                "Worker pid=%s for run_id=%s exceeded grace period; sending SIGKILL",
-                proc.pid,
-                run_id,
-            )
-
-        try:
-            if os.name == "nt":
-                proc.kill()
-            else:
-                os.killpg(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError, OSError):
-            try:
-                proc.kill()
-            except (ProcessLookupError, OSError):
-                pass
-
-        try:
-            proc.wait(timeout=2.0)
-        except subprocess.TimeoutExpired:
-            log.error(
-                "Worker pid=%s for run_id=%s did not terminate after SIGKILL",
-                proc.pid,
-                run_id,
-            )
+        LocalProcessExecutionBackend._terminate_popen(
+            proc, run_id, grace_period_seconds=self.grace_period_seconds
+        )
 
     def _terminate_orphaned_pid(
         self,
@@ -668,103 +519,16 @@ class WorkerSupervisor:
         Verifies OS process birth time and command line before signaling so a reused PID
         belonging to an unrelated process is NEVER killed.
         """
-        matches, reason = verify_worker_process(
-            pid,
-            expected_birth_time=expected_birth_time,
-            expected_run_id=run_id,
+        synthetic = RunRecord(
+            run_id=run_id,
+            spider_name="",
+            pid=pid,
+            process_birth_time=expected_birth_time,
         )
-        if not matches:
-            if reason == "identity_unavailable":
-                log.warning(
-                    "Cannot verify OS identity of live pid=%s for run_id=%s (%s); deferring termination",
-                    pid,
-                    run_id,
-                    reason,
-                )
-                return False
-            if reason in ("birth_time_mismatch", "cmdline_mismatch"):
-                log.warning(
-                    "Refusing to kill reused/unrelated pid=%s for run_id=%s (%s); treating worker as exited",
-                    pid,
-                    run_id,
-                    reason,
-                )
-            return True
-
-        try:
-            if os.name == "nt":
-                os.kill(pid, signal.SIGTERM)
-            else:
-                os.killpg(pid, signal.SIGTERM)
-        except (ProcessLookupError, PermissionError, OSError):
-            try:
-                os.kill(pid, signal.SIGTERM)
-            except (ProcessLookupError, OSError):
-                still_ours, check_reason = verify_worker_process(
-                    pid,
-                    expected_birth_time=expected_birth_time,
-                    expected_run_id=run_id,
-                )
-                if check_reason == "identity_unavailable":
-                    return False
-                return not still_ours
-
-        deadline = time.monotonic() + self.grace_period_seconds
-        while time.monotonic() < deadline:
-            still_ours, check_reason = verify_worker_process(
-                pid,
-                expected_birth_time=expected_birth_time,
-                expected_run_id=run_id,
-            )
-            if not still_ours and check_reason != "identity_unavailable":
-                return True
-            time.sleep(0.05)
-
-        # Re-verify identity right before SIGKILL/TerminateProcess so a rapid PID reuse cannot be hit
-        still_ours, check_reason = verify_worker_process(
-            pid,
-            expected_birth_time=expected_birth_time,
-            expected_run_id=run_id,
+        res = self._local_backend.terminate(
+            synthetic, grace_period_seconds=self.grace_period_seconds
         )
-        if not still_ours:
-            return check_reason != "identity_unavailable"
-
-        try:
-            if os.name == "nt":
-                if not terminate_windows_pid(pid):
-                    os.kill(pid, signal.SIGTERM)
-            else:
-                os.killpg(pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError, OSError):
-            try:
-                if os.name == "nt":
-                    terminate_windows_pid(pid)
-                else:
-                    os.kill(pid, signal.SIGKILL)
-            except (ProcessLookupError, OSError):
-                pass
-
-        kill_deadline = time.monotonic() + 2.0
-        while time.monotonic() < kill_deadline:
-            still_ours, check_reason = verify_worker_process(
-                pid,
-                expected_birth_time=expected_birth_time,
-                expected_run_id=run_id,
-            )
-            if not still_ours and check_reason != "identity_unavailable":
-                return True
-            time.sleep(0.05)
-        log.error(
-            "Orphaned worker pid=%s for run_id=%s did not terminate", pid, run_id
-        )
-        still_ours, check_reason = verify_worker_process(
-            pid,
-            expected_birth_time=expected_birth_time,
-            expected_run_id=run_id,
-        )
-        if check_reason == "identity_unavailable":
-            return False
-        return not still_ours
+        return bool(res.terminated and res.verified)
 
     def _apply_reconciled_terminal(
         self,
@@ -773,6 +537,8 @@ class WorkerSupervisor:
         force_stopped: bool = False,
         orphan_reason: str = "Orphaned worker process no longer running",
         require_remote_grace_seconds: Optional[float] = None,
+        termination_unverified: bool = False,
+        verified_exit_code: Optional[int] = None,
     ) -> bool:
         _, changed = self.store.reconcile_expired_run(
             rec.run_id,
@@ -780,15 +546,26 @@ class WorkerSupervisor:
             force_stopped=force_stopped,
             orphan_reason=orphan_reason,
             require_remote_grace_seconds=require_remote_grace_seconds,
+            termination_unverified=termination_unverified,
+            verified_exit_code=verified_exit_code,
         )
         return changed
 
     def _handle_stop(self, cmd: RunCommand) -> bool:
         with self._lock:
+            execution = self._executions.get(cmd.run_id)
             proc = self._processes.get(cmd.run_id)
-            if proc is not None:
+            if execution is not None or proc is not None:
                 self._stop_requested[cmd.run_id] = True
 
+        if execution is not None:
+            self.execution_backend.terminate_execution(
+                execution,
+                run_id=cmd.run_id,
+                grace_period_seconds=self.grace_period_seconds,
+            )
+            self.reap_finished()
+            return True
         if proc is not None:
             self._terminate_process(proc, cmd.run_id)
             self.reap_finished()
@@ -798,9 +575,11 @@ class WorkerSupervisor:
         if record is None or record.status.is_terminal:
             return True
 
-        # Never spawned yet (QUEUED or no supervisor/pid ownership) -> atomically mark STOPPED
+        # Never spawned yet (QUEUED or no supervisor/pid/ref ownership) -> atomically mark STOPPED
         if record.status == RunStatus.QUEUED or (
-            record.supervisor_id is None and record.pid is None
+            record.supervisor_id is None
+            and record.pid is None
+            and record.execution_ref is None
         ):
             if self._try_mark_unowned_stopped(cmd.run_id):
                 return True
@@ -832,7 +611,31 @@ class WorkerSupervisor:
             return True
 
         # Lease expired (per authoritative server time!) or same supervisor restarted:
-        # terminate safely with OS identity check before marking STOPPED.
+        # 1. Pluggable remote-capable execution backend — MUST match record.execution_backend!
+        if (
+            self.execution_backend.supports_remote_termination
+            and record.execution_backend == self.execution_backend.backend_name
+            and record.execution_ref is not None
+        ):
+            term = self.execution_backend.terminate(
+                record, grace_period_seconds=self.grace_period_seconds
+            )
+            if term.terminated and term.verified:
+                released = False
+                if record.supervisor_id == self.supervisor_id:
+                    _, released = self.store.release_owner(
+                        cmd.run_id,
+                        self.supervisor_id,
+                        int(record.owner_epoch or 0),
+                        final_status=RunStatus.STOPPED,
+                    )
+                if not released:
+                    self._apply_reconciled_terminal(
+                        record, force_stopped=True, termination_unverified=False
+                    )
+                return True
+
+        # 2. Same-host local OS process termination with birth-time verification
         if record.host_id == self.host_id and record.pid is not None:
             terminated = self._terminate_orphaned_pid(
                 record.pid,
@@ -849,26 +652,30 @@ class WorkerSupervisor:
                         final_status=RunStatus.STOPPED,
                     )
                 if not released:
-                    self._apply_reconciled_terminal(record, force_stopped=True)
+                    self._apply_reconciled_terminal(
+                        record, force_stopped=True, termination_unverified=False
+                    )
             return True
 
         log.warning(
             "Supervisor %s cannot verify remote/unowned process for run_id=%s "
-            "(owner=%s host=%s pid=%s); keeping STOPPING",
+            "(owner=%s host=%s backend=%s pid=%s ref=%s); keeping STOPPING",
             self.supervisor_id,
             cmd.run_id,
             record.supervisor_id,
             record.host_id,
+            record.execution_backend,
             record.pid,
+            record.execution_ref,
         )
         return True
 
     def _poll_owned_runs(self) -> None:
         """Renew ownership leases via server time + owner_epoch fencing and honor STOPPING."""
         with self._lock:
+            owned_ids = set(self._executions.keys()) | set(self._processes.keys())
             owned_items = [
-                (rid, dict(self._process_meta.get(rid, {})))
-                for rid in list(self._processes.keys())
+                (rid, dict(self._process_meta.get(rid, {}))) for rid in owned_ids
             ]
         if not owned_items:
             return
@@ -899,7 +706,6 @@ class WorkerSupervisor:
                         or rec.supervisor_id != self.supervisor_id
                         or int(rec.owner_epoch or 0) != owner_epoch
                     ):
-                        # Externally finalized or superseded by a newer epoch -> kill local worker
                         fenced_out.append(run_id)
                     elif rec.status == RunStatus.STOPPING:
                         to_stop.append(run_id)
@@ -936,30 +742,41 @@ class WorkerSupervisor:
 
         for run_id in fenced_out:
             log.warning(
-                "Supervisor %s lost owner_epoch fence for run_id=%s; terminating local worker",
+                "Supervisor %s lost owner_epoch fence for run_id=%s; terminating worker",
                 self.supervisor_id,
                 run_id,
             )
             with self._lock:
+                execution = self._executions.pop(run_id, None)
                 proc = self._processes.pop(run_id, None)
                 meta = self._process_meta.pop(run_id, {})
                 self._stop_requested.pop(run_id, None)
-            if proc is not None:
+            if execution is not None:
+                self.execution_backend.terminate_execution(
+                    execution,
+                    run_id=run_id,
+                    grace_period_seconds=self.grace_period_seconds,
+                )
+                self.execution_backend.cleanup(execution)
+            elif proc is not None:
                 self._terminate_process(proc, run_id)
             self._cleanup_temp_dir(meta.get("temp_dir"))
 
     def reconcile_runs(self, limit: int = 200) -> int:
         """
-        Reconcile RUNNING/STOPPING runs on this host whose owner lease expired per
-        authoritative RunStore server time:
-        - Verifies OS process birth time & cmdline (never kills reused PIDs).
-        - Honors Worker terminal receipts so runs that finished during supervisor outage
-          recover as SUCCEEDED/STOPPED with exact exit_code instead of falsely FAILED.
+        Reconcile RUNNING/STOPPING runs whose owner lease expired per authoritative
+        RunStore server time:
+        - Honors Worker terminal receipts so clean completions recover accurately.
+        - Uses `execution_backend.probe()` / `terminate()` for remote-capable backends
+          (Docker / Kubernetes Job / Host Agent).
+        - When a remote host is lost without a valid receipt or verified remote kill,
+          marks `termination_unverified=True` honestly rather than claiming the remote OS
+          process is provably dead.
         """
         reconciled = 0
         server_now = self.store.server_time()
         with self._lock:
-            local_ids = set(self._processes.keys())
+            local_ids = set(self._executions.keys()) | set(self._processes.keys())
 
         candidates = list(
             self.store.list_runs(limit=limit, status=RunStatus.RUNNING)
@@ -978,17 +795,13 @@ class WorkerSupervisor:
                 continue
 
             if rec.host_id != self.host_id:
-                # Remote host reconciliation:
-                # 1. If the remote worker already persisted a valid terminal_receipt, finalize immediately.
-                # 2. Otherwise, once BOTH owner lease and worker heartbeat have been dead past
-                #    `remote_dead_grace_seconds`, finalize so STOPPING/quota never wedge forever on host loss.
                 has_valid_receipt = isinstance(rec.terminal_receipt, dict) and (
                     rec.terminal_receipt.get("owner_epoch") is None
                     or int(rec.terminal_receipt.get("owner_epoch", 0))
                     == int(rec.owner_epoch or 0)
                 )
                 if has_valid_receipt:
-                    if self._apply_reconciled_terminal(rec):
+                    if self._apply_reconciled_terminal(rec, termination_unverified=False):
                         reconciled += 1
                     continue
 
@@ -1002,13 +815,105 @@ class WorkerSupervisor:
                     or (float(rec.worker_heartbeat_at) + self.remote_dead_grace_seconds)
                     <= server_now
                 )
+
+                if (
+                    self.execution_backend.supports_remote_termination
+                    and rec.execution_backend == self.execution_backend.backend_name
+                    and rec.execution_ref is not None
+                ):
+                    probe_res = self.execution_backend.probe(rec)
+                    if not probe_res.alive and probe_res.verified:
+                        if self._apply_reconciled_terminal(
+                            rec,
+                            force_stopped=(rec.status == RunStatus.STOPPING),
+                            orphan_reason=f"Remote execution exited ({probe_res.reason})",
+                            termination_unverified=False,
+                            verified_exit_code=probe_res.exit_code,
+                        ):
+                            reconciled += 1
+                        continue
+                    if rec.status == RunStatus.STOPPING or (
+                        lease_dead_past_grace and hb_dead_past_grace
+                    ):
+                        term_res = self.execution_backend.terminate(
+                            rec, grace_period_seconds=self.grace_period_seconds
+                        )
+                        if term_res.terminated and term_res.verified:
+                            if self._apply_reconciled_terminal(
+                                rec,
+                                force_stopped=(rec.status == RunStatus.STOPPING),
+                                orphan_reason=f"Remote execution terminated ({term_res.reason})",
+                                termination_unverified=False,
+                            ):
+                                reconciled += 1
+                            continue
+                        if lease_dead_past_grace and hb_dead_past_grace:
+                            log.warning(
+                                "Supervisor %s finalizing lost remote run_id=%s (host=%s, backend=%s) "
+                                "with termination_unverified=True (%s); protected Sinks must rely on fencing tokens.",
+                                self.supervisor_id,
+                                rec.run_id,
+                                rec.host_id,
+                                rec.execution_backend,
+                                term_res.reason,
+                            )
+                            if self._apply_reconciled_terminal(
+                                rec,
+                                orphan_reason=(
+                                    "Remote host owner lease and worker heartbeat expired; "
+                                    f"remote termination unverified ({term_res.reason})"
+                                ),
+                                require_remote_grace_seconds=self.remote_dead_grace_seconds,
+                                termination_unverified=True,
+                            ):
+                                reconciled += 1
+                    continue
+
                 if lease_dead_past_grace and hb_dead_past_grace:
+                    log.warning(
+                        "Supervisor %s finalizing lost remote run_id=%s (host=%s) after remote_dead_grace_seconds=%.1f "
+                        "with termination_unverified=True (local_process backend cannot verify remote OS process exit).",
+                        self.supervisor_id,
+                        rec.run_id,
+                        rec.host_id,
+                        self.remote_dead_grace_seconds,
+                    )
                     if self._apply_reconciled_terminal(
                         rec,
-                        orphan_reason="Remote host owner lease and worker heartbeat expired",
+                        orphan_reason=(
+                            "Remote host owner lease and worker heartbeat expired "
+                            "(remote process termination unverified)"
+                        ),
                         require_remote_grace_seconds=self.remote_dead_grace_seconds,
+                        termination_unverified=True,
                     ):
                         reconciled += 1
+                continue
+
+            if (
+                self.execution_backend.supports_remote_termination
+                and rec.execution_backend == self.execution_backend.backend_name
+                and rec.execution_ref is not None
+            ):
+                probe_res = self.execution_backend.probe(rec)
+                if not probe_res.alive and probe_res.verified:
+                    if self._apply_reconciled_terminal(
+                        rec,
+                        force_stopped=(rec.status == RunStatus.STOPPING),
+                        orphan_reason=f"Execution exited ({probe_res.reason})",
+                        termination_unverified=False,
+                        verified_exit_code=probe_res.exit_code,
+                    ):
+                        reconciled += 1
+                elif rec.status == RunStatus.STOPPING:
+                    term_res = self.execution_backend.terminate(
+                        rec, grace_period_seconds=self.grace_period_seconds
+                    )
+                    if term_res.terminated and term_res.verified:
+                        if self._apply_reconciled_terminal(
+                            rec, force_stopped=True, termination_unverified=False
+                        ):
+                            reconciled += 1
                 continue
 
             if rec.pid is None:
@@ -1035,35 +940,50 @@ class WorkerSupervisor:
                         rec.pid,
                         reason,
                     )
-                if self._apply_reconciled_terminal(rec):
+                if self._apply_reconciled_terminal(rec, termination_unverified=False):
                     reconciled += 1
-            elif rec.status == RunStatus.STOPPING:
+            elif rec.status == RunStatus.STOPPING and rec.pid is not None:
                 if self._terminate_orphaned_pid(
                     rec.pid,
                     rec.run_id,
                     expected_birth_time=rec.process_birth_time,
                 ):
-                    if self._apply_reconciled_terminal(rec, force_stopped=True):
+                    if self._apply_reconciled_terminal(
+                        rec, force_stopped=True, termination_unverified=False
+                    ):
                         reconciled += 1
         return reconciled
 
     def reap_finished(self) -> int:
-        finished = []
+        finished: list[tuple[str, int, bool, Dict[str, Any], Optional[SpawnedExecution]]] = []
         with self._lock:
-            for run_id, proc in list(self._processes.items()):
-                rc = proc.poll()
-                if rc is not None:
-                    finished.append(
-                        (
-                            run_id,
-                            rc,
-                            self._stop_requested.pop(run_id, False),
-                            self._process_meta.pop(run_id, {}),
-                        )
-                    )
-                    self._processes.pop(run_id, None)
+            exec_snapshot = list(self._executions.items())
+            proc_only = [
+                (rid, p)
+                for rid, p in list(self._processes.items())
+                if rid not in self._executions
+            ]
 
-        for run_id, rc, was_stopped, meta in finished:
+        for run_id, execution in exec_snapshot:
+            rc = self.execution_backend.poll_local(execution)
+            if rc is not None:
+                with self._lock:
+                    self._executions.pop(run_id, None)
+                    self._processes.pop(run_id, None)
+                    was_stopped = self._stop_requested.pop(run_id, False)
+                    meta = self._process_meta.pop(run_id, {})
+                finished.append((run_id, rc, was_stopped, meta, execution))
+
+        for run_id, proc in proc_only:
+            rc = proc.poll()
+            if rc is not None:
+                with self._lock:
+                    self._processes.pop(run_id, None)
+                    was_stopped = self._stop_requested.pop(run_id, False)
+                    meta = self._process_meta.pop(run_id, {})
+                finished.append((run_id, rc, was_stopped, meta, None))
+
+        for run_id, rc, was_stopped, meta, fin_exec in finished:
             try:
                 owner_epoch = int(meta.get("owner_epoch", 0) or 0)
                 receipt_file = meta.get("receipt_file")
@@ -1160,6 +1080,8 @@ class WorkerSupervisor:
                     redact_exception(exc),
                 )
             finally:
+                if fin_exec is not None:
+                    self.execution_backend.cleanup(fin_exec)
                 self._cleanup_temp_dir(meta.get("temp_dir"))
 
         return len(finished)
@@ -1168,6 +1090,7 @@ class WorkerSupervisor:
         """Keep command visibility fresh while handling potentially slow start/stop operations."""
         if not cmd.receipt_token:
             return bool(fn(cmd))
+        receipt_token = cmd.receipt_token
         done = threading.Event()
         hb_interval = max(0.2, self.command_visibility_timeout / 3.0)
 
@@ -1175,7 +1098,7 @@ class WorkerSupervisor:
             while not done.wait(hb_interval):
                 try:
                     self.command_queue.renew_visibility(
-                        cmd.command_id, receipt_token=cmd.receipt_token
+                        cmd.command_id, receipt_token=receipt_token
                     )
                 except Exception:
                     pass
@@ -1290,7 +1213,7 @@ class WorkerSupervisor:
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=timeout)
         with self._lock:
-            remaining = list(self._processes.keys())
+            remaining = list(set(self._executions.keys()) | set(self._processes.keys()))
         for run_id in remaining:
             try:
                 self._handle_stop(RunCommand(run_id=run_id, action="stop"))

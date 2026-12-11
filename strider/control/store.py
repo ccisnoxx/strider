@@ -126,6 +126,7 @@ class RunStore(ABC):
         activation_token: Optional[str] = None,
         expected_statuses: Collection[RunStatus] = (RunStatus.QUEUED,),
         allow_expired_takeover: bool = False,
+        execution_backend: Optional[str] = None,
     ) -> Tuple[Optional[RunRecord], bool]:
         now = self.server_time()
         ttl = max(0.1, float(owner_lease_seconds))
@@ -142,6 +143,7 @@ class RunStore(ABC):
                 and allow_expired_takeover
                 and rec.status == RunStatus.RUNNING
                 and rec.pid is None
+                and rec.execution_ref is None
                 and (
                     rec.owner_lease_expires_at is None
                     or float(rec.owner_lease_expires_at) <= now
@@ -160,6 +162,10 @@ class RunStore(ABC):
             rec.process_started_at = None
             rec.worker_heartbeat_at = None
             rec.terminal_receipt = None
+            rec.execution_ref = None
+            rec.termination_unverified = False
+            if execution_backend:
+                rec.execution_backend = str(execution_backend)
             if rec.started_at is None:
                 rec.started_at = now
             rec.owner_lease_expires_at = now + ttl
@@ -176,10 +182,12 @@ class RunStore(ABC):
         supervisor_id: str,
         owner_epoch: int,
         *,
-        pid: int,
+        pid: Optional[int],
         process_birth_time: Optional[float],
         activation_token: str,
         owner_lease_seconds: float,
+        execution_backend: Optional[str] = None,
+        execution_ref: Optional[str] = None,
     ) -> Tuple[Optional[RunRecord], bool]:
         now = self.server_time()
         ttl = max(0.1, float(owner_lease_seconds))
@@ -192,10 +200,14 @@ class RunStore(ABC):
                 and rec.activation_token == activation_token
                 and rec.status in (RunStatus.RUNNING, RunStatus.STOPPING)
             ):
-                rec.pid = int(pid)
+                rec.pid = int(pid) if pid is not None else None
                 rec.process_birth_time = process_birth_time
                 rec.process_started_at = now
                 rec.owner_lease_expires_at = now + ttl
+                if execution_backend:
+                    rec.execution_backend = str(execution_backend)
+                if execution_ref is not None:
+                    rec.execution_ref = str(execution_ref)
                 confirmed[0] = True
 
         rec, changed = self.transition(
@@ -343,6 +355,8 @@ class RunStore(ABC):
         force_stopped: bool = False,
         orphan_reason: str = "Orphaned worker process no longer running",
         require_remote_grace_seconds: Optional[float] = None,
+        termination_unverified: bool = False,
+        verified_exit_code: Optional[int] = None,
     ) -> Tuple[Optional[RunRecord], bool]:
         """
         Atomically finalize an expired RUNNING/STOPPING run ONLY if:
@@ -384,6 +398,7 @@ class RunStore(ABC):
                     return
 
             rec.owner_lease_expires_at = None
+            rec.termination_unverified = bool(termination_unverified and not valid_receipt)
             if force_stopped or rec.status == RunStatus.STOPPING:
                 rec.status = RunStatus.STOPPED
                 rec.finished_at = (
@@ -393,6 +408,8 @@ class RunStore(ABC):
                 )
                 if valid_receipt and receipt.get("exit_code") is not None:
                     rec.exit_code = int(receipt["exit_code"])
+                elif verified_exit_code is not None:
+                    rec.exit_code = int(verified_exit_code)
             elif valid_receipt:
                 try:
                     term_st = RunStatus(receipt["status"])
@@ -413,6 +430,16 @@ class RunStore(ABC):
                     if receipt.get("finished_at") is not None
                     else now
                 )
+            elif verified_exit_code is not None:
+                rc_val = int(verified_exit_code)
+                rec.exit_code = rc_val
+                rec.finished_at = now
+                if rc_val == 0:
+                    rec.status = RunStatus.SUCCEEDED
+                    rec.error = None
+                else:
+                    rec.status = RunStatus.FAILED
+                    rec.error = orphan_reason
             else:
                 rec.status = RunStatus.FAILED
                 rec.error = orphan_reason
@@ -608,6 +635,7 @@ class InMemoryRunStore(RunStore):
         activation_token: Optional[str] = None,
         expected_statuses: Collection[RunStatus] = (RunStatus.QUEUED,),
         allow_expired_takeover: bool = False,
+        execution_backend: Optional[str] = None,
     ) -> Tuple[Optional[RunRecord], bool]:
         now = self.server_time()
         ttl = max(0.1, float(owner_lease_seconds))
@@ -622,6 +650,7 @@ class InMemoryRunStore(RunStore):
                 and allow_expired_takeover
                 and current.status == RunStatus.RUNNING
                 and current.pid is None
+                and current.execution_ref is None
                 and (
                     current.owner_lease_expires_at is None
                     or float(current.owner_lease_expires_at) <= now
@@ -640,6 +669,10 @@ class InMemoryRunStore(RunStore):
             current.process_started_at = None
             current.worker_heartbeat_at = None
             current.terminal_receipt = None
+            current.execution_ref = None
+            current.termination_unverified = False
+            if execution_backend:
+                current.execution_backend = str(execution_backend)
             if current.started_at is None:
                 current.started_at = now
             current.owner_lease_expires_at = now + ttl
@@ -1110,6 +1143,7 @@ local lease_seconds = tonumber(ARGV[4]) or 30
 local activation_token = ARGV[5]
 local allowed_csv = ARGV[6] or "queued"
 local allow_expired_takeover = ARGV[7] == "1"
+local execution_backend = ARGV[8] or ""
 
 local raw = redis.call("GET", run_key)
 if not raw then
@@ -1130,8 +1164,9 @@ end
 
 if (not allowed) and allow_expired_takeover and rec.status == "running" then
     local has_pid = rec.pid ~= nil and rec.pid ~= cjson.null
+    local has_ref = rec.execution_ref ~= nil and rec.execution_ref ~= cjson.null and rec.execution_ref ~= ""
     local exp = tonumber(rec.owner_lease_expires_at)
-    if (not has_pid) and ((not exp) or exp <= now) then
+    if (not has_pid) and (not has_ref) and ((not exp) or exp <= now) then
         allowed = true
     end
 end
@@ -1154,6 +1189,11 @@ rec.process_birth_time = cjson.null
 rec.process_started_at = cjson.null
 rec.worker_heartbeat_at = cjson.null
 rec.terminal_receipt = cjson.null
+rec.execution_ref = cjson.null
+rec.termination_unverified = false
+if execution_backend ~= "" then
+    rec.execution_backend = execution_backend
+end
 if rec.started_at == nil or rec.started_at == cjson.null then
     rec.started_at = now
 end
@@ -1174,10 +1214,12 @@ end
 local run_key = KEYS[1]
 local supervisor_id = ARGV[1]
 local owner_epoch = tonumber(ARGV[2]) or 0
-local pid = tonumber(ARGV[3]) or 0
+local pid_str = ARGV[3] or ""
 local birth_time_str = ARGV[4] or ""
 local activation_token = ARGV[5] or ""
 local lease_seconds = tonumber(ARGV[6]) or 30
+local execution_backend = ARGV[7] or ""
+local execution_ref = ARGV[8] or ""
 
 local raw = redis.call("GET", run_key)
 if not raw then
@@ -1194,10 +1236,20 @@ end
 local t = redis.call("TIME")
 local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
 
-rec.pid = pid
+if pid_str ~= "" then
+    rec.pid = tonumber(pid_str)
+else
+    rec.pid = cjson.null
+end
 rec.process_started_at = now
 if birth_time_str ~= "" then
     rec.process_birth_time = tonumber(birth_time_str)
+end
+if execution_backend ~= "" then
+    rec.execution_backend = execution_backend
+end
+if execution_ref ~= "" then
+    rec.execution_ref = execution_ref
 end
 rec.owner_lease_expires_at = now + lease_seconds
 
@@ -1389,6 +1441,8 @@ local force_stopped = ARGV[3] == "1"
 local orphan_reason = ARGV[4] or "Orphaned worker process no longer running"
 local remote_grace_str = ARGV[5] or ""
 local terminal_ttl = tonumber(ARGV[6]) or 0
+local termination_unverified = ARGV[7] == "1"
+local verified_exit_code_str = ARGV[8] or ""
 
 local raw = redis.call("GET", run_key)
 if not raw then
@@ -1432,6 +1486,7 @@ if remote_grace_str ~= "" and not valid_receipt then
 end
 
 rec.owner_lease_expires_at = cjson.null
+rec.termination_unverified = (termination_unverified and (not valid_receipt))
 local final_status = "failed"
 
 if force_stopped or rec.status == "stopping" then
@@ -1444,6 +1499,8 @@ if force_stopped or rec.status == "stopping" then
     end
     if valid_receipt and receipt.exit_code ~= nil and receipt.exit_code ~= cjson.null then
         rec.exit_code = tonumber(receipt.exit_code)
+    elseif verified_exit_code_str ~= "" then
+        rec.exit_code = tonumber(verified_exit_code_str)
     end
 elseif valid_receipt then
     local st = tostring(receipt.status or "")
@@ -1469,6 +1526,19 @@ elseif valid_receipt then
         rec.finished_at = tonumber(receipt.finished_at)
     else
         rec.finished_at = now
+    end
+elseif verified_exit_code_str ~= "" then
+    local rc_val = tonumber(verified_exit_code_str) or 1
+    rec.exit_code = rc_val
+    rec.finished_at = now
+    if rc_val == 0 then
+        final_status = "succeeded"
+        rec.status = "succeeded"
+        rec.error = cjson.null
+    else
+        final_status = "failed"
+        rec.status = "failed"
+        rec.error = orphan_reason
     end
 else
     final_status = "failed"
@@ -1830,6 +1900,7 @@ class RedisRunStore(RunStore):
         activation_token: Optional[str] = None,
         expected_statuses: Collection[RunStatus] = (RunStatus.QUEUED,),
         allow_expired_takeover: bool = False,
+        execution_backend: Optional[str] = None,
     ) -> Tuple[Optional[RunRecord], bool]:
         allowed_csv = ",".join(
             st.value if isinstance(st, RunStatus) else str(st)
@@ -1850,6 +1921,7 @@ class RedisRunStore(RunStore):
                 activation_token or "",
                 allowed_csv,
                 "1" if allow_expired_takeover else "0",
+                str(execution_backend or ""),
             ],
         )
         status = _decode_str(res[0])
@@ -1865,20 +1937,24 @@ class RedisRunStore(RunStore):
         supervisor_id: str,
         owner_epoch: int,
         *,
-        pid: int,
+        pid: Optional[int],
         process_birth_time: Optional[float],
         activation_token: str,
         owner_lease_seconds: float,
+        execution_backend: Optional[str] = None,
+        execution_ref: Optional[str] = None,
     ) -> Tuple[Optional[RunRecord], bool]:
         res = self._script_confirm_activation(
             keys=[self._run_key(run_id)],
             args=[
                 supervisor_id,
                 int(owner_epoch),
-                int(pid),
+                "" if pid is None else str(int(pid)),
                 "" if process_birth_time is None else repr(float(process_birth_time)),
                 activation_token,
                 max(0.1, float(owner_lease_seconds)),
+                str(execution_backend or ""),
+                "" if execution_ref is None else str(execution_ref),
             ],
         )
         status = _decode_str(res[0])
@@ -1992,6 +2068,8 @@ class RedisRunStore(RunStore):
         force_stopped: bool = False,
         orphan_reason: str = "Orphaned worker process no longer running",
         require_remote_grace_seconds: Optional[float] = None,
+        termination_unverified: bool = False,
+        verified_exit_code: Optional[int] = None,
     ) -> Tuple[Optional[RunRecord], bool]:
         res = self._script_reconcile_expired(
             keys=[self._run_key(run_id)] + self._all_status_key_list(),
@@ -2004,6 +2082,8 @@ class RedisRunStore(RunStore):
                 if require_remote_grace_seconds is None
                 else repr(max(0.0, float(require_remote_grace_seconds))),
                 self._ttl_arg(),
+                "1" if termination_unverified else "0",
+                "" if verified_exit_code is None else str(int(verified_exit_code)),
             ],
         )
         status = _decode_str(res[0])

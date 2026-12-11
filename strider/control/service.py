@@ -7,8 +7,8 @@ import uuid
 
 from strider.control.models import RunCommand, RunRecord, RunStatus
 from strider.control.store import (
-    QuotaExceededError,
-    RunAlreadyExistsError,
+    QuotaExceededError,  # noqa: F401
+    RunAlreadyExistsError,  # noqa: F401
     RunCommandQueue,
     RunStore,
 )

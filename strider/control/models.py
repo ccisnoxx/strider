@@ -53,6 +53,9 @@ class RunRecord:
     process_birth_time: Optional[float] = None
     worker_heartbeat_at: Optional[float] = None
     terminal_receipt: Optional[Dict[str, Any]] = None
+    execution_backend: str = "local_process"
+    execution_ref: Optional[str] = None
+    termination_unverified: bool = False
 
     def to_internal_dict(self) -> Dict[str, Any]:
         """Full internal persistence representation (includes activation_token & raw parameters)."""
@@ -78,12 +81,25 @@ class RunRecord:
             "terminal_receipt": (
                 dict(self.terminal_receipt) if isinstance(self.terminal_receipt, dict) else None
             ),
+            "execution_backend": str(self.execution_backend or "local_process"),
+            "execution_ref": self.execution_ref,
+            "termination_unverified": bool(self.termination_unverified),
         }
 
     def to_public_dict(self) -> Dict[str, Any]:
-        """Safe external API representation: omits internal tokens and redacts sensitive parameters/errors."""
+        """
+        Safe end-user API representation: redacts sensitive parameters/errors and omits
+        internal tokens and runtime infrastructure metadata (PID, host, supervisor,
+        owner epoch, process birth time). Operators should use `AdminRunView`.
+        """
         safe_params = redact_value(dict(self.parameters or {}))
         safe_error = redact_text(self.error) if isinstance(self.error, str) else self.error
+        safe_receipt: Optional[Dict[str, Any]] = None
+        if isinstance(self.terminal_receipt, dict):
+            receipt_copy = dict(self.terminal_receipt)
+            # Strip internal fencing metadata from end-user public view
+            receipt_copy.pop("owner_epoch", None)
+            safe_receipt = redact_value(receipt_copy)
         return {
             "run_id": self.run_id,
             "spider_name": self.spider_name,
@@ -92,22 +108,39 @@ class RunRecord:
             "created_at": self.created_at,
             "started_at": self.started_at,
             "finished_at": self.finished_at,
-            "pid": self.pid,
             "exit_code": self.exit_code,
             "error": safe_error,
-            "supervisor_id": self.supervisor_id,
-            "host_id": self.host_id,
-            "owner_lease_expires_at": self.owner_lease_expires_at,
-            "process_started_at": self.process_started_at,
-            "owner_epoch": int(self.owner_epoch or 0),
-            "process_birth_time": self.process_birth_time,
-            "worker_heartbeat_at": self.worker_heartbeat_at,
-            "terminal_receipt": (
-                redact_value(dict(self.terminal_receipt))
-                if isinstance(self.terminal_receipt, dict)
-                else None
-            ),
+            "terminal_receipt": safe_receipt,
         }
+
+    def to_admin_dict(self) -> Dict[str, Any]:
+        """
+        Operator/admin API view: includes runtime infrastructure fields (PID, host,
+        supervisor, owner epoch, execution backend/ref, termination_unverified) while
+        still redacting secrets and never exposing `activation_token`.
+        """
+        data = self.to_public_dict()
+        data.update(
+            {
+                "pid": self.pid,
+                "host_id": self.host_id,
+                "supervisor_id": self.supervisor_id,
+                "owner_lease_expires_at": self.owner_lease_expires_at,
+                "process_started_at": self.process_started_at,
+                "owner_epoch": int(self.owner_epoch or 0),
+                "process_birth_time": self.process_birth_time,
+                "worker_heartbeat_at": self.worker_heartbeat_at,
+                "execution_backend": str(self.execution_backend or "local_process"),
+                "execution_ref": self.execution_ref,
+                "termination_unverified": bool(self.termination_unverified),
+                "terminal_receipt": (
+                    redact_value(dict(self.terminal_receipt))
+                    if isinstance(self.terminal_receipt, dict)
+                    else None
+                ),
+            }
+        )
+        return data
 
     def to_dict(self) -> Dict[str, Any]:
         """Standard dictionary view (never exposes internal activation_token)."""
@@ -138,6 +171,9 @@ class RunRecord:
             process_birth_time=data.get("process_birth_time"),
             worker_heartbeat_at=data.get("worker_heartbeat_at"),
             terminal_receipt=dict(raw_receipt) if isinstance(raw_receipt, dict) else None,
+            execution_backend=str(data.get("execution_backend") or "local_process"),
+            execution_ref=data.get("execution_ref"),
+            termination_unverified=bool(data.get("termination_unverified", False)),
         )
 
 
@@ -209,8 +245,13 @@ class CommandQueueStats:
 
 
 def PublicRunView(record: RunRecord) -> Dict[str, Any]:
-    """External/API-safe redacted view of a RunRecord (never exposes internal tokens/secrets)."""
+    """External/API-safe redacted business view of a RunRecord (omits infrastructure metadata & tokens)."""
     return record.to_public_dict()
+
+
+def AdminRunView(record: RunRecord) -> Dict[str, Any]:
+    """Operator/admin redacted view of a RunRecord including host/PID/epoch/execution metadata."""
+    return record.to_admin_dict()
 
 
 def InternalRunView(record: RunRecord) -> Dict[str, Any]:
