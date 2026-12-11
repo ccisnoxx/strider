@@ -10,7 +10,7 @@ Created on 2018-07-26 22:28:10
 
 import re
 from reprlib import recursive_repr
-from typing import List
+from typing import List, Optional, Tuple
 
 import strider.utils.tools as tools
 from strider.utils.redact import redact_value
@@ -24,6 +24,7 @@ class ItemMetaclass(type):
         attrs.setdefault("__update_key__", None)
         attrs.setdefault("__unique_key__", None)
         attrs.setdefault("__pipelines__", None)
+        attrs.setdefault("__pipeline_routes__", None)
 
         return type.__new__(cls, name, bases, attrs)
 
@@ -31,6 +32,7 @@ class ItemMetaclass(type):
 class Item(metaclass=ItemMetaclass):
     __unique_key__: List = []
     __pipelines__: List = None
+    __pipeline_routes__: Optional[Tuple[str, ...]] = None
 
     def __init__(self, **kwargs):
         self.__dict__ = kwargs
@@ -78,6 +80,7 @@ class Item(metaclass=ItemMetaclass):
                     "__update_key__",
                     "__unique_key__",
                     "__pipelines__",
+                    "__pipeline_routes__",
                     "__schema_version__",
             ):
                 if key.startswith(f"_{self.__class__.__name__}"):
@@ -145,6 +148,42 @@ class Item(metaclass=ItemMetaclass):
             self.__pipelines__ = pipelines
         else:
             self.__pipelines__ = (pipelines,)
+
+    @property
+    def pipeline_routes(self) -> Optional[Tuple[str, ...]]:
+        raw = self.__pipeline_routes__
+        if raw is None:
+            raw = self.__class__.__pipeline_routes__
+        if raw is None:
+            return None
+        if isinstance(raw, str):
+            val = raw.strip()
+            return (val,) if val else None
+        cleaned = tuple(str(r).strip() for r in raw if r is not None and str(r).strip())
+        return cleaned or None
+
+    @pipeline_routes.setter
+    def pipeline_routes(self, routes):
+        if routes is None:
+            self.__pipeline_routes__ = None
+        elif isinstance(routes, str):
+            val = routes.strip()
+            if not val:
+                raise ValueError("pipeline_routes route name must be a non-empty string")
+            self.__pipeline_routes__ = (val,)
+        elif isinstance(routes, (tuple, list)):
+            cleaned = []
+            for r in routes:
+                if not isinstance(r, str) or not r.strip():
+                    raise ValueError(
+                        f"pipeline_routes entries must be non-empty strings, got {r!r}"
+                    )
+                cleaned.append(r.strip())
+            self.__pipeline_routes__ = tuple(cleaned) if cleaned else None
+        else:
+            raise TypeError(
+                f"pipeline_routes must be str, sequence of str, or None, got {type(routes).__name__}"
+            )
 
     @property
     def fingerprint(self):

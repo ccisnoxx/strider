@@ -20,9 +20,14 @@ import json
 import re
 import threading
 import time
-from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
-from strider.core.serialization import safe_dumps
+from strider.core.schema_limits import (
+    MAX_ITEM_KEY_LENGTH,
+    MAX_PIPELINE_ID_LENGTH,
+    MAX_REQUEST_ID_LENGTH,
+    MAX_RUN_ID_LENGTH,
+)
 from strider.pipelines import BasePipeline
 from strider.queue.base import QueueBackend
 from strider.utils.log import log
@@ -47,17 +52,39 @@ class SinkExecutionContext:
     run_id: str
     request_id: str
     fencing_token: int = 0
+    deadline: Optional[float] = None
+    cancel_event: Optional[threading.Event] = None
+
+    def remaining_seconds(self) -> Optional[float]:
+        if self.deadline is None:
+            return None
+        return max(0.0, self.deadline - time.monotonic())
+
+    @property
+    def is_cancelled(self) -> bool:
+        if self.cancel_event is not None and self.cancel_event.is_set():
+            return True
+        if self.deadline is not None and time.monotonic() >= self.deadline:
+            return True
+        return False
 
 
 @contextmanager
 def sink_execution_context(
-    *, run_id: str, request_id: str, fencing_token: int = 0
+    *,
+    run_id: str,
+    request_id: str,
+    fencing_token: int = 0,
+    deadline: Optional[float] = None,
+    cancel_event: Optional[threading.Event] = None,
 ):
     prev = getattr(_EXEC_CTX, "current", None)
     _EXEC_CTX.current = SinkExecutionContext(
         run_id=run_id,
         request_id=request_id,
         fencing_token=int(fencing_token or 0),
+        deadline=deadline,
+        cancel_event=cancel_event,
     )
     try:
         yield _EXEC_CTX.current
@@ -331,6 +358,11 @@ class MysqlReceiptStore(SinkReceiptStore):
     and monotonic fencing tokens, with optional single-transaction business write helper.
     """
 
+    max_run_id_length: int = MAX_RUN_ID_LENGTH
+    max_request_id_length: int = MAX_REQUEST_ID_LENGTH
+    max_item_key_length: int = MAX_ITEM_KEY_LENGTH
+    max_pipeline_id_length: int = MAX_PIPELINE_ID_LENGTH
+
     def __init__(
         self,
         mysqldb: Any,
@@ -347,10 +379,10 @@ class MysqlReceiptStore(SinkReceiptStore):
             f"""
             CREATE TABLE IF NOT EXISTS `{self._receipt_table}` (
                 `id` BIGINT AUTO_INCREMENT PRIMARY KEY,
-                `run_id` VARCHAR(64) NOT NULL,
-                `request_id` VARCHAR(128) NOT NULL,
-                `item_key` VARCHAR(64) NOT NULL,
-                `pipeline_name` VARCHAR(255) NOT NULL,
+                `run_id` VARCHAR({self.max_run_id_length}) NOT NULL,
+                `request_id` VARCHAR({self.max_request_id_length}) NOT NULL,
+                `item_key` VARCHAR({self.max_item_key_length}) NOT NULL,
+                `pipeline_name` VARCHAR({self.max_pipeline_id_length}) NOT NULL,
                 `fencing_token` BIGINT NOT NULL DEFAULT 0,
                 `created_at` DOUBLE NOT NULL,
                 UNIQUE KEY `uniq_sink_receipt` (`run_id`, `request_id`, `item_key`, `pipeline_name`)
@@ -360,8 +392,8 @@ class MysqlReceiptStore(SinkReceiptStore):
         self._db.execute(
             f"""
             CREATE TABLE IF NOT EXISTS `{self._fence_table}` (
-                `run_id` VARCHAR(64) NOT NULL,
-                `request_id` VARCHAR(128) NOT NULL,
+                `run_id` VARCHAR({self.max_run_id_length}) NOT NULL,
+                `request_id` VARCHAR({self.max_request_id_length}) NOT NULL,
                 `fencing_token` BIGINT NOT NULL DEFAULT 0,
                 `updated_at` DOUBLE NOT NULL,
                 PRIMARY KEY (`run_id`, `request_id`)
@@ -442,6 +474,52 @@ class MysqlReceiptStore(SinkReceiptStore):
             )
         return True
 
+    @staticmethod
+    def _begin_explicit_transaction(conn: Any) -> None:
+        """
+        Explicitly enter transaction mode (`conn.begin()`) so DBUtils SteadyDB
+        sets `_transaction = True` and disables transparent reconnect / single-statement
+        retry mid-transaction (preserving fence + receipt + business DML atomicity).
+        """
+        begin_fn = getattr(conn, "begin", None)
+        if callable(begin_fn):
+            begin_fn()
+
+    @staticmethod
+    def _is_connection_broken_error(exc: Exception) -> bool:
+        if isinstance(exc, (TimeoutError, OSError)):
+            return True
+        args = getattr(exc, "args", ())
+        if args and isinstance(args[0], int) and args[0] in (2006, 2013, 2055):
+            return True
+        return False
+
+    @staticmethod
+    def _safe_rollback_after_error(conn: Any, exc: Exception) -> None:
+        # If the socket timed out or disconnected, avoid SteadyDB.rollback() triggering
+        # a blocking synchronous reconnect; force-close the raw DBAPI connection instead.
+        if MysqlReceiptStore._is_connection_broken_error(exc):
+            cur_conn = conn
+            seen: Set[int] = set()
+            while cur_conn is not None and id(cur_conn) not in seen:
+                seen.add(id(cur_conn))
+                force_close = getattr(cur_conn, "_force_close", None)
+                if callable(force_close):
+                    try:
+                        force_close()
+                    except Exception:
+                        pass
+                    return
+                nxt = getattr(cur_conn, "_con", None)
+                if nxt is None or nxt is cur_conn:
+                    break
+                cur_conn = nxt
+            return
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+
     def advance_fence(self, run_id: str, request_id: str, fencing_token: int) -> bool:
         token = int(fencing_token or 0)
         if token <= 0:
@@ -451,6 +529,7 @@ class MysqlReceiptStore(SinkReceiptStore):
         for attempt in range(max_attempts):
             conn, cursor = self._db.get_connection()
             try:
+                self._begin_explicit_transaction(conn)
                 ok = self._lock_and_advance_fence_on_cursor(
                     cursor,
                     run_id=run_id,
@@ -464,10 +543,7 @@ class MysqlReceiptStore(SinkReceiptStore):
                 conn.commit()
                 return True
             except Exception as exc:
-                try:
-                    conn.rollback()
-                except Exception:
-                    pass
+                self._safe_rollback_after_error(conn, exc)
                 if self._is_deadlock_error(exc) and attempt + 1 < max_attempts:
                     time.sleep(0.01 * (attempt + 1))
                     continue
@@ -598,6 +674,7 @@ class MysqlReceiptStore(SinkReceiptStore):
         for attempt in range(max_attempts):
             conn, cursor = self._db.get_connection()
             try:
+                self._begin_explicit_transaction(conn)
                 if token > 0:
                     if not self._lock_and_advance_fence_on_cursor(
                         cursor,
@@ -670,10 +747,7 @@ class MysqlReceiptStore(SinkReceiptStore):
                 conn.commit()
                 return "recorded", reserved_indices
             except Exception as exc:
-                try:
-                    conn.rollback()
-                except Exception:
-                    pass
+                self._safe_rollback_after_error(conn, exc)
                 if self._is_deadlock_error(exc) and attempt + 1 < max_attempts:
                     time.sleep(0.01 * (attempt + 1))
                     continue
@@ -720,6 +794,7 @@ class MysqlReceiptStore(SinkReceiptStore):
         for attempt in range(max_attempts):
             conn, cursor = self._db.get_connection()
             try:
+                self._begin_explicit_transaction(conn)
                 if token > 0:
                     if not self._lock_and_advance_fence_on_cursor(
                         cursor,
@@ -747,10 +822,7 @@ class MysqlReceiptStore(SinkReceiptStore):
                 conn.commit()
                 return "recorded"
             except Exception as exc:
-                try:
-                    conn.rollback()
-                except Exception:
-                    pass
+                self._safe_rollback_after_error(conn, exc)
                 if self._is_deadlock_error(exc) and attempt + 1 < max_attempts:
                     time.sleep(0.01 * (attempt + 1))
                     continue
@@ -784,6 +856,10 @@ class IdempotentPipelineWrapper(BasePipeline):
         self._item_key_fn = item_key_fn
         self.thread_safe = bool(getattr(inner, "thread_safe", False))
 
+    @property
+    def pipeline_id(self) -> Optional[str]:
+        return getattr(self._inner, "pipeline_id", None)
+
     def _scoped_item_key(
         self, table: str, row: Dict[str, Any], idx: int, op_tag: str
     ) -> str:
@@ -810,6 +886,10 @@ class IdempotentPipelineWrapper(BasePipeline):
         ctx = get_sink_execution_context()
         if ctx is None:
             return bool(writer(items))
+        if ctx.is_cancelled:
+            raise TimeoutError(
+                f"Sink {self._pipeline_name} execution cancelled/deadline exceeded before write"
+            )
 
         # Deduplicate duplicate item_keys within the SAME batch so two identical rows
         # never bypass is_committed() together and double-write on first execution.
@@ -887,11 +967,19 @@ class IdempotentPipelineWrapper(BasePipeline):
 
         native_hook = getattr(self._inner, "write_with_idempotency_keys", None)
         if callable(native_hook):
+            # Scope external idempotency keys by (run_id, request_id) to match direct
+            # _invoke_pipeline_chunk semantics and prevent cross-request collisions.
+            native_keys = [
+                hashlib.sha256(
+                    f"{ctx.run_id}:{ctx.request_id}:{k}".encode("utf-8")
+                ).hexdigest()[:48]
+                for k in pending_keys
+            ]
             ok = bool(
                 native_hook(
                     table,
                     pending_rows,
-                    idempotency_keys=pending_keys,
+                    idempotency_keys=native_keys,
                     execution_context=ctx,
                     operation=operation,
                     update_keys=tuple(update_keys or ()),

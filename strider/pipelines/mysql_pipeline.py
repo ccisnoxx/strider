@@ -7,6 +7,7 @@ Created on 2018-07-29 22:48:30
 @author: Boris
 @email:  boris_liu@foxmail.com
 """
+from contextlib import contextmanager
 import threading
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -18,8 +19,156 @@ from strider.pipelines.receipt import (
     SinkExecutionContext,
     SinkReceiptStore,
     TransactionalPipeline,
+    get_sink_execution_context,
 )
 from strider.utils.log import log
+
+
+def _check_sink_context_deadline(
+    ctx: Optional[SinkExecutionContext], *, label: str = "MysqlPipeline"
+) -> Optional[float]:
+    """
+    Cooperatively enforce SinkExecutionContext cancellation & remaining deadline
+    before issuing new SQL statements.
+    """
+    if ctx is None:
+        return None
+    if ctx.cancel_event is not None and ctx.cancel_event.is_set():
+        raise TimeoutError(f"{label} aborted: SinkExecutionContext cancel_event is set")
+    rem = ctx.remaining_seconds()
+    if rem is not None and rem <= 0.0:
+        raise TimeoutError(f"{label} aborted: SinkExecutionContext deadline exceeded")
+    return rem
+
+
+def _unwrap_raw_mysql_connection(conn: Any) -> Any:
+    """
+    Recursively unwrap DBUtils PooledDedicatedDBConnection -> SteadyDBConnection ->
+    pymysql.connections.Connection so socket & PyMySQL read/write timeouts can be bounded.
+    """
+    cur = conn
+    seen = set()
+    for _ in range(6):
+        if cur is None or id(cur) in seen:
+            break
+        seen.add(id(cur))
+        cand_sock = getattr(cur, "_sock", None)
+        if (
+            cand_sock is not None
+            and callable(getattr(cand_sock, "gettimeout", None))
+            and callable(getattr(cand_sock, "settimeout", None))
+        ):
+            return cur
+        nxt = getattr(cur, "_con", None)
+        if nxt is None or nxt is cur:
+            break
+        cur = nxt
+    return conn
+
+
+def _force_discard_mysql_connection(raw_conn: Any) -> None:
+    """Force-close a timed-out or desynchronized MySQL socket so PooledDB never reuses it."""
+    force_close = getattr(raw_conn, "_force_close", None)
+    if callable(force_close):
+        try:
+            force_close()
+            return
+        except Exception:
+            pass
+    close_fn = getattr(raw_conn, "close", None)
+    if callable(close_fn):
+        try:
+            close_fn()
+        except Exception:
+            pass
+
+
+@contextmanager
+def _bounded_mysql_socket_timeout(conn: Any, remaining_seconds: Optional[float]):
+    """
+    Temporarily tighten PyMySQL `_read_timeout`, `_write_timeout`, and `_sock` timeout
+    to match the remaining SinkExecutionContext deadline. Restores original values on
+    clean exit; forcibly discards the raw connection on timeout/socket errors so a
+    half-read socket is never returned to PooledDB._idle_cache.
+    """
+    if remaining_seconds is None or remaining_seconds <= 0:
+        yield
+        return
+
+    raw_conn = _unwrap_raw_mysql_connection(conn)
+    sock = getattr(raw_conn, "_sock", None)
+    has_sock = (
+        sock is not None
+        and callable(getattr(sock, "gettimeout", None))
+        and callable(getattr(sock, "settimeout", None))
+    )
+    bounded = max(0.05, float(remaining_seconds))
+
+    orig_read_timeout = None
+    orig_write_timeout = None
+    changed_read = False
+    changed_write = False
+    if hasattr(raw_conn, "_read_timeout"):
+        cur_rt = getattr(raw_conn, "_read_timeout", None)
+        if cur_rt is None or (isinstance(cur_rt, (int, float)) and cur_rt > bounded):
+            try:
+                orig_read_timeout = cur_rt
+                raw_conn._read_timeout = bounded
+                changed_read = True
+            except Exception:
+                changed_read = False
+    if hasattr(raw_conn, "_write_timeout"):
+        cur_wt = getattr(raw_conn, "_write_timeout", None)
+        if cur_wt is None or (isinstance(cur_wt, (int, float)) and cur_wt > bounded):
+            try:
+                orig_write_timeout = cur_wt
+                raw_conn._write_timeout = bounded
+                changed_write = True
+            except Exception:
+                changed_write = False
+
+    orig_timeout = None
+    changed_sock = False
+    if has_sock:
+        try:
+            orig_timeout = sock.gettimeout()
+            if orig_timeout is not None and not isinstance(orig_timeout, (int, float)):
+                orig_timeout = None
+            elif orig_timeout is None or orig_timeout > bounded:
+                sock.settimeout(bounded)
+                changed_sock = True
+        except Exception:
+            changed_sock = False
+
+    failed_io = False
+    try:
+        yield
+    except Exception as exc:
+        err_args = getattr(exc, "args", ())
+        is_mysql_io = bool(
+            err_args and isinstance(err_args[0], int) and err_args[0] in (2006, 2013, 2055)
+        )
+        if isinstance(exc, (TimeoutError, OSError)) or is_mysql_io:
+            failed_io = True
+            _force_discard_mysql_connection(raw_conn)
+        raise
+    finally:
+        if not failed_io:
+            if changed_read:
+                try:
+                    raw_conn._read_timeout = orig_read_timeout
+                except Exception:
+                    pass
+            if changed_write:
+                try:
+                    raw_conn._write_timeout = orig_write_timeout
+                except Exception:
+                    pass
+            if changed_sock:
+                try:
+                    sock.settimeout(orig_timeout)
+                except Exception:
+                    pass
 
 
 class MysqlPipeline(TransactionalPipeline):
@@ -104,11 +253,17 @@ class MysqlPipeline(TransactionalPipeline):
             raise TypeError(
                 f"MysqlPipeline.commit_with_receipts requires MysqlReceiptStore, got {type(receipt_store).__name__}"
             )
+        _check_sink_context_deadline(
+            execution_context, label="MysqlPipeline.commit_with_receipts"
+        )
 
         def _business_fn(conn: Any, cursor: Any, reserved_indices: List[int]) -> None:
             rows_to_write = [items[i] for i in reserved_indices]
             if not rows_to_write:
                 return
+            rem = _check_sink_context_deadline(
+                execution_context, label="MysqlPipeline.commit_with_receipts"
+            )
             if operation == "update":
                 sql, datas = tools.make_batch_sql(
                     table,
@@ -117,7 +272,8 @@ class MysqlPipeline(TransactionalPipeline):
                 )
             else:
                 sql, datas = tools.make_batch_sql(table, rows_to_write)
-            cursor.executemany(sql, datas)
+            with _bounded_mysql_socket_timeout(conn, rem):
+                cursor.executemany(sql, datas)
 
         try:
             status, reserved = receipt_store.execute_batch_in_transaction(
@@ -128,6 +284,8 @@ class MysqlPipeline(TransactionalPipeline):
                 fencing_token=execution_context.fencing_token,
                 business_fn=_business_fn,
             )
+        except TimeoutError:
+            raise
         except Exception as exc:
             log.error(
                 "MysqlPipeline transactional %s failed: table=%s error_type=%s error=%s",
@@ -195,6 +353,9 @@ class MysqlPipeline(TransactionalPipeline):
         """
         if not items:
             return True
+        _check_sink_context_deadline(
+            get_sink_execution_context(), label="MysqlPipeline.save_items"
+        )
         sql, datas = tools.make_batch_sql(table, items)
         try:
             add_count = self.to_db.add_batch(sql, datas)
@@ -231,6 +392,9 @@ class MysqlPipeline(TransactionalPipeline):
         """
         if not items:
             return True
+        _check_sink_context_deadline(
+            get_sink_execution_context(), label="MysqlPipeline.update_items"
+        )
         sql, datas = tools.make_batch_sql(
             table, items, update_columns=update_keys or list(items[0].keys())
         )

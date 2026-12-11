@@ -15,3 +15,38 @@ class MigrationError(ValueError):
     Raised when unsupported legacy Strider 1.x parameters or settings are passed
     to a Runtime V2 spider/adapter instead of being silently ignored.
     """
+
+
+class RequestExecutionError(SpiderRuntimeError):
+    """
+    Structured execution error preserving the exact failing Request, Parser,
+    Response, Downloader, execution stage, sync depth, and underlying cause across
+    recursive `request_sync=True` sub-requests.
+    """
+
+    def __init__(
+        self,
+        *,
+        request,
+        parser_name: str,
+        cause: Exception,
+        response=None,
+        downloader=None,
+        stage: str = "execute",
+        sync_depth: int = 0,
+        parent_request=None,
+        parent_parser_name=None,
+    ):
+        self.request = request
+        self.parser_name = str(parser_name or "")
+        self.cause = cause
+        self.response = response
+        self.downloader = downloader
+        self.stage = str(stage or "execute")
+        self.sync_depth = int(sync_depth or 0)
+        self.parent_request = parent_request
+        self.parent_parser_name = parent_parser_name
+        super().__init__(
+            f"Request execution failed at stage={self.stage} parser={self.parser_name!r} "
+            f"sync_depth={self.sync_depth}: {type(cause).__name__}: {cause}"
+        )
