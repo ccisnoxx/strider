@@ -1,0 +1,101 @@
+# Strider Release & Repository Governance Guide
+
+本文档记录 `ccisnoxx/strider` 的 CI 质量门禁、受保护分支规则、Required Status Checks 与签名 Release Tag 规范。远端 GitHub 仓库配置变更需由仓库管理员显式执行（CI 自动化与本地脚本不会擅自修改远端保护策略）。
+
+---
+
+## 1. CI 质量门禁清单（`.github/workflows/workflow.yml`）
+
+每次推送至 `master` 或发起 Pull Request 时，CI 自动执行以下 6 组独立门禁：
+
+| Job 名称 | 覆盖范围 | 失败条件 |
+|---|---|---|
+| `test` (Python 3.10–3.13) | 自动化单元测试、Queue V2、Control Plane 与全部 FI-01 至 FI-25 故障注入套件 | 任一用例失败，或核心包语句覆盖率低于 `--cov-fail-under` 基线 |
+| `mysql8-integration` | 真实 MySQL 8.0 事务型 Receipt、`MysqlTaskSource` 租约与 `MysqlBatchCoordinator` 隔离 | 任一集成用例失败 |
+| `redis-cluster-integration` | 真实 3 节点本地 Redis Cluster（`FI-25` 跨槽分区 + 单槽 Lua + Control Plane） | 任一 Cluster 集成断言失败或出现 `CROSSSLOT` |
+| `lint-and-wheel-clean-install` | Ruff 规则基线（`E9,F63,F7,F82,F401,F841`）+ wheel/sdist 隔离环境干净安装校验 | 任一 Ruff 报错，或 wheel/sdist 缺少 11 个 Lua / 模板 / LICENSE |
+| `typecheck` | `mypy` 核心 V2 协议与分布式模块类型检查（`pyproject.toml` `[tool.mypy]`） | 任一核心 V2 类型错误 |
+| `security-audit` | `pip-audit` 扫描核心运行依赖已知 CVE | 发现未缓解的高危依赖漏洞 |
+
+---
+
+## 2. 推荐 Required Status Checks（`master` 分支保护）
+
+建议在 GitHub 仓库为 `master` 分支开启保护并勾选以下必选检查：
+
+- `test (3.10)`
+- `test (3.11)`
+- `test (3.12)`
+- `test (3.13)`
+- `mysql8-integration`
+- `redis-cluster-integration`
+- `lint-and-wheel-clean-install`
+- `typecheck`
+- `security-audit`
+
+### 管理员可执行 `gh` 命令模板
+
+> 请在确认具备仓库管理员权限后手动执行，不要在自动化流程中静默运行。
+
+```bash
+# 1. 为 master 开启分支保护与 Required Status Checks
+gh api \
+  --method PUT \
+  -H "Accept: application/vnd.github+json" \
+  /repos/ccisnoxx/strider/branches/master/protection \
+  --input - <<'EOF'
+{
+  "required_status_checks": {
+    "strict": true,
+    "contexts": [
+      "test (3.10)",
+      "test (3.11)",
+      "test (3.12)",
+      "test (3.13)",
+      "mysql8-integration",
+      "redis-cluster-integration",
+      "lint-and-wheel-clean-install",
+      "typecheck",
+      "security-audit"
+    ]
+  },
+  "enforce_admins": true,
+  "required_pull_request_reviews": {
+    "required_approving_review_count": 1,
+    "dismiss_stale_reviews": true
+  },
+  "restrictions": null,
+  "allow_force_pushes": false,
+  "allow_deletions": false,
+  "required_signatures": true
+}
+EOF
+
+# 2. 验证分支保护状态
+gh api /repos/ccisnoxx/strider/branches/master/protection \
+  --jq '{required_checks: .required_status_checks.contexts, enforce_admins: .enforce_admins.enabled, signed_commits: .required_signatures.enabled}'
+```
+
+---
+
+## 3. 签名 Release Tag 与发布流程
+
+正式版本（及 pre-release 灰度版本）发布应严格满足：
+
+1. **版本一致性**：更新 `strider/VERSION` 并确保 `CHANGELOG` / Release Notes 明确标注各模块的交付语义（例如单分片 Queue 强原子、MySQL 事务型 Sink 同库幂等、普通 Sink at-least-once、完成墓碑有限窗口去重）。
+2. **本地预检**：
+   - 运行完整 CI 测试矩阵与 `ruff` / `mypy` / `pip-audit`；
+   - 执行 `python -m build --no-isolation --outdir dist .` 验证 wheel 与 sdist 隔离安装。
+3. **GPG 或 SSH 签名 Tag**：
+   ```bash
+   # 创建签名附注 Tag（请替换版本号）
+   git tag -s "v1.0.0a2" -m "Release Strider v1.0.0a2"
+   git tag -v "v1.0.0a2"
+   git push origin "v1.0.0a2"
+   ```
+4. **GitHub Release 与构件校验和**：
+   ```bash
+   shasum -a 256 dist/strider-*.whl dist/strider-*.tar.gz > dist/SHA256SUMS.txt
+   gh release create "v1.0.0a2" dist/strider-*.whl dist/strider-*.tar.gz dist/SHA256SUMS.txt \
+     --verify-tag --prerelease --generate-notes
+   ```

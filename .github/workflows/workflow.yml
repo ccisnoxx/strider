@@ -74,6 +74,9 @@ jobs:
             --cov=strider.queue \
             --cov=strider.control \
             --cov=strider.pipelines.receipt \
+            --cov=strider.pipelines.sink_router \
+            --cov=strider.dedup.redis_item_dedup \
+            --cov-fail-under=68 \
             --cov-report=term-missing \
             -v
 
@@ -128,20 +131,24 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Run ruff critical lint checks on Strider core & tests
+      - name: Run ruff lint checks on Strider core & tests
         run: |
           python -m pip install --upgrade pip "setuptools>=77.0" wheel build ruff
-          ruff check --select E9,F63,F7,F82 \
+          ruff check --select E9,F63,F7,F82,F401,F841 \
             strider/__init__.py \
             strider/commands \
+            strider/core/events.py \
             strider/core/runtime.py \
+            strider/core/schema_limits.py \
             strider/core/serialization.py \
+            strider/core/task_dispatch.py \
             strider/core/task_runtime.py \
             strider/core/legacy_adapter.py \
             strider/core/exceptions.py \
             strider/core/base_parser.py \
             strider/core/scheduler.py \
             strider/core/spiders \
+            strider/dedup/redis_item_dedup.py \
             strider/db/mysqldb.py \
             strider/db/memorydb.py \
             strider/queue \
@@ -149,6 +156,7 @@ jobs:
             strider/legacy \
             strider/pipelines/receipt.py \
             strider/pipelines/mysql_pipeline.py \
+            strider/pipelines/sink_router.py \
             strider/buffer/item_buffer.py \
             strider/buffer/request_buffer.py \
             strider/network/item.py \
@@ -165,7 +173,12 @@ jobs:
             tests/test_mysql8_integration.py \
             tests/test_review_p0_p1_fixes.py \
             tests/test_review_p2_p3_fixes.py \
-            tests/test_final_review_fixes.py
+            tests/test_final_review_fixes.py \
+            tests/test_phase1_task_source_fault_injection.py \
+            tests/test_phase1_sigkill_integration.py \
+            tests/test_phase2_sink_fault_injection.py \
+            tests/test_phase3_runtime_protocol_fault_injection.py \
+            tests/test_phase4_distributed_and_governance_fault_injection.py
 
       - name: Build wheel and sdist and verify clean-install in isolated venvs
         run: |
@@ -211,3 +224,97 @@ jobs:
           assert (pkg_dir / 'templates' / 'project_template' / 'setting.py').is_file()
           print('CLEAN_SDIST_INSTALL_OK', pkg_dir)
           ")
+
+  typecheck:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies and run mypy on core V2 modules
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[control,requests_compat]" mypy
+          mypy
+
+  security-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Audit core and control dependencies with pip-audit
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[control,requests_compat]" pip-audit
+          pip-audit --desc --skip-editable
+
+  redis-cluster-integration:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install redis-server and dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y redis-server
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[control,requests_compat]" pytest
+
+      - name: Bootstrap 3-node local Redis Cluster and run FI-25 end-to-end
+        run: |
+          set -euo pipefail
+          CLUSTER_DIR="$(mktemp -d /tmp/strider_redis_cluster.XXXXXX)"
+          cleanup() {
+            for p in 7001 7002 7003; do
+              redis-cli -p "$p" shutdown nosave >/dev/null 2>&1 || true
+            done
+            rm -rf "$CLUSTER_DIR"
+          }
+          trap cleanup EXIT
+          for p in 7001 7002 7003; do
+            mkdir -p "$CLUSTER_DIR/$p"
+            redis-server \
+              --port "$p" \
+              --bind 127.0.0.1 \
+              --cluster-enabled yes \
+              --cluster-config-file "$CLUSTER_DIR/$p/nodes.conf" \
+              --cluster-node-timeout 2000 \
+              --save "" \
+              --appendonly no \
+              --dir "$CLUSTER_DIR/$p" \
+              --daemonize yes
+          done
+          for p in 7001 7002 7003; do
+            for _ in $(seq 1 30); do
+              if redis-cli -p "$p" ping >/dev/null 2>&1; then
+                break
+              fi
+              sleep 0.1
+            done
+          done
+          redis-cli --cluster create 127.0.0.1:7001 127.0.0.1:7002 127.0.0.1:7003 --cluster-replicas 0 --cluster-yes
+          for _ in $(seq 1 50); do
+            if redis-cli -p 7001 cluster info | grep -q "cluster_state:ok"; then
+              break
+            fi
+            sleep 0.2
+          done
+          STRIDER_REDIS_CLUSTER_URL="redis://127.0.0.1:7001" \
+            pytest tests/test_phase4_distributed_and_governance_fault_injection.py -k fi25 -v
