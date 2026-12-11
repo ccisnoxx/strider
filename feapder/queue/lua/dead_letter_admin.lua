@@ -5,7 +5,7 @@
 -- ARGV:
 --   mode="replay":        [1] "replay", [2] request_id, [3] reset_attempts ("1"|"0"), [4] delay_seconds, [5] max_queue_size, [6] dead_letter_ttl_seconds
 --   mode="delete":        [1] "delete", [2] request_id
---   mode="purge_expired": [1] "purge_expired", [2] max_age_seconds, [3] limit, [4] key_prefix (optional, same hash tag)
+--   mode="purge_expired": [1] "purge_expired", [2] max_age_seconds, [3] limit
 
 if redis.replicate_commands then
     pcall(redis.replicate_commands)
@@ -38,7 +38,6 @@ end
 if mode == "purge_expired" then
     local max_age_seconds = tonumber(ARGV[2]) or 0
     local limit = tonumber(ARGV[3]) or 500
-    local key_prefix = ARGV[4] or ""
     if limit <= 0 then
         return {}
     end
@@ -50,14 +49,6 @@ if mode == "purge_expired" then
         redis.call("ZREM", dead_key, req_id)
         redis.call("HDEL", payload_key, req_id)
         redis.call("HDEL", meta_key, req_id)
-        if key_prefix ~= "" then
-            redis.call(
-                "DEL",
-                key_prefix .. ":progress:children:" .. req_id,
-                key_prefix .. ":progress:sinks:" .. req_id,
-                key_prefix .. ":progress:result:" .. req_id
-            )
-        end
     end
     return expired_ids
 end

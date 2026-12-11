@@ -37,6 +37,10 @@ class QueueFullError(QueueLimitError):
     """Raised when active queue backlog has reached configured max_queue_size."""
 
 
+class QueueDuplicateError(QueueError):
+    """Raised by enqueue_request(raise_on_duplicate=True) when request_id is already active/completed."""
+
+
 @dataclass(frozen=True)
 class QueueGovernanceConfig:
     """Production governance guardrails for Queue V2 backends."""
@@ -543,7 +547,7 @@ class QueueBackend(ABC):
         if not inserted:
             msg = f"Duplicate active request_id skipped on enqueue: {req_id!r}"
             if raise_on_duplicate:
-                raise QueueError(msg)
+                raise QueueDuplicateError(msg)
             log.warning(msg)
         return req_id
 
@@ -609,10 +613,11 @@ class LeaseRenewer:
         self._queue = queue
         self._lease = lease
         self._lease_seconds = float(lease_seconds)
-        default_interval = max(0.05, self._lease_seconds / 3.0)
+        max_interval = max(0.005, self._lease_seconds / 2.0)
+        default_interval = min(max(0.05, self._lease_seconds / 3.0), max_interval)
         if interval_seconds is not None:
             self._interval = max(
-                0.01, min(float(interval_seconds), max(0.01, self._lease_seconds / 2.0))
+                0.005, min(float(interval_seconds), max_interval)
             )
         else:
             self._interval = default_interval
@@ -623,6 +628,8 @@ class LeaseRenewer:
         self.renew_count = 0
 
     def start(self) -> "LeaseRenewer":
+        if self._thread is not None and self._thread.is_alive():
+            return self
         self._stop_event.clear()
         self._deadline = time.monotonic() + self._lease_seconds
         self._thread = threading.Thread(
@@ -648,17 +655,28 @@ class LeaseRenewer:
                 pass
 
     def _run(self) -> None:
+        in_retry_backoff = False
         while not self._stop_event.is_set():
             remaining = self._deadline - time.monotonic()
             if remaining <= 0.0:
-                self._mark_stale("deadline_elapsed")
+                if not self._stop_event.is_set():
+                    self._mark_stale("deadline_elapsed")
                 break
-            wait_s = min(self._interval, remaining)
+            if in_retry_backoff:
+                # Retry promptly within remaining lease budget instead of sleeping past deadline
+                wait_s = min(self._interval, max(0.01, remaining / 2.0))
+                if wait_s >= remaining:
+                    wait_s = max(0.001, remaining * 0.5)
+            else:
+                wait_s = min(self._interval, remaining)
             if self._stop_event.wait(wait_s):
+                break
+            if self._stop_event.is_set():
                 break
             attempt_started = time.monotonic()
             if attempt_started >= self._deadline:
-                self._mark_stale("deadline_elapsed")
+                if not self._stop_event.is_set():
+                    self._mark_stale("deadline_elapsed")
                 break
             try:
                 ok = self._queue.renew(
@@ -667,17 +685,24 @@ class LeaseRenewer:
                     lease_seconds=self._lease_seconds,
                 )
             except Exception as exc:
+                if self._stop_event.is_set():
+                    break
                 log.warning(
                     "Lease renew transient error for %s: %s",
                     self._lease.request_id,
                     redact_exception(exc),
                 )
+                in_retry_backoff = True
                 if time.monotonic() >= self._deadline:
-                    self._mark_stale("renew_error_past_deadline")
+                    if not self._stop_event.is_set():
+                        self._mark_stale("renew_error_past_deadline")
                     break
                 continue
 
+            if self._stop_event.is_set():
+                break
             if ok:
+                in_retry_backoff = False
                 self.renew_count += 1
                 self._deadline = attempt_started + self._lease_seconds
                 self._lease.lease_expires_at = time.time() + self._lease_seconds
@@ -756,8 +781,19 @@ class InMemoryLeaseQueue(QueueBackend):
 
     def has_dead_letter(self, request_id: str) -> bool:
         self._validate_identifier(request_id, "request_id")
+        now = self._clock()
         with self._lock:
-            return request_id in self._dead
+            failed_at = self._dead.get(request_id)
+            if failed_at is None:
+                return False
+            ttl = self.governance.dead_letter_ttl_seconds
+            if ttl is not None and ttl > 0 and (now - failed_at) >= ttl:
+                self._dead.pop(request_id, None)
+                self._payload.pop(request_id, None)
+                self._meta.pop(request_id, None)
+                self._clear_progress_locked(request_id)
+                return False
+            return True
 
     def _record_completed_locked(self, request_id: str, now: float) -> None:
         ttl = self.governance.completed_tombstone_ttl_seconds
@@ -1059,6 +1095,7 @@ class InMemoryLeaseQueue(QueueBackend):
         *,
         lease_token: Optional[str] = None,
     ) -> bool:
+        self._validate_identifier(child_request_id, "child_request_id")
         return self._record_progress(
             parent_request_id, "children", child_request_id, lease_token=lease_token
         )

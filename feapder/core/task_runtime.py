@@ -11,6 +11,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 import datetime
+import hashlib
 import re
 import threading
 import time
@@ -31,7 +32,7 @@ from feapder.network.item import Item
 from feapder.network.request import Request
 from feapder.pipelines import BasePipeline
 from feapder.pipelines.receipt import SinkReceiptStore
-from feapder.queue.base import QueueBackend
+from feapder.queue.base import QueueBackend, QueueDuplicateError
 from feapder.utils.log import log
 from feapder.utils.perfect_dict import PerfectDict
 from feapder.utils.redact import QueueFieldEncryptor, redact_exception, redact_text
@@ -83,6 +84,14 @@ def _format_batch_date_value(val: Any, interval_seconds: float) -> str:
         return text
 
 
+def _fetch_one_drained(cursor: Any) -> Any:
+    """Read a single row and consume trailing EOF packet on unbuffered SSCursor."""
+    row = cursor.fetchone()
+    if row is not None and hasattr(cursor, "fetchall"):
+        cursor.fetchall()
+    return row
+
+
 @dataclass(frozen=True)
 class TaskRecord:
     """Single task unit claimed from a TaskSource."""
@@ -92,6 +101,7 @@ class TaskRecord:
     parser_name: Optional[str] = None
     lease_token: str = ""
     attempt: int = 1
+    stable_key: str = ""
 
 
 @dataclass(frozen=True)
@@ -401,9 +411,13 @@ class MysqlTaskSource(TaskSource):
         if cap == 0:
             return []
         cols_sql = ", ".join(f"`{k}`" for k in self._select_keys)
+        # Escape literal `%` inside task_condition / task_order_by (e.g. `LIKE '%foo%'`)
+        # so PyMySQL parameterized `query % args` never fails on user SQL wildcards.
+        cond_sql = self._cond_and().replace("%", "%%")
+        order_sql = self._order_clause().replace("%", "%%")
         base_select = (
             f"SELECT {cols_sql} FROM `{self._task_table}` "
-            f"WHERE `{self._task_state}` = 0{self._cond_and()}{self._order_clause()} "
+            f"WHERE `{self._task_state}` = 0{cond_sql}{order_sql} "
             f"LIMIT %s"
         )
         conn, cursor = self._db.get_connection()
@@ -677,12 +691,16 @@ class RedisTaskSource(TaskSource):
             else:
                 data["id"] = tid
             pname = data.get("parser_name")
+            stable_key = (
+                f"redis:{hashlib.blake2b(member.encode('utf-8'), digest_size=12).hexdigest()}"
+            )
             records.append(
                 TaskRecord(
                     task_id=tid,
                     data=data,
                     parser_name=str(pname) if pname else None,
                     lease_token=tid,
+                    stable_key=stable_key,
                 )
             )
         return records
@@ -924,20 +942,20 @@ class MysqlBatchCoordinator(BatchCoordinator):
         lock_acquired = False
         try:
             cursor.execute("SELECT GET_LOCK(%s, %s)", (lock_name, 5))
-            lock_row = cursor.fetchone()
+            lock_row = _fetch_one_drained(cursor)
             lock_val = lock_row[0] if lock_row else None
-            if lock_val is not None and int(lock_val) != 1:
+            if lock_val is None or int(lock_val) != 1:
                 raise TimeoutError(
-                    f"MysqlBatchCoordinator timed out acquiring advisory lock {lock_name!r}"
+                    f"MysqlBatchCoordinator failed acquiring advisory lock {lock_name!r} (result={lock_val!r})"
                 )
-            lock_acquired = lock_val is not None and int(lock_val) == 1
+            lock_acquired = True
 
             cursor.execute(
                 f"SELECT `id`, `batch_date`, `is_done`, `total_count`, `done_count`, "
                 f"`fail_count`, UNIX_TIMESTAMP(`create_time`) "
                 f"FROM `{self._table}` ORDER BY `id` DESC LIMIT 1"
             )
-            latest = cursor.fetchone()
+            latest = _fetch_one_drained(cursor)
             if latest is not None:
                 bid, bdate, is_done, total_c, done_c, fail_c, created_ts = latest
                 started = float(created_ts or ts)
@@ -995,7 +1013,7 @@ class MysqlBatchCoordinator(BatchCoordinator):
             if lock_acquired:
                 try:
                     cursor.execute("SELECT RELEASE_LOCK(%s)", (lock_name,))
-                    cursor.fetchone()
+                    _fetch_one_drained(cursor)
                 except Exception:
                     pass
             self._db.close_connection(conn, cursor)
@@ -1126,7 +1144,9 @@ class TaskBatchRunner:
         self._task_tokens: Dict[str, str] = {}
         self._task_had_failure: Dict[str, Optional[str]] = {}
         self._explicitly_updated_tasks: Set[str] = set()
+        self._explicitly_batch_updated_tasks: Set[str] = set()
         self._task_id_aliases: Dict[str, str] = {}
+        self._task_failure_keys: Dict[str, str] = {}
         self._pre_enqueued_new: Set[Tuple[str, str]] = set()
         self._dispatch_failures: Dict[str, int] = {}
 
@@ -1192,11 +1212,25 @@ class TaskBatchRunner:
             pending.add(child_req_id)
             self._pre_enqueued_new.add((parent_req_id, child_req_id))
 
+    def _clear_task_tracking_locked(self, task_id: str) -> Tuple[str, bool, bool]:
+        """Pop per-attempt task tracking/explicit flags & aliases under `_track_lock`."""
+        fail_key = self._task_failure_keys.pop(task_id, task_id)
+        was_explicit = task_id in self._explicitly_updated_tasks
+        was_batch_explicit = task_id in self._explicitly_batch_updated_tasks
+        self._explicitly_updated_tasks.discard(task_id)
+        self._explicitly_batch_updated_tasks.discard(task_id)
+        for alias_k, target_v in list(self._task_id_aliases.items()):
+            if target_v == task_id:
+                self._task_id_aliases.pop(alias_k, None)
+                self._explicitly_updated_tasks.discard(alias_k)
+                self._explicitly_batch_updated_tasks.discard(alias_k)
+        return fail_key, was_explicit, was_batch_explicit
+
     def _on_child_enqueue_aborted(
         self, parent_req_id: str, child_req_id: str
     ) -> None:
-        to_ack: Optional[Tuple[str, str]] = None
-        to_nack: Optional[Tuple[str, str, str]] = None
+        to_ack: Optional[Tuple[str, str, str]] = None
+        to_nack: Optional[Tuple[str, str, str, str]] = None
         with self._track_lock:
             key = (parent_req_id, child_req_id)
             if key not in self._pre_enqueued_new:
@@ -1212,23 +1246,34 @@ class TaskBatchRunner:
                     self._task_pending_reqs.pop(task_id, None)
                     token = self._task_tokens.pop(task_id, "")
                     fail_err = self._task_had_failure.pop(task_id, None)
-                    if task_id not in self._explicitly_updated_tasks:
+                    fail_key, was_explicit, was_batch_explicit = (
+                        self._clear_task_tracking_locked(task_id)
+                    )
+                    if not was_explicit:
                         if fail_err is not None:
-                            to_nack = (task_id, token, fail_err)
-                        else:
-                            to_ack = (task_id, token)
+                            to_nack = (task_id, token, fail_err, fail_key)
+                        elif not (
+                            was_batch_explicit
+                            and isinstance(self.task_source, MysqlTaskSource)
+                        ):
+                            to_ack = (task_id, token, fail_key)
         if to_ack is not None:
-            tid, tok = to_ack
-            self._dispatch_failures.pop(tid, None)
+            tid, tok, fkey = to_ack
+            self._dispatch_failures.pop(fkey, None)
             self.task_source.ack_task(tid, lease_token=tok)
         elif to_nack is not None:
-            tid, tok, err = to_nack
-            self._dispatch_failures.pop(tid, None)
+            tid, tok, err, fkey = to_nack
+            self._dispatch_failures.pop(fkey, None)
             self.task_source.nack_task(tid, lease_token=tok, error=err, permanent=True)
 
     def _on_child_enqueued(self, parent_req_id: str, child_req_id: str) -> None:
         with self._track_lock:
-            self._pre_enqueued_new.discard((parent_req_id, child_req_id))
+            key = (parent_req_id, child_req_id)
+            if key in self._pre_enqueued_new:
+                # Child was already pre-registered in `_on_child_enqueuing` BEFORE enqueue.
+                # Never re-insert here: a fast sibling worker may have already finished it!
+                self._pre_enqueued_new.discard(key)
+                return
             task_id = self._req_to_task.get(parent_req_id)
             if task_id is None:
                 return
@@ -1240,8 +1285,8 @@ class TaskBatchRunner:
     def _on_request_finished(
         self, request_id: str, outcome: str, error: Optional[str] = None
     ) -> None:
-        to_ack: Optional[Tuple[str, str]] = None
-        to_nack: Optional[Tuple[str, str, str]] = None
+        to_ack: Optional[Tuple[str, str, str]] = None
+        to_nack: Optional[Tuple[str, str, str, str]] = None
         with self._track_lock:
             task_id = self._req_to_task.pop(request_id, None)
             if task_id is None:
@@ -1255,18 +1300,24 @@ class TaskBatchRunner:
                     self._task_pending_reqs.pop(task_id, None)
                     token = self._task_tokens.pop(task_id, "")
                     fail_err = self._task_had_failure.pop(task_id, None)
-                    if task_id not in self._explicitly_updated_tasks:
+                    fail_key, was_explicit, was_batch_explicit = (
+                        self._clear_task_tracking_locked(task_id)
+                    )
+                    if not was_explicit:
                         if fail_err is not None:
-                            to_nack = (task_id, token, fail_err)
-                        else:
-                            to_ack = (task_id, token)
+                            to_nack = (task_id, token, fail_err, fail_key)
+                        elif not (
+                            was_batch_explicit
+                            and isinstance(self.task_source, MysqlTaskSource)
+                        ):
+                            to_ack = (task_id, token, fail_key)
         if to_ack is not None:
-            tid, tok = to_ack
-            self._dispatch_failures.pop(tid, None)
+            tid, tok, fkey = to_ack
+            self._dispatch_failures.pop(fkey, None)
             self.task_source.ack_task(tid, lease_token=tok)
         elif to_nack is not None:
-            tid, tok, err = to_nack
-            self._dispatch_failures.pop(tid, None)
+            tid, tok, err, fkey = to_nack
+            self._dispatch_failures.pop(fkey, None)
             self.task_source.nack_task(tid, lease_token=tok, error=err, permanent=True)
 
     def _mark_explicit_task(self, task_id: str) -> None:
@@ -1276,11 +1327,19 @@ class TaskBatchRunner:
             self._explicitly_updated_tasks.add(tid)
             self._explicitly_updated_tasks.add(canonical)
 
+    def _mark_explicit_batch_task(self, task_id: str) -> None:
+        tid = str(task_id)
+        with self._track_lock:
+            canonical = self._task_id_aliases.get(tid, tid)
+            self._explicitly_batch_updated_tasks.add(tid)
+            self._explicitly_batch_updated_tasks.add(canonical)
+
     def _bind_parsers_v2_state(self, batch_date: Optional[str]) -> None:
         for _, parser in self.parser_registry.shared_parsers():
             parser._v2_task_source = self.task_source
             parser._v2_task_explicit_ack = self._explicitly_updated_tasks
             parser._v2_mark_explicit_task = self._mark_explicit_task
+            parser._v2_mark_explicit_batch_task = self._mark_explicit_batch_task
             if batch_date is not None:
                 parser._v2_batch_date = batch_date
 
@@ -1312,10 +1371,18 @@ class TaskBatchRunner:
             )
             return 0
 
+        fail_key = record.stable_key or record.task_id
         raw_user_id = record.data.get("id")
-        if raw_user_id is not None and str(raw_user_id) != record.task_id:
-            with self._track_lock:
-                self._task_id_aliases[str(raw_user_id)] = record.task_id
+        with self._track_lock:
+            # Clear any stale explicit-update flags from a prior re-queued attempt of this task
+            self._explicitly_updated_tasks.discard(record.task_id)
+            self._explicitly_batch_updated_tasks.discard(record.task_id)
+            self._task_failure_keys[record.task_id] = fail_key
+            if raw_user_id is not None and str(raw_user_id) != record.task_id:
+                user_id_str = str(raw_user_id)
+                self._task_id_aliases[user_id_str] = record.task_id
+                self._explicitly_updated_tasks.discard(user_id_str)
+                self._explicitly_batch_updated_tasks.discard(user_id_str)
 
         task_dict = PerfectDict(_dict=dict(record.data))
         spawned_requests: List[Tuple[str, Request]] = []
@@ -1387,14 +1454,16 @@ class TaskBatchRunner:
                 record.task_id,
                 redact_exception(exc),
             )
-            fails = self._dispatch_failures.get(record.task_id, 0) + 1
-            self._dispatch_failures[record.task_id] = fails
+            with self._track_lock:
+                self._clear_task_tracking_locked(record.task_id)
+            fails = self._dispatch_failures.get(fail_key, 0) + 1
+            self._dispatch_failures[fail_key] = fails
             permanent = (
                 fails >= self._max_dispatch_retries
                 or record.attempt >= self._max_dispatch_retries
             )
             if permanent:
-                self._dispatch_failures.pop(record.task_id, None)
+                self._dispatch_failures.pop(fail_key, None)
             self.task_source.nack_task(
                 record.task_id,
                 lease_token=record.lease_token,
@@ -1404,10 +1473,14 @@ class TaskBatchRunner:
             return 0
 
         if not spawned_requests:
-            self._dispatch_failures.pop(record.task_id, None)
+            self._dispatch_failures.pop(fail_key, None)
             with self._track_lock:
-                is_explicit = record.task_id in self._explicitly_updated_tasks
-            if not is_explicit:
+                _, is_explicit, is_batch_explicit = self._clear_task_tracking_locked(
+                    record.task_id
+                )
+            if not is_explicit and not (
+                is_batch_explicit and isinstance(self.task_source, MysqlTaskSource)
+            ):
                 self.task_source.ack_task(record.task_id, lease_token=record.lease_token)
             return 0
 
@@ -1433,20 +1506,21 @@ class TaskBatchRunner:
         unsubmitted_ids: List[str] = []
         for idx, (req_id, req) in enumerate(assigned):
             try:
-                added = self.context.queue.enqueue_request(
+                self.context.queue.enqueue_request(
                     req,
                     request_id=req_id,
                     run_id=self.context.run_id,
                     max_retries=self.config.retry.max_retries,
+                    raise_on_duplicate=True,
                 )
+            except QueueDuplicateError:
+                unsubmitted_ids.append(req_id)
+                continue
             except Exception as exc:
                 enqueue_error = exc
                 unsubmitted_ids.extend(rid for rid, _ in assigned[idx:])
                 break
-            if added:
-                enqueued += 1
-            else:
-                unsubmitted_ids.append(req_id)
+            enqueued += 1
 
         if (
             unsubmitted_ids
@@ -1470,20 +1544,26 @@ class TaskBatchRunner:
                     self._task_pending_reqs.pop(record.task_id, None)
                     self._task_tokens.pop(record.task_id, None)
                     fail_err = self._task_had_failure.pop(record.task_id, None)
-                    if record.task_id not in self._explicitly_updated_tasks:
+                    _, was_explicit, was_batch_explicit = (
+                        self._clear_task_tracking_locked(record.task_id)
+                    )
+                    if not was_explicit:
                         if fail_err is not None:
                             should_nack_err = fail_err
-                        else:
+                        elif not (
+                            was_batch_explicit
+                            and isinstance(self.task_source, MysqlTaskSource)
+                        ):
                             should_ack = True
             if should_nack_err is not None:
-                fails = self._dispatch_failures.get(record.task_id, 0) + 1
-                self._dispatch_failures[record.task_id] = fails
+                fails = self._dispatch_failures.get(fail_key, 0) + 1
+                self._dispatch_failures[fail_key] = fails
                 permanent = (
                     fails >= self._max_dispatch_retries
                     or record.attempt >= self._max_dispatch_retries
                 )
                 if permanent:
-                    self._dispatch_failures.pop(record.task_id, None)
+                    self._dispatch_failures.pop(fail_key, None)
                 self.task_source.nack_task(
                     record.task_id,
                     lease_token=record.lease_token,
@@ -1491,7 +1571,7 @@ class TaskBatchRunner:
                     permanent=permanent,
                 )
             elif should_ack:
-                self._dispatch_failures.pop(record.task_id, None)
+                self._dispatch_failures.pop(fail_key, None)
                 self.task_source.ack_task(
                     record.task_id, lease_token=record.lease_token
                 )
@@ -1532,7 +1612,9 @@ class TaskBatchRunner:
         batch_id = batch.batch_id if batch is not None else None
         with self._track_lock:
             self._explicitly_updated_tasks.clear()
+            self._explicitly_batch_updated_tasks.clear()
             self._task_id_aliases.clear()
+            self._task_failure_keys.clear()
         if batch is not None:
             self._bind_parsers_v2_state(batch.batch_date)
             if batch.is_new:
@@ -1614,18 +1696,22 @@ class TaskBatchRunner:
             self.batches_run += 1
 
     def run_blocking(self) -> None:
-        self._bind_parsers_v2_state(None)
-        self._invoke_add_task_hooks()
+        try:
+            self._bind_parsers_v2_state(None)
+            self._invoke_add_task_hooks()
 
-        if self.batch_coordinator is not None:
-            initial_batch = self.batch_coordinator.open_batch(now=self._clock())
-            if initial_batch is None and not self.config.keep_alive:
-                self.context.close()
-                return
-            if initial_batch is not None:
-                self._bind_parsers_v2_state(initial_batch.batch_date)
-        else:
-            initial_batch = None
+            if self.batch_coordinator is not None:
+                initial_batch = self.batch_coordinator.open_batch(now=self._clock())
+                if initial_batch is None and not self.config.keep_alive:
+                    self.context.close()
+                    return
+                if initial_batch is not None:
+                    self._bind_parsers_v2_state(initial_batch.batch_date)
+            else:
+                initial_batch = None
+        except BaseException:
+            self.context.close()
+            raise
 
         handle = self.executor.start_run(seed=False)
         # Wait briefly until executor workers are up (or failed during start_callback)

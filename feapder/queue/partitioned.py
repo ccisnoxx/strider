@@ -192,6 +192,7 @@ class PartitionedQueueBackend(QueueBackend):
         return instance
 
     def partition_for(self, key: str) -> int:
+        self._validate_identifier(key, "key")
         digest = hashlib.blake2b(key.encode("utf-8"), digest_size=8).digest()
         return int.from_bytes(digest, "big") % self.num_partitions
 
@@ -485,7 +486,9 @@ class PartitionedQueueBackend(QueueBackend):
         return out
 
     def get_dead_letters(self, limit: int = 100) -> List[DeadLetterEntry]:
-        cap = max(0, int(limit))
+        cap = self._validate_count(
+            limit, max_limit=self.governance.max_reap_limit, field_name="limit"
+        )
         if cap == 0:
             return []
         entries: List[DeadLetterEntry] = []
@@ -518,7 +521,7 @@ class PartitionedQueueBackend(QueueBackend):
         *,
         lease_token: Optional[str] = None,
     ) -> bool:
-        if lease_token is None:
+        if not lease_token:
             band, shard = self._resolve_shard_without_token(parent_request_id)
             if shard.record_child_enqueued(
                 parent_request_id, child_request_id, lease_token=None
@@ -541,7 +544,7 @@ class PartitionedQueueBackend(QueueBackend):
         *,
         lease_token: Optional[str] = None,
     ) -> bool:
-        if lease_token is None:
+        if not lease_token:
             band, shard = self._resolve_shard_without_token(request_id)
             if shard.record_pipeline_committed(
                 request_id, pipeline_id, lease_token=None
@@ -695,7 +698,7 @@ class PartitionedQueueBackend(QueueBackend):
         lease_token: Optional[str] = None,
         overwrite: bool = False,
     ) -> Tuple[str, Optional[str]]:
-        if lease_token is None:
+        if not lease_token:
             band, shard = self._resolve_shard_without_token(request_id)
             status, stored = shard.save_task_result(
                 request_id, result_json, lease_token=None, overwrite=overwrite
@@ -718,7 +721,7 @@ class PartitionedQueueBackend(QueueBackend):
         *,
         lease_token: Optional[str] = None,
     ) -> bool:
-        if lease_token is None:
+        if not lease_token:
             any_ok = False
             for _, shard in self._ordered_shards_for(request_id):
                 if shard.reset_task_progress(request_id, lease_token=None):
@@ -743,6 +746,8 @@ class PartitionedQueueBackend(QueueBackend):
         reset_attempts: bool = True,
         delay_seconds: float = 0.0,
     ) -> bool:
+        self._validate_identifier(request_id, "request_id")
+        validated_delay = self._validate_delay_seconds(delay_seconds)
         shards = self._ordered_shards_for(request_id)
         dead_target: Optional[Tuple[str, QueueBackend]] = None
         for band, shard in shards:
@@ -758,7 +763,7 @@ class PartitionedQueueBackend(QueueBackend):
         self._check_global_capacity()
         band, shard = dead_target
         if shard.replay_dead_letter(
-            request_id, reset_attempts=reset_attempts, delay_seconds=delay_seconds
+            request_id, reset_attempts=reset_attempts, delay_seconds=validated_delay
         ):
             self._remember_band(request_id, band)
             return True
@@ -776,8 +781,12 @@ class PartitionedQueueBackend(QueueBackend):
         *,
         limit: int = 500,
     ) -> int:
+        remaining = self._validate_count(
+            limit, max_limit=self.governance.max_reap_limit, field_name="limit"
+        )
+        if remaining <= 0:
+            return 0
         total = 0
-        remaining = max(0, int(limit))
         for shard in self._rotated_all_shards("_purge_cursor"):
             if remaining <= 0:
                 break

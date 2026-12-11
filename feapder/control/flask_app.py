@@ -121,8 +121,8 @@ def create_control_app(
                 )
             if not auth_ok:
                 # Rate-limit failed auth attempts in a dedicated per-IP bucket to deter token brute-force
-                # without starving legitimate authenticated traffic behind shared NAT/proxies.
-                if rate_limiter is not None and not is_health:
+                # (including /health when require_auth_for_health=True) without starving auth traffic.
+                if rate_limiter is not None:
                     if not rate_limiter.allow(f"unauth:{client_addr}"):
                         return jsonify({"error": "rate limit exceeded"}), 429
                 return jsonify({"error": "unauthorized"}), 401

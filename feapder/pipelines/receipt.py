@@ -369,6 +369,14 @@ class MysqlReceiptStore(SinkReceiptStore):
             """
         )
 
+    @staticmethod
+    def _fetch_one_drained(cursor: Any) -> Any:
+        """Read a single row and consume trailing EOF packet on unbuffered SSCursor."""
+        row = cursor.fetchone()
+        if row is not None and hasattr(cursor, "fetchall"):
+            cursor.fetchall()
+        return row
+
     def check_fence(self, run_id: str, request_id: str, fencing_token: int) -> bool:
         token = int(fencing_token or 0)
         if token <= 0:
@@ -379,7 +387,7 @@ class MysqlReceiptStore(SinkReceiptStore):
                 f"SELECT fencing_token FROM `{self._fence_table}` WHERE run_id=%s AND request_id=%s",
                 (run_id, request_id),
             )
-            row = cursor.fetchone()
+            row = self._fetch_one_drained(cursor)
             return True if row is None else token >= int(row[0])
         finally:
             self._db.close_connection(conn, cursor)
@@ -410,7 +418,7 @@ class MysqlReceiptStore(SinkReceiptStore):
             "WHERE run_id=%s AND request_id=%s FOR UPDATE",
             (run_id, request_id),
         )
-        row = cursor.fetchone()
+        row = self._fetch_one_drained(cursor)
         if row is None:
             cursor.execute(
                 f"INSERT IGNORE INTO `{self._fence_table}` (run_id, request_id, fencing_token, updated_at) "
@@ -422,7 +430,7 @@ class MysqlReceiptStore(SinkReceiptStore):
                 "WHERE run_id=%s AND request_id=%s FOR UPDATE",
                 (run_id, request_id),
             )
-            row = cursor.fetchone()
+            row = self._fetch_one_drained(cursor)
         current = int(row[0]) if row is not None else 0
         if token < current:
             return False
@@ -478,7 +486,7 @@ class MysqlReceiptStore(SinkReceiptStore):
                 "WHERE run_id=%s AND request_id=%s AND item_key=%s AND pipeline_name=%s LIMIT 1",
                 (run_id, request_id, item_key, pipeline_name),
             )
-            return cursor.fetchone() is not None
+            return self._fetch_one_drained(cursor) is not None
         finally:
             self._db.close_connection(conn, cursor)
 

@@ -756,7 +756,11 @@ class InMemoryCommandQueue(RunCommandQueue):
                 remaining = deadline - now
                 if remaining <= 0:
                     return None
-                wait_for = min(remaining, 0.05) if self._delayed else remaining
+                if self._delayed:
+                    next_due = min(self._delayed.values()) - now
+                    wait_for = min(remaining, max(0.005, min(0.05, next_due)))
+                else:
+                    wait_for = remaining
                 self._cond.wait(timeout=wait_for)
 
     def renew_visibility(self, command_id: str, *, receipt_token: str) -> bool:
@@ -821,6 +825,7 @@ class InMemoryCommandQueue(RunCommandQueue):
             elif delay > 0:
                 stored.status = CommandStatus.DELAYED
                 self._delayed[command_id] = now + delay
+                self._cond.notify_all()
             else:
                 stored.status = CommandStatus.PENDING
                 self._ready.append(command_id)
@@ -996,6 +1001,9 @@ local s_queued = KEYS[3]
 local s_running = KEYS[4]
 local s_stopping = KEYS[5]
 local target_status_key = KEYS[6]
+local s_succeeded = KEYS[7]
+local s_failed = KEYS[8]
+local s_stopped = KEYS[9]
 
 local run_id = ARGV[1]
 local record_json = ARGV[2]
@@ -1026,6 +1034,18 @@ end
 
 redis.call("SET", run_key, cjson.encode(rec))
 redis.call("ZADD", created_key, created_at, run_id)
+redis.call("SREM", s_queued, run_id)
+redis.call("SREM", s_running, run_id)
+redis.call("SREM", s_stopping, run_id)
+if s_succeeded and s_succeeded ~= "" then
+    redis.call("SREM", s_succeeded, run_id)
+end
+if s_failed and s_failed ~= "" then
+    redis.call("SREM", s_failed, run_id)
+end
+if s_stopped and s_stopped ~= "" then
+    redis.call("SREM", s_stopped, run_id)
+end
 redis.call("SADD", target_status_key, run_id)
 if terminal_ttl > 0 and (rec.status == "succeeded" or rec.status == "failed" or rec.status == "stopped") then
     redis.call("PEXPIRE", run_key, math.max(1, math.ceil(terminal_ttl * 1000)))
@@ -1636,6 +1656,9 @@ class RedisRunStore(RunStore):
                     self._status_keys[RunStatus.RUNNING],
                     self._status_keys[RunStatus.STOPPING],
                     self._status_keys[record.status],
+                    self._status_keys[RunStatus.SUCCEEDED],
+                    self._status_keys[RunStatus.FAILED],
+                    self._status_keys[RunStatus.STOPPED],
                 ],
                 args=[
                     record.run_id,
@@ -1689,7 +1712,9 @@ class RedisRunStore(RunStore):
                 if not raw:
                     expired_ids.append(rid)
                     continue
-                records.append(self._decode_record(raw))
+                rec = self._decode_record(raw)
+                if rec.status == status:
+                    records.append(rec)
             if expired_ids:
                 pipe = self._redis.pipeline(transaction=False)
                 pipe.srem(self._status_keys[status], *expired_ids)

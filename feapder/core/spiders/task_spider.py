@@ -108,6 +108,7 @@ class TaskSpider(TaskParser, Scheduler):
 
         if self._use_runtime_v2:
             from feapder.core.legacy_adapter import (
+                _merged_setting_dict,
                 build_runtime_config_from_spider,
                 validate_v2_migration_args,
             )
@@ -155,14 +156,6 @@ class TaskSpider(TaskParser, Scheduler):
             self._v2_run_id = kwargs.pop("run_id", None)
             self._v2_worker_group_id = kwargs.pop("worker_group_id", None)
             raw_strict_run_id = kwargs.pop("strict_run_id", None)
-            if raw_strict_run_id is not None:
-                self._v2_strict_run_id = bool(raw_strict_run_id)
-            elif self._v2_explicit_redis_key and self._v2_run_id is None:
-                # Explicit shared `redis_key` without pinned `run_id` implies multi-process
-                # sharing or restart-resume; avoid dead-lettering tasks from sibling runs.
-                self._v2_strict_run_id = False
-            else:
-                self._v2_strict_run_id = True
             self._v2_result_conflict_policy = kwargs.pop(
                 "result_conflict_policy", "dead_letter"
             )
@@ -205,6 +198,15 @@ class TaskSpider(TaskParser, Scheduler):
 
             if self._v2_task_source is None and self._task_table_type == "mysql" and not self._task_keys:
                 raise ValueError("TaskSpider(task_table_type='mysql') requires task_keys or an explicit task_source")
+
+            merged_v2 = _merged_setting_dict(self, custom_setting=self._v2_custom_setting)
+            effective_shared_queue_id = self._v2_explicit_redis_key or merged_v2["REDIS_KEY"]
+            if raw_strict_run_id is not None:
+                self._v2_strict_run_id = bool(raw_strict_run_id)
+            elif effective_shared_queue_id and self._v2_run_id is None:
+                self._v2_strict_run_id = False
+            else:
+                self._v2_strict_run_id = True
 
             preview_cfg = build_runtime_config_from_spider(
                 self,
@@ -751,11 +753,15 @@ class TaskSpider(TaskParser, Scheduler):
             if getattr(self, "_v2_stop_requested", False):
                 return
             runner = self._ensure_task_runner()
-            if callable(self._begin_callback):
-                self._begin_callback()
+            started_blocking = False
             try:
+                if callable(self._begin_callback):
+                    self._begin_callback()
+                started_blocking = True
                 runner.run_blocking()
             finally:
+                if not started_blocking:
+                    runner.context.close()
                 if callable(self._end_callback):
                     self._end_callback()
                 if self._v2_owned_task_source and self._v2_task_source is not None:
@@ -869,7 +875,13 @@ class DebugTaskSpider(TaskSpider):
         debug_settings = dict(self.__class__.__debug_custom_setting__)
         if not save_to_db:
             debug_settings["ITEM_PIPELINES"] = [CONSOLE_PIPELINE_PATH]
-        merged_custom = dict(getattr(self.__class__, "__custom_setting__", {}) or {})
+        merged_custom = {}
+        for base in reversed(self.__class__.__mro__):
+            if base is DebugTaskSpider:
+                continue
+            base_cs = base.__dict__.get("__custom_setting__")
+            if isinstance(base_cs, dict):
+                merged_custom.update(base_cs)
         merged_custom.update(debug_settings)
         self.__class__.__custom_setting__ = merged_custom
 

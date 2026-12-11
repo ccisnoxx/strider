@@ -248,7 +248,15 @@ def _get_linux_process_identity(pid: int) -> Optional[ProcessIdentity]:
     return ProcessIdentity(pid=pid, birth_time=birth_time, cmdline=cmdline)
 
 
-def _get_posix_ps_identity(pid: int) -> Optional[ProcessIdentity]:
+_ZOMBIE_OR_DEAD = object()
+
+
+def _probe_posix_ps_identity(pid: int) -> Any:
+    """
+    Query POSIX `ps` for process state, birth time, and command line.
+    Returns ProcessIdentity if live, `_ZOMBIE_OR_DEAD` if confirmed exited/zombie (Z/X),
+    or None if `ps` failed / timed out / could not inspect the process.
+    """
     env = {"LC_ALL": "C", "TZ": "UTC", "PATH": "/bin:/usr/bin:/sbin:/usr/sbin"}
     try:
         proc = subprocess.run(
@@ -275,7 +283,7 @@ def _get_posix_ps_identity(pid: int) -> Optional[ProcessIdentity]:
         return None
     state = parts[0]
     if state.startswith(("Z", "X")):
-        return None
+        return _ZOMBIE_OR_DEAD
     if len(parts) < 6:
         return ProcessIdentity(pid=pid, birth_time=None, cmdline=line)
 
@@ -288,6 +296,13 @@ def _get_posix_ps_identity(pid: int) -> Optional[ProcessIdentity]:
         birth_time = None
 
     return ProcessIdentity(pid=pid, birth_time=birth_time, cmdline=cmdline)
+
+
+def _get_posix_ps_identity(pid: int) -> Optional[ProcessIdentity]:
+    res = _probe_posix_ps_identity(pid)
+    if res is _ZOMBIE_OR_DEAD:
+        return None
+    return res
 
 
 def get_process_identity(pid: Optional[int]) -> Optional[ProcessIdentity]:
@@ -332,8 +347,10 @@ def verify_worker_process(
 
     ident = get_process_identity(pid)
     if ident is None:
-        # Distinguish genuinely exited processes from live processes whose OS identity
+        # Distinguish genuinely exited/zombie processes from live processes whose OS identity
         # could not be inspected (e.g., ps timeout or Win32 ERROR_ACCESS_DENIED).
+        if os.name == "posix" and _probe_posix_ps_identity(pid) is _ZOMBIE_OR_DEAD:
+            return False, "not_running"
         if pid_is_alive(pid):
             return False, "identity_unavailable"
         return False, "not_running"

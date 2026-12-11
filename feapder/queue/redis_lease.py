@@ -57,6 +57,24 @@ end
 return 1
 """
 
+# Strictly declared-KEYS progress cleanup after purge_expired (Redis Cluster migration safe).
+# KEYS: [1] payload_key, [2] dead_key, then 3 keys per req_id (children, sinks, result)
+# ARGV: req_id_1, req_id_2, ...
+_PURGE_DEAD_PROGRESS_LUA = """
+local payload_key = KEYS[1]
+local dead_key = KEYS[2]
+local cleaned = 0
+for i = 1, #ARGV do
+    local req_id = ARGV[i]
+    if redis.call("HEXISTS", payload_key, req_id) == 0 and (not redis.call("ZSCORE", dead_key, req_id)) then
+        local base = 2 + (i - 1) * 3
+        redis.call("DEL", KEYS[base + 1], KEYS[base + 2], KEYS[base + 3])
+        cleaned = cleaned + 1
+    end
+end
+return cleaned
+"""
+
 
 def _load_lua(name: str) -> str:
     return (_LUA_DIR / name).read_text(encoding="utf-8")
@@ -162,6 +180,9 @@ class RedisLeaseQueue(QueueBackend):
             _load_lua("dead_letter_admin.lua")
         )
         self._script_is_completed = self._redis.register_script(_IS_COMPLETED_LUA)
+        self._script_purge_dead_progress = self._redis.register_script(
+            _PURGE_DEAD_PROGRESS_LUA
+        )
 
     def _key_progress_children(self, request_id: str) -> str:
         return f"{self._prefix}:progress:children:{request_id}"
@@ -200,9 +221,9 @@ class RedisLeaseQueue(QueueBackend):
         return float(sec) + float(usec) / 1_000_000.0
 
     def verify_lease(self, request_id: str, lease_token: str) -> bool:
-        self._validate_identifier(request_id, "request_id")
         if not lease_token:
             return False
+        self._validate_identifier(request_id, "request_id")
 
         def _check():
             pipe = self._redis.pipeline(transaction=False)
@@ -235,7 +256,14 @@ class RedisLeaseQueue(QueueBackend):
 
     def has_dead_letter(self, request_id: str) -> bool:
         self._validate_identifier(request_id, "request_id")
-        return self._call_redis(self._redis.zscore, self.key_dead, request_id) is not None
+        score = self._call_redis(self._redis.zscore, self.key_dead, request_id)
+        if score is None:
+            return False
+        ttl = self._dead_letter_ttl_arg()
+        if ttl > 0 and (self._server_time() - float(score)) >= ttl:
+            self.delete_dead_letter(request_id)
+            return False
+        return True
 
     def is_completed(self, request_id: str) -> bool:
         self._validate_identifier(request_id, "request_id")
@@ -760,9 +788,27 @@ class RedisLeaseQueue(QueueBackend):
                 self.key_dead,
                 self.key_processing,
             ],
-            args=["purge_expired", ttl, validated_limit, self._prefix],
+            args=["purge_expired", ttl, validated_limit],
         )
-        return len(purged_ids) if purged_ids else 0
+        if not purged_ids:
+            return 0
+        id_strs = [_to_str(rid) for rid in purged_ids]
+        # Clean up progress keys via declared-KEYS atomic Lua checking HEXISTS/ZSCORE
+        # so re-enqueued request_ids are NEVER clobbered and Redis Cluster migration stays safe.
+        chunk_size = 50
+        for idx in range(0, len(id_strs), chunk_size):
+            batch = id_strs[idx : idx + chunk_size]
+            keys = [self.key_payload, self.key_dead]
+            for rid in batch:
+                keys.extend(
+                    (
+                        self._key_progress_children(rid),
+                        self._key_progress_sinks(rid),
+                        self._key_progress_result(rid),
+                    )
+                )
+            self._call_redis(self._script_purge_dead_progress, keys=keys, args=batch)
+        return len(id_strs)
 
     def close(self) -> None:
         if self._owns_client and self._redis is not None:

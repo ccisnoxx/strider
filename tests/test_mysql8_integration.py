@@ -202,7 +202,7 @@ def test_mysql8_task_source_skip_locked_and_batch_coordinator_end_to_end(mysql_t
             def close(self, response=None):
                 pass
 
-        class _RealMysqlBatchSpider(BatchSpider):
+        class RealMysqlBatchSpider(BatchSpider):
             __custom_setting__ = dict(ITEM_PIPELINES=[])
 
             def start_requests(self, task):
@@ -216,7 +216,7 @@ def test_mysql8_task_source_skip_locked_and_batch_coordinator_end_to_end(mysql_t
             batch_table, "mysql8_it_batch", batch_interval_days=1.0, mysql_config=mysql_test_cfg
         )
         try:
-            sp = _RealMysqlBatchSpider(
+            sp = RealMysqlBatchSpider(
                 task_table=task_table,
                 batch_record_table=batch_table,
                 batch_name="mysql8_it_batch",

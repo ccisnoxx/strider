@@ -16,7 +16,11 @@ Key invariants:
 
 from collections import deque
 from collections.abc import Iterable
-from concurrent.futures import Future, TimeoutError as FutureTimeoutError
+from concurrent.futures import (
+    Future,
+    InvalidStateError as FutureInvalidStateError,
+    TimeoutError as FutureTimeoutError,
+)
 from contextlib import nullcontext
 import copy
 from dataclasses import dataclass, field
@@ -243,16 +247,25 @@ def _compute_chunk_digest(
 def _compute_result_digest(
     child_entries: List[Dict[str, Any]],
     item_events: List[Dict[str, Any]],
+    *,
+    child_payload_digests: Optional[List[str]] = None,
 ) -> str:
     canonical = json.dumps(
         {
             "children": [
                 {
                     "child_id": c["child_id"],
-                    "payload_json": c["payload_json"],
+                    "payload_digest": (
+                        child_payload_digests[idx]
+                        if child_payload_digests is not None
+                        and idx < len(child_payload_digests)
+                        else hashlib.sha256(
+                            str(c["payload_json"]).encode("utf-8")
+                        ).hexdigest()
+                    ),
                     "priority": c["priority"],
                 }
-                for c in child_entries
+                for idx, c in enumerate(child_entries)
             ],
             "item_events": [
                 {
@@ -874,18 +887,30 @@ class _PerSinkWorker:
                 if future.cancelled() or job["abandoned"].is_set():
                     self._settle_breaker(job, "release")
                     continue
+                if not future.set_running_or_notify_cancel():
+                    self._settle_breaker(job, "release")
+                    continue
                 try:
                     ok = self._run_chunk_job(job)
                     if not future.done():
-                        future.set_result(ok)
+                        try:
+                            future.set_result(ok)
+                        except FutureInvalidStateError:
+                            pass
                 except Exception as exc:
                     self._settle_breaker(job, "release")
                     if not future.done():
-                        future.set_exception(exc)
+                        try:
+                            future.set_exception(exc)
+                        except FutureInvalidStateError:
+                            pass
                 except BaseException as exc:
                     self._settle_breaker(job, "release")
                     if not future.done():
-                        future.set_exception(exc)
+                        try:
+                            future.set_exception(exc)
+                        except FutureInvalidStateError:
+                            pass
                     raise
         finally:
             with self._cond:
@@ -896,7 +921,12 @@ class _PerSinkWorker:
             for future, job in leftovers:
                 self._settle_breaker(job, "release")
                 if not future.done():
-                    future.set_exception(RuntimeError(f"SinkWorker {self.sink_id} closed"))
+                    try:
+                        future.set_exception(
+                            RuntimeError(f"SinkWorker {self.sink_id} closed")
+                        )
+                    except FutureInvalidStateError:
+                        pass
             self._close_pipeline_once()
             if self._on_exit is not None:
                 try:
@@ -982,6 +1012,10 @@ class _PerSinkWorker:
                     raise RuntimeError(
                         f"SinkWorker {self.sink_id} closed while submitting chunk"
                     )
+                if stop_event is not None and stop_event.is_set():
+                    raise RuntimeError("Sink commit interrupted by shutdown")
+                if lease is not None and lease.is_stale:
+                    return False
                 self._pending.append((future, job))
                 enqueued = True
                 self._cond.notify()
@@ -2574,6 +2608,7 @@ class ParserWorker(threading.Thread):
                         self.context.record_stale()
                         return
 
+                    child_payload_digests: List[str] = []
                     for child_idx, child in enumerate(child_requests):
                         explicit_id = getattr(child, "request_id", None)
                         if not explicit_id or explicit_id == lease.request_id:
@@ -2586,12 +2621,24 @@ class ParserWorker(threading.Thread):
                             child.request_id = child_id
                         else:
                             child_id = explicit_id
-                        child_payload_json = serialize_request_v2(
+                        plain_child_payload = serialize_request_v2(
                             child,
                             request_id=child_id,
                             run_id=self.context.run_id,
-                            field_encryptor=self.context.field_encryptor,
+                            field_encryptor=None,
                         )
+                        child_payload_digests.append(
+                            hashlib.sha256(plain_child_payload.encode("utf-8")).hexdigest()
+                        )
+                        if self.context.field_encryptor is not None:
+                            child_payload_json = serialize_request_v2(
+                                child,
+                                request_id=child_id,
+                                run_id=self.context.run_id,
+                                field_encryptor=self.context.field_encryptor,
+                            )
+                        else:
+                            child_payload_json = plain_child_payload
                         child_entries.append(
                             {
                                 "child_id": child_id,
@@ -2607,7 +2654,11 @@ class ParserWorker(threading.Thread):
                             item_dedup=self.context.item_dedup,
                         )
                     )
-                    result_digest = _compute_result_digest(child_entries, item_events)
+                    result_digest = _compute_result_digest(
+                        child_entries,
+                        item_events,
+                        child_payload_digests=child_payload_digests,
+                    )
 
                     should_overwrite_result = False
                     if (
@@ -2924,13 +2975,17 @@ class ParserWorker(threading.Thread):
                             elif callable(res):
                                 fallback_cbs.append(res)
                         if fallback_items:
-                            self._commit_items(
+                            fb_ok = self._commit_items(
                                 fallback_items,
                                 request_id=f"{lease.request_id}:failed_hook",
                                 lease_token="",
                                 committed_pipelines=set(),
                                 lease=None,
                             )
+                            if not fb_ok:
+                                raise RuntimeError(
+                                    f"failed_request fallback item commit returned False for request_id={lease.request_id}"
+                                )
                         for cb in fallback_cbs:
                             cb()
                         self.context.record_hook_event(
@@ -3428,6 +3483,7 @@ class RuntimeExecutor:
             ]
             for worker in self._workers:
                 worker.start()
+            all_workers_exited = False
 
             self._reaper_thread = threading.Thread(
                 target=self._reaper_loop,
@@ -3476,11 +3532,12 @@ class RuntimeExecutor:
             all_workers_exited = self._join_owned_threads(timeout=join_timeout)
             with self._state_lock:
                 self._status = final_status
-        except Exception as exc:
-            self.error = exc
+        except BaseException as exc:
+            if isinstance(exc, Exception):
+                self.error = exc
             with self._state_lock:
                 graceful = self._graceful_stop
-                self._status = "failed"
+                self._status = "failed" if isinstance(exc, Exception) else "stopped"
                 self._stop_event.set()
             join_timeout = (
                 cfg.grace_period_seconds

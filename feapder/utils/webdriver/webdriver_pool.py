@@ -98,22 +98,42 @@ class IsolatedWebDriverPool:
             self.queue.put(driver)
 
     def remove(self, driver):
+        removed = False
         if self.thread_safe:
-            if self.driver:
-                self.driver.quit()
-                self.driver = None
-        else:
-            driver.quit()
-        self.driver_count -= 1
+            target = self.driver
+            if target is not None:
+                removed = True
+                try:
+                    target.quit()
+                finally:
+                    self.driver = None
+                    with self.lock:
+                        self.driver_count = max(0, self.driver_count - 1)
+        elif driver is not None:
+            removed = True
+            try:
+                driver.quit()
+            finally:
+                with self.lock:
+                    self.driver_count = max(0, self.driver_count - 1)
+        return removed
 
     def close(self):
         if self.thread_safe:
             log.info("暂不支持关闭需线程安全的driver")
 
-        while not self.queue.empty():
-            driver = self.queue.get()
-            driver.quit()
-            self.driver_count -= 1
+        while True:
+            try:
+                driver = self.queue.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                driver.quit()
+            except Exception as exc:
+                log.warning("Failed closing webdriver instance: %s", exc)
+            finally:
+                with self.lock:
+                    self.driver_count = max(0, self.driver_count - 1)
 
 
 @Singleton

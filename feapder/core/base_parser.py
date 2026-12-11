@@ -260,13 +260,13 @@ class TaskParser(BaseParser):
         """
         v2_source = self.__dict__.get("_v2_task_source")
         if v2_source is not None:
-            mark_fn = self.__dict__.get("_v2_mark_explicit_task")
-            if callable(mark_fn):
-                mark_fn(str(task_id))
+            mark_batch_fn = self.__dict__.get("_v2_mark_explicit_batch_task")
+            if callable(mark_batch_fn):
+                mark_batch_fn(str(task_id))
             else:
-                tracker = self.__dict__.get("_v2_task_explicit_ack")
-                if isinstance(tracker, set):
-                    tracker.add(str(task_id))
+                mark_fn = self.__dict__.get("_v2_mark_explicit_task")
+                if callable(mark_fn):
+                    mark_fn(str(task_id))
 
         kwargs["id"] = task_id
         kwargs[self._task_state] = state

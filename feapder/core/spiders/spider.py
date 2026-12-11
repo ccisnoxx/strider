@@ -111,14 +111,6 @@ class Spider(
             self._v2_run_id = kwargs.pop("run_id", None)
             self._v2_worker_group_id = kwargs.pop("worker_group_id", None)
             raw_strict_run_id = kwargs.pop("strict_run_id", None)
-            if raw_strict_run_id is not None:
-                self._v2_strict_run_id = bool(raw_strict_run_id)
-            elif self._v2_explicit_redis_key and self._v2_run_id is None:
-                # Explicit shared `redis_key` without pinned `run_id` implies multi-process
-                # sharing or restart-resume; avoid dead-lettering tasks from sibling runs.
-                self._v2_strict_run_id = False
-            else:
-                self._v2_strict_run_id = True
             self._v2_result_conflict_policy = kwargs.pop(
                 "result_conflict_policy", "dead_letter"
             )
@@ -155,6 +147,16 @@ class Spider(
             )
 
             merged_v2 = _merged_setting_dict(self, custom_setting=self._v2_custom_setting)
+            effective_shared_queue_id = self._v2_explicit_redis_key or merged_v2["REDIS_KEY"]
+            if raw_strict_run_id is not None:
+                self._v2_strict_run_id = bool(raw_strict_run_id)
+            elif effective_shared_queue_id and self._v2_run_id is None:
+                # Shared `redis_key` / `REDIS_KEY` without pinned `run_id` implies multi-process
+                # sharing or restart-resume; avoid dead-lettering tasks from sibling runs.
+                self._v2_strict_run_id = False
+            else:
+                self._v2_strict_run_id = True
+
             preview_cfg = build_runtime_config_from_spider(
                 self,
                 redis_key=self._v2_explicit_redis_key,
@@ -166,6 +168,7 @@ class Spider(
                 custom_setting=self._v2_custom_setting,
                 parameters=self._v2_parameters,
                 queue_governance=self._v2_queue_governance,
+                strict_run_id=self._v2_strict_run_id,
                 fail_on_start_callback_error=self._v2_fail_on_start_callback_error,
                 queue_partitions=self._v2_queue_partitions,
                 enable_priority_fairness=self._v2_enable_priority_fairness,
@@ -375,11 +378,15 @@ class Spider(
             if getattr(self, "_v2_stop_requested", False):
                 return
             adapter = self._ensure_runtime_adapter()
-            if callable(self._begin_callback):
-                self._begin_callback()
+            started_blocking = False
             try:
+                if callable(self._begin_callback):
+                    self._begin_callback()
+                started_blocking = True
                 adapter.run_blocking(seed=bool(self._auto_start_requests))
             finally:
+                if not started_blocking:
+                    adapter.context.close()
                 if callable(self._end_callback):
                     self._end_callback()
             return
@@ -455,7 +462,13 @@ class DebugSpider(Spider):
         debug_settings = dict(self.__class__.__debug_custom_setting__)
         if not save_to_db:
             debug_settings["ITEM_PIPELINES"] = [CONSOLE_PIPELINE_PATH]
-        merged_custom = dict(getattr(self.__class__, "__custom_setting__", {}) or {})
+        merged_custom = {}
+        for base in reversed(self.__class__.__mro__):
+            if base is DebugSpider:
+                continue
+            base_cs = base.__dict__.get("__custom_setting__")
+            if isinstance(base_cs, dict):
+                merged_custom.update(base_cs)
         merged_custom.update(debug_settings)
         self.__class__.__custom_setting__ = merged_custom
 

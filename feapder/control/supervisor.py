@@ -192,8 +192,13 @@ class WorkerSupervisor:
         nodes_manager = getattr(redis_client, "nodes_manager", None)
         startup_nodes = getattr(nodes_manager, "startup_nodes", None)
         if startup_nodes:
+            node_iter = (
+                startup_nodes.values()
+                if isinstance(startup_nodes, dict)
+                else startup_nodes
+            )
             nodes = []
-            for node in startup_nodes:
+            for node in node_iter:
                 host = getattr(node, "host", None)
                 port = getattr(node, "port", None)
                 if host and port:
@@ -208,6 +213,13 @@ class WorkerSupervisor:
                         val = nm_kwargs.get(key)
                         if val is not None and isinstance(val, (str, int, float, bool)):
                             cfg[key] = val
+                    nm_conn_cls = nm_kwargs.get("connection_class")
+                    if (
+                        "ssl" not in cfg
+                        and nm_conn_cls is not None
+                        and "SSL" in getattr(nm_conn_cls, "__name__", "")
+                    ):
+                        cfg["ssl"] = True
                 return cfg
 
         return None
@@ -360,8 +372,16 @@ class WorkerSupervisor:
             allow_expired_takeover=allow_expired_takeover,
         )
         if not claimed or claimed_record is None:
-            if claimed_record is not None and claimed_record.status == RunStatus.STOPPING:
-                self._try_mark_unowned_stopped(cmd.run_id)
+            if claimed_record is not None:
+                if claimed_record.status == RunStatus.STOPPING:
+                    self._try_mark_unowned_stopped(cmd.run_id)
+                elif (
+                    claimed_record.status == RunStatus.RUNNING
+                    and claimed_record.pid is None
+                ):
+                    # Winner has not yet completed activation handshake; keep command
+                    # retryable so another supervisor can take over if winner crashes pre-activation.
+                    return False
             return True
 
         owner_epoch = claimed_record.owner_epoch
@@ -434,124 +454,137 @@ class WorkerSupervisor:
             return True
 
         # Phase 1: send bootstrap line over stdin (keep stdin open until ACTIVATE)
+        registered = False
         try:
-            assert proc.stdin is not None
-            proc.stdin.write(bootstrap_line)
-            proc.stdin.flush()
-        except OSError as exc:
-            redacted_exc = redact_exception(exc)
-            log.error(
-                "Failed to deliver worker bootstrap for run_id=%s: %s",
-                claimed_record.run_id,
-                redacted_exc,
+            try:
+                assert proc.stdin is not None
+                proc.stdin.write(bootstrap_line)
+                proc.stdin.flush()
+            except OSError as exc:
+                redacted_exc = redact_exception(exc)
+                log.error(
+                    "Failed to deliver worker bootstrap for run_id=%s: %s",
+                    claimed_record.run_id,
+                    redacted_exc,
+                )
+                try:
+                    if proc.stdin is not None:
+                        proc.stdin.close()
+                except Exception:
+                    pass
+                self._terminate_process(proc, claimed_record.run_id)
+                self._cleanup_temp_dir(temp_dir)
+                self.store.release_owner(
+                    claimed_record.run_id,
+                    self.supervisor_id,
+                    owner_epoch,
+                    final_status=RunStatus.FAILED,
+                    error=f"Worker bootstrap failed: {redacted_exc}",
+                )
+                return True
+
+            # Phase 2: wait for Worker to register its PID + OS process birth time
+            ready_data = self._wait_for_worker_ready(
+                proc,
+                ready_file,
+                expected_run_id=claimed_record.run_id,
+                expected_token=activation_token,
+                expected_epoch=owner_epoch,
             )
             try:
-                if proc.stdin is not None:
-                    proc.stdin.close()
-            except Exception:
+                if os.path.exists(ready_file):
+                    os.remove(ready_file)
+            except OSError:
                 pass
-            self._terminate_process(proc, claimed_record.run_id)
-            self._cleanup_temp_dir(temp_dir)
-            self.store.release_owner(
+
+            if ready_data is None:
+                rc = proc.poll()
+                try:
+                    if proc.stdin is not None:
+                        proc.stdin.close()
+                except Exception:
+                    pass
+                self._terminate_process(proc, claimed_record.run_id)
+                self._cleanup_temp_dir(temp_dir)
+                self.store.release_owner(
+                    claimed_record.run_id,
+                    self.supervisor_id,
+                    owner_epoch,
+                    final_status=RunStatus.FAILED,
+                    exit_code=rc,
+                    error="Worker failed activation handshake before execution",
+                )
+                return True
+
+            birth_time = ready_data.get("birth_time")
+            if birth_time is None:
+                birth_time = get_process_birth_time(proc.pid)
+
+            # Phase 3: atomically persist (pid, OS birth_time, activation_token) under owner_epoch
+            updated, confirmed = self.store.confirm_worker_activation(
                 claimed_record.run_id,
                 self.supervisor_id,
                 owner_epoch,
-                final_status=RunStatus.FAILED,
-                error=f"Worker bootstrap failed: {redacted_exc}",
+                pid=proc.pid,
+                process_birth_time=birth_time,
+                activation_token=activation_token,
+                owner_lease_seconds=self.owner_lease_seconds,
             )
-            return True
+            if not confirmed or updated is None:
+                log.warning(
+                    "Supervisor %s lost ownership before activating run_id=%s (epoch=%s); aborting child",
+                    self.supervisor_id,
+                    claimed_record.run_id,
+                    owner_epoch,
+                )
+                try:
+                    if proc.stdin is not None:
+                        proc.stdin.close()
+                except Exception:
+                    pass
+                self._terminate_process(proc, claimed_record.run_id)
+                self._cleanup_temp_dir(temp_dir)
+                return True
 
-        # Phase 2: wait for Worker to register its PID + OS process birth time
-        ready_data = self._wait_for_worker_ready(
-            proc,
-            ready_file,
-            expected_run_id=claimed_record.run_id,
-            expected_token=activation_token,
-            expected_epoch=owner_epoch,
-        )
-        try:
-            if os.path.exists(ready_file):
-                os.remove(ready_file)
-        except OSError:
-            pass
+            if updated.status == RunStatus.STOPPING or self._stop_event.is_set():
+                # Run or supervisor was stopped while completing handshake -> abort BEFORE sending ACTIVATE
+                # so Worker exits cleanly without ever launching the Spider!
+                try:
+                    if proc.stdin is not None:
+                        proc.stdin.close()
+                except Exception:
+                    pass
+                self._terminate_process(proc, claimed_record.run_id)
+                self._cleanup_temp_dir(temp_dir)
+                self.store.release_owner(
+                    claimed_record.run_id,
+                    self.supervisor_id,
+                    owner_epoch,
+                    final_status=RunStatus.STOPPED,
+                )
+                return True
 
-        if ready_data is None:
-            rc = proc.poll()
-            try:
-                if proc.stdin is not None:
-                    proc.stdin.close()
-            except Exception:
-                pass
-            self._terminate_process(proc, claimed_record.run_id)
-            self._cleanup_temp_dir(temp_dir)
-            self.store.release_owner(
-                claimed_record.run_id,
-                self.supervisor_id,
-                owner_epoch,
-                final_status=RunStatus.FAILED,
-                exit_code=rc,
-                error="Worker failed activation handshake before execution",
-            )
-            return True
-
-        birth_time = ready_data.get("birth_time")
-        if birth_time is None:
-            birth_time = get_process_birth_time(proc.pid)
-
-        # Phase 3: atomically persist (pid, OS birth_time, activation_token) under owner_epoch
-        updated, confirmed = self.store.confirm_worker_activation(
-            claimed_record.run_id,
-            self.supervisor_id,
-            owner_epoch,
-            pid=proc.pid,
-            process_birth_time=birth_time,
-            activation_token=activation_token,
-            owner_lease_seconds=self.owner_lease_seconds,
-        )
-        if not confirmed or updated is None:
-            log.warning(
-                "Supervisor %s lost ownership before activating run_id=%s (epoch=%s); aborting child",
-                self.supervisor_id,
-                claimed_record.run_id,
-                owner_epoch,
-            )
-            try:
-                if proc.stdin is not None:
-                    proc.stdin.close()
-            except Exception:
-                pass
-            self._terminate_process(proc, claimed_record.run_id)
-            self._cleanup_temp_dir(temp_dir)
-            return True
-
-        if updated.status == RunStatus.STOPPING or self._stop_event.is_set():
-            # Run or supervisor was stopped while completing handshake -> abort BEFORE sending ACTIVATE
-            # so Worker exits cleanly without ever launching the Spider!
-            try:
-                if proc.stdin is not None:
-                    proc.stdin.close()
-            except Exception:
-                pass
-            self._terminate_process(proc, claimed_record.run_id)
-            self._cleanup_temp_dir(temp_dir)
-            self.store.release_owner(
-                claimed_record.run_id,
-                self.supervisor_id,
-                owner_epoch,
-                final_status=RunStatus.STOPPED,
-            )
-            return True
-
-        with self._lock:
-            self._processes[claimed_record.run_id] = proc
-            self._process_meta[claimed_record.run_id] = {
-                "owner_epoch": owner_epoch,
-                "birth_time": birth_time,
-                "activation_token": activation_token,
-                "receipt_file": receipt_file,
-                "temp_dir": temp_dir,
-            }
-            self._stop_requested[claimed_record.run_id] = False
+            with self._lock:
+                self._processes[claimed_record.run_id] = proc
+                self._process_meta[claimed_record.run_id] = {
+                    "owner_epoch": owner_epoch,
+                    "birth_time": birth_time,
+                    "activation_token": activation_token,
+                    "receipt_file": receipt_file,
+                    "temp_dir": temp_dir,
+                }
+                self._stop_requested[claimed_record.run_id] = False
+                registered = True
+        except BaseException:
+            if not registered:
+                try:
+                    if proc.stdin is not None:
+                        proc.stdin.close()
+                except Exception:
+                    pass
+                self._terminate_process(proc, claimed_record.run_id)
+                self._cleanup_temp_dir(temp_dir)
+            raise
 
         # Phase 4: send ACTIVATE so Worker begins executing Spider ONLY after ownership is persisted
         activate_line = (
@@ -844,47 +877,59 @@ class WorkerSupervisor:
         should_renew = (now_mono - self._last_lease_renew) >= max(
             0.5, self.owner_lease_seconds / 3.0
         )
-        if should_renew:
-            self._last_lease_renew = now_mono
 
         to_stop = []
         fenced_out = []
+        all_renew_ok = True
         for run_id, meta in owned_items:
             owner_epoch = int(meta.get("owner_epoch", 0) or 0)
-            if should_renew:
-                rec, renewed = self.store.renew_owner(
-                    run_id,
+            try:
+                if should_renew:
+                    rec, renewed = self.store.renew_owner(
+                        run_id,
+                        self.supervisor_id,
+                        owner_epoch,
+                        self.owner_lease_seconds,
+                    )
+                    if rec is None:
+                        fenced_out.append(run_id)
+                        continue
+                    if (
+                        rec.status.is_terminal
+                        or rec.supervisor_id != self.supervisor_id
+                        or int(rec.owner_epoch or 0) != owner_epoch
+                    ):
+                        # Externally finalized or superseded by a newer epoch -> kill local worker
+                        fenced_out.append(run_id)
+                    elif rec.status == RunStatus.STOPPING:
+                        to_stop.append(run_id)
+                    elif not renewed:
+                        fenced_out.append(run_id)
+                else:
+                    rec = self.store.get(run_id)
+                    if rec is None:
+                        fenced_out.append(run_id)
+                        continue
+                    if (
+                        rec.status.is_terminal
+                        or rec.supervisor_id != self.supervisor_id
+                        or int(rec.owner_epoch or 0) != owner_epoch
+                    ):
+                        fenced_out.append(run_id)
+                    elif rec.status == RunStatus.STOPPING:
+                        to_stop.append(run_id)
+            except Exception as exc:
+                if should_renew:
+                    all_renew_ok = False
+                log.warning(
+                    "Supervisor %s poll/renew transient error for run_id=%s: %s",
                     self.supervisor_id,
-                    owner_epoch,
-                    self.owner_lease_seconds,
+                    run_id,
+                    redact_exception(exc),
                 )
-                if rec is None:
-                    fenced_out.append(run_id)
-                    continue
-                if (
-                    rec.status.is_terminal
-                    or rec.supervisor_id != self.supervisor_id
-                    or int(rec.owner_epoch or 0) != owner_epoch
-                ):
-                    # Externally finalized or superseded by a newer epoch -> kill local worker
-                    fenced_out.append(run_id)
-                elif rec.status == RunStatus.STOPPING:
-                    to_stop.append(run_id)
-                elif not renewed:
-                    fenced_out.append(run_id)
-            else:
-                rec = self.store.get(run_id)
-                if rec is None:
-                    fenced_out.append(run_id)
-                    continue
-                if (
-                    rec.status.is_terminal
-                    or rec.supervisor_id != self.supervisor_id
-                    or int(rec.owner_epoch or 0) != owner_epoch
-                ):
-                    fenced_out.append(run_id)
-                elif rec.status == RunStatus.STOPPING:
-                    to_stop.append(run_id)
+
+        if should_renew and all_renew_ok:
+            self._last_lease_renew = now_mono
 
         for run_id in to_stop:
             self._handle_stop(RunCommand(run_id=run_id, action="stop"))

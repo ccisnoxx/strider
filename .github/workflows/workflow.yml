@@ -132,11 +132,17 @@ jobs:
         run: |
           python -m pip install ruff build wheel setuptools
           ruff check --select E9,F63,F7,F82 \
+            feapder/__init__.py \
             feapder/core/runtime.py \
             feapder/core/serialization.py \
             feapder/core/task_runtime.py \
             feapder/core/legacy_adapter.py \
             feapder/core/exceptions.py \
+            feapder/core/base_parser.py \
+            feapder/core/scheduler.py \
+            feapder/core/spiders \
+            feapder/db/mysqldb.py \
+            feapder/db/memorydb.py \
             feapder/queue \
             feapder/control \
             feapder/legacy \
@@ -155,7 +161,8 @@ jobs:
             tests/test_phase4_unified_kernel.py \
             tests/test_mysql8_integration.py \
             tests/test_review_p0_p1_fixes.py \
-            tests/test_review_p2_p3_fixes.py
+            tests/test_review_p2_p3_fixes.py \
+            tests/test_final_review_fixes.py
 
       - name: Build wheel and verify clean-install in isolated venv
         run: |
