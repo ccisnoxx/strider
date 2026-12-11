@@ -626,7 +626,10 @@ def test_b3_runtime_executor_full_legacy_contracts():
         spider_name="full_contract_test",
         thread_count=1,
         retry=RetryConfig(max_retries=2, retry_delay_seconds=0.0, lease_seconds=10.0),
-        pipeline=PipelineConfig(enable_item_dedup=True),
+        pipeline=PipelineConfig(
+            enable_item_dedup=True, allow_legacy_item_pipelines=True
+        ),
+        allow_non_durable_callbacks=True,
     )
     ctx = RuntimeContext(
         cfg,
@@ -733,6 +736,7 @@ def test_b3_legacy_spider_adapter_and_unified_air_spider_and_spider_v2(local_red
         def start_requests(self):
             yield Request("https://example.com/dist/1", callback="parse_detail")
 
+        @callback_decorator
         def parse_detail(self, request, response):
             yield _SimpleItem(request.url)
 
@@ -834,7 +838,11 @@ def test_b3_review_fencing_stale_classification_save_vs_update_and_item_pipeline
     # Pre-advance fence to token=10 so worker claim with fencing_token=1 is stale!
     shared_receipts.advance_fence("run_fence", "req_fenced_1", 10)
     ctx = RuntimeContext(
-        RuntimeConfig(spider_name="fence_test", thread_count=1),
+        RuntimeConfig(
+            spider_name="fence_test",
+            thread_count=1,
+            pipeline=PipelineConfig(allow_legacy_item_pipelines=True),
+        ),
         queue=InMemoryLeaseQueue(),
         parser_registry=ParserRegistry([_FencedParser()]),
         pipelines=[],

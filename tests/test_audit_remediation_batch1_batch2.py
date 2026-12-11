@@ -21,7 +21,6 @@ Covers:
 import ast
 import collections
 import json
-import os
 from pathlib import Path
 import shutil
 import socket
@@ -42,7 +41,6 @@ from strider.buffer.request_buffer import AirSpiderRequestBuffer, RequestBuffer
 from strider.control import (
     InMemoryCommandQueue,
     InMemoryRunStore,
-    QuotaExceededError,
     RedisCommandQueue,
     RedisRunStore,
     RunCommand,

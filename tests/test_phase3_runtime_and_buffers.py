@@ -120,9 +120,9 @@ def test_p3_per_sink_isolation_deadline_circuit_breaker_and_deferred_queue_close
     class _RoutingItem(Item):
         __table_name__ = "events"
 
-        def __init__(self, tag, pipe):
+        def __init__(self, tag, route_name):
             self.tag = tag
-            self.pipelines = [pipe]
+            self.pipeline_routes = route_name
 
     cfg = RuntimeConfig(
         spider_name="per_sink_test",
@@ -134,7 +134,12 @@ def test_p3_per_sink_isolation_deadline_circuit_breaker_and_deferred_queue_close
             sink_close_timeout_seconds=0.1,
         ),
     )
-    ctx = RuntimeContext(cfg, queue=queue, pipelines=[])
+    ctx = RuntimeContext(
+        cfg,
+        queue=queue,
+        pipelines=[],
+        pipeline_routes={"sink_a": [sink_a], "sink_b": [sink_b]},
+    )
 
     # Worker 1 starts committing to hung Sink A (will time out after 0.15s)
     err_holder = []
@@ -142,7 +147,7 @@ def test_p3_per_sink_isolation_deadline_circuit_breaker_and_deferred_queue_close
     def _commit_a(req_id):
         try:
             ctx.commit_items(
-                [_RoutingItem(req_id, sink_a)],
+                [_RoutingItem(req_id, "sink_a")],
                 request_id=req_id,
                 lease_token="",
                 committed_pipelines=set(),
@@ -157,7 +162,7 @@ def test_p3_per_sink_isolation_deadline_circuit_breaker_and_deferred_queue_close
     # While Sink A is hung, Sink B MUST commit immediately without blocking!
     t_b0 = time.monotonic()
     ok_b = ctx.commit_items(
-        [_RoutingItem("b1", sink_b)],
+        [_RoutingItem("b1", "sink_b")],
         request_id="req_b1",
         lease_token="",
         committed_pipelines=set(),
@@ -175,7 +180,7 @@ def test_p3_per_sink_isolation_deadline_circuit_breaker_and_deferred_queue_close
     # Second timeout on Sink A trips circuit breaker OPEN (threshold=2)
     with pytest.raises(SinkTimeoutError):
         ctx.commit_items(
-            [_RoutingItem("req_a2", sink_a)],
+            [_RoutingItem("req_a2", "sink_a")],
             request_id="req_a2",
             lease_token="",
             committed_pipelines=set(),
@@ -188,7 +193,7 @@ def test_p3_per_sink_isolation_deadline_circuit_breaker_and_deferred_queue_close
     t_open = time.monotonic()
     with pytest.raises(SinkCircuitOpenError):
         ctx.commit_items(
-            [_RoutingItem("req_a3", sink_a)],
+            [_RoutingItem("req_a3", "sink_a")],
             request_id="req_a3",
             lease_token="",
             committed_pipelines=set(),
@@ -588,6 +593,7 @@ def test_p3_parser_registry_defaults_to_strict_and_hook_events_recorded():
             spider_name="hook_events_test",
             thread_count=1,
             retry=RetryConfig(max_retries=0, retry_delay_seconds=0.0),
+            allow_non_durable_callbacks=True,
         ),
         queue=InMemoryLeaseQueue(),
         parser_registry=reg,

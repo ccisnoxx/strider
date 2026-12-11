@@ -51,7 +51,6 @@ from strider.pipelines import BasePipeline
 from strider.pipelines.mysql_pipeline import MysqlPipeline
 from strider.pipelines.receipt import (
     IdempotentPipelineWrapper,
-    InMemoryReceiptStore,
     MysqlReceiptStore,
     StaleFencingTokenError,
     sink_execution_context,
@@ -195,14 +194,14 @@ def test_p0_item_level_pipeline_routing_and_update_keys():
             item_a.pipelines = None
             yield item_a
 
-            # Same table "orders": item_b routes to audit_pipe ONLY
+            # Same table "orders": item_b routes to audit_pipe ONLY via static pipeline_routes
             item_b = _OrderV1(order_id="B1", amount=20)
-            item_b.pipelines = [audit_pipe]
+            item_b.pipeline_routes = "audit"
             yield item_b
 
-            # Same table "orders": item_c routes to metrics_pipe ONLY (must NOT be ignored!)
+            # Same table "orders": item_c routes to metrics_pipe ONLY via static pipeline_routes
             item_c = _OrderV1(order_id="C1", amount=30)
-            item_c.pipelines = [metrics_pipe]
+            item_c.pipeline_routes = "metrics"
             yield item_c
 
             # Same table "orders": schema_version=2 separates bucket from v1
@@ -224,6 +223,7 @@ def test_p0_item_level_pipeline_routing_and_update_keys():
         queue=InMemoryLeaseQueue(),
         parser_registry=ParserRegistry([_RoutingParser()]),
         pipelines=[_DefaultPipe()],
+        pipeline_routes={"audit": [audit_pipe], "metrics": [metrics_pipe]},
         downloader_factory=lambda use_session: _StubDownloader(),
     )
     RuntimeExecutor(ctx).run_blocking(seed=True)

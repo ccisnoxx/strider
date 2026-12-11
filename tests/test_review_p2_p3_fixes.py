@@ -51,7 +51,6 @@ from strider.control.store import (
 from strider.control.supervisor import WorkerSupervisor
 from strider.core.base_parser import BaseParser
 from strider.core.runtime import (
-    RetryConfig,
     RuntimeConfig,
     RuntimeContext,
     RuntimeExecutor,
@@ -73,7 +72,6 @@ from strider.pipelines.mysql_pipeline import MysqlPipeline
 from strider.pipelines.receipt import MysqlReceiptStore
 from strider.queue.base import (
     InMemoryLeaseQueue,
-    Lease,
     LeaseRenewer,
     QueueGovernanceConfig,
 )
@@ -227,7 +225,7 @@ def test_p2_p3_queue_atomic_is_completed_purge_renewer_and_partitioned(local_red
     )
     # Normal-band request (priority=300); clear hints to simulate cold worker
     assert pq.enqueue("req_norm", payload, priority=300) is True
-    pq._req_band_hints.clear()
+    pq.coordinator._routes.clear()
     assert pq.record_pipeline_committed("req_norm", "p_norm", lease_token=None) is True
     status, _ = pq.save_task_result("req_norm", '{"ok":true}', lease_token=None)
     assert status == "saved"
@@ -236,7 +234,7 @@ def test_p2_p3_queue_atomic_is_completed_purge_renewer_and_partitioned(local_red
     assert pq._partitions[p_idx]["high"].get_task_result("req_norm") is None
     assert pq._partitions[p_idx]["normal"].get_task_result("req_norm") == '{"ok":true}'
     # reset_task_progress without token clears normal band even when high band is empty
-    pq._req_band_hints.clear()
+    pq.coordinator._routes.clear()
     assert pq.reset_task_progress("req_norm", lease_token=None) is True
     assert pq._partitions[p_idx]["normal"].get_task_result("req_norm") is None
     assert pq._partitions[p_idx]["normal"].get_task_progress("req_norm")["pipelines"] == []
@@ -680,17 +678,21 @@ def test_p2_p3_task_runtime_spiders_debug_isolation_v2_kwargs_and_request_buffer
     assert mem_src.nack_task("t1", lease_token=old_tok, permanent=True) is False
     assert mem_src.get_state("t1") == 0
 
-    # 2. RedisTaskSource isolates single corrupt member in batch & resolves user id alias on ack
+    # 2. RedisTaskSource isolates single corrupt member in batch & requires lease_token fencing on ack
     rsrc = RedisTaskSource("p2_redis_tasks", redis_client=client)
     client.zadd(rsrc._zset_key, {"{not valid json or literal!!!": 0.0})
     rsrc.add_tasks([{"id": "biz_42", "url": "https://example.com/42"}], score=1.0)
     recs = rsrc.claim_tasks(limit=5)
     assert len(recs) == 1
+    assert recs[0].task_id == "biz_42"
     assert recs[0].data["id"] == "biz_42"
     assert rsrc.task_counts()["failed"] == 1  # corrupt member dead-lettered cleanly
-    # Explicit ack using user's task["id"] ("biz_42") cleans the underlying Redis proc entry!
-    assert rsrc.ack_task("biz_42") is True
+    # Unguarded ack without lease_token is rejected; valid lease_token succeeds!
+    assert rsrc.ack_task("biz_42") is False
+    assert rsrc.ack_task("biz_42", lease_token="wrong_token") is False
+    assert rsrc.ack_task("biz_42", lease_token=recs[0].lease_token) is True
     assert rsrc.task_counts()["doing"] == 0
+    assert rsrc.task_counts()["succeeded"] == 1
 
     # 3. TaskSpider.add_parser() & BatchSpider.add_parser() run custom __init__ without opening MysqlDB
     class _CustomTaskParser(TaskParser):

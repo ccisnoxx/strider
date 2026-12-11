@@ -7,7 +7,6 @@ Control Plane/Process Safety, and TaskRuntime/Spiders/Buffers.
 
 import ast
 import importlib
-import inspect
 from pathlib import Path
 import shutil
 import socket
@@ -41,7 +40,6 @@ from strider import (
 from strider.control.models import RunCommand, RunRecord, RunStatus
 from strider.control.process_identity import (
     _get_linux_process_identity,
-    verify_worker_process,
 )
 from strider.control.store import (
     InMemoryCommandQueue,
@@ -57,7 +55,6 @@ from strider.core.runtime import (
     RuntimeConfig,
     RuntimeContext,
     RuntimeExecutor,
-    SinkCircuitOpenError,
 )
 from strider.core.serialization import (
     ParserRegistry,
@@ -73,7 +70,6 @@ from strider.pipelines.receipt import (
 )
 from strider.queue.base import (
     InMemoryLeaseQueue,
-    Lease,
     QueueConnectionError,
     QueueGovernanceConfig,
 )
@@ -200,9 +196,8 @@ def test_p0_circuit_breaker_half_open_probe_released_on_stale_and_stop():
             )
         assert ctx.sink_health()[0]["state"] == "open"
 
-        # 1. Wait recovery -> HALF_OPEN probe aborts because lease.is_stale=True
+        # 1. Wait recovery -> HALF_OPEN probe aborts on stale fence / stop_event
         time.sleep(0.1)
-        stale_lease = Lease("r2", "w", "tok", "att", 1, time.time() + 10, 300, "{}", is_stale=True)
         # Note: _SinkRouter skips chunk before execute_chunk if lease.is_stale, so simulate
         # StaleFencingTokenError AND stop_event inside HALF_OPEN probe!
         mode["action"] = "stale_fence"
@@ -578,7 +573,14 @@ def test_p1_custom_sink_affinity_parser_open_nack_fp_policy_and_playwright_pool(
             self.v = v
             self.pipelines = pipes
 
-    ctx = RuntimeContext(RuntimeConfig(spider_name="aff_test"), queue=InMemoryLeaseQueue(), pipelines=[])
+    ctx = RuntimeContext(
+        RuntimeConfig(
+            spider_name="aff_test",
+            pipeline=PipelineConfig(allow_legacy_item_pipelines=True),
+        ),
+        queue=InMemoryLeaseQueue(),
+        pipelines=[],
+    )
     try:
         assert ctx.commit_items([_RoutedItem(1, [shared_custom])], request_id="r1", lease_token="", committed_pipelines=set()) is True
         assert ctx.commit_items([_RoutedItem(2, [other_custom, shared_custom])], request_id="r2", lease_token="", committed_pipelines=set()) is True
@@ -783,7 +785,7 @@ def test_p1_redis_run_store_parameters_fidelity_cluster_time_and_process_safety(
     # identity_unavailable defers termination instead of falsely returning True (exited)
     sup = WorkerSupervisor(InMemoryRunStore(), InMemoryCommandQueue(), {}, supervisor_id="s1")
     monkeypatch.setattr(
-        "strider.control.supervisor.verify_worker_process",
+        "strider.control.execution.verify_worker_process",
         lambda *a, **kw: (False, "identity_unavailable"),
     )
     assert sup._terminate_orphaned_pid(55555, "run_x", expected_birth_time=100.0) is False
@@ -934,9 +936,13 @@ def test_p1_task_batch_runner_safety_default_v2_compat_and_legacy_air_buffer(mon
             queue_backend="memory",
         ).start_monitor_task()
 
-    # 4. Shared explicit redis_key without explicit run_id defaults strict_run_id=False
+    # 4. D19: Explicit redis_key only sets namespace; strict_run_id stays True unless explicitly disabled
     shared_sp = Spider(redis_key="shared_queue_key", queue_backend="memory")
-    assert shared_sp._v2_strict_run_id is False
+    assert shared_sp._v2_strict_run_id is True
+    shared_opt_out = Spider(
+        redis_key="shared_queue_key", queue_backend="memory", strict_run_id=False
+    )
+    assert shared_opt_out._v2_strict_run_id is False
     isolated_sp = Spider(queue_backend="memory")
     assert isolated_sp._v2_strict_run_id is True
     pinned_sp = Spider(redis_key="shared_queue_key", run_id="run_explicit", queue_backend="memory")

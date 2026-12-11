@@ -234,12 +234,18 @@ def test_flask_control_plane_submits_runs_202_and_supervisor_runs_isolated_proce
 
         assert status_resp["status"] == "succeeded"
         assert status_resp["exit_code"] == 0
-        assert status_resp["pid"] is not None
-        assert status_resp["pid"] != os.getpid()  # truly isolated OS child process
+        # D23: PublicRunView omits internal runtime infrastructure metadata (pid, host, epoch)
+        assert "pid" not in status_resp
+        assert "host_id" not in status_resp
+        assert "owner_epoch" not in status_resp
+
+        admin_resp = client.get(f"/admin/runs/{run_id}").get_json()
+        assert admin_resp["pid"] is not None
+        assert admin_resp["pid"] != os.getpid()  # truly isolated OS child process
 
         child_out = json.loads(output_file.read_text(encoding="utf-8"))
         assert child_out["run_id"] == run_id
-        assert child_out["pid"] == status_resp["pid"]
+        assert child_out["pid"] == admin_resp["pid"]
         assert child_out["tag"] == "batch-1"
 
         # 4. Graceful SIGTERM stop via POST /runs/<id>/stop cleans up resources (no os._exit)

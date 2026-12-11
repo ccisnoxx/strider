@@ -15,7 +15,6 @@ Dedicated regression tests covering all findings from the final 4-way read-only 
 """
 
 import ast
-from concurrent.futures import Future
 import os
 from pathlib import Path
 import shutil
@@ -54,6 +53,7 @@ from strider.control.store import (
 from strider.control.supervisor import WorkerSupervisor
 from strider.core.base_parser import BaseParser
 from strider.core.runtime import (
+    PipelineConfig,
     RetryConfig,
     RuntimeConfig,
     RuntimeContext,
@@ -71,7 +71,6 @@ from strider.pipelines import BasePipeline
 from strider.pipelines.receipt import MysqlReceiptStore
 from strider.queue.base import (
     InMemoryLeaseQueue,
-    Lease,
     LeaseRenewer,
     QueueGovernanceConfig,
     QueueLimitError,
@@ -206,13 +205,19 @@ def test_final_p0_mysql8_test_names_ss_cursor_drain_like_escape_and_lock():
 
     # 3. MysqlBatchCoordinator.open_batch fails closed when GET_LOCK returns NULL
     class _NullLockCursor:
+        def __init__(self):
+            self._last_sql = ""
+
         def execute(self, sql, params=None):
+            self._last_sql = sql
             return 1
 
         def fetchone(self):
             return (None,)
 
         def fetchall(self):
+            if "INFORMATION_SCHEMA.COLUMNS" in self._last_sql:
+                return [("id",), ("batch_name",), ("batch_date",), ("finished_at",)]
             return []
 
     class _NullLockDB:
@@ -233,13 +238,19 @@ def test_final_p0_mysql8_test_names_ss_cursor_drain_like_escape_and_lock():
     executed = []
 
     class _LikeCursor:
+        def __init__(self):
+            self._last_sql = ""
+
         def execute(self, sql, params=None):
+            self._last_sql = sql
             # Simulate PyMySQL's `sql % params` formatting!
             formatted = sql % params if params is not None else sql
             executed.append(formatted)
             return 0
 
         def fetchall(self):
+            if "INFORMATION_SCHEMA.COLUMNS" in self._last_sql:
+                return [(c,) for c in MysqlTaskSource.LEASE_COLUMNS]
             return []
 
     class _LikeDB:
@@ -317,6 +328,7 @@ def test_final_p1_runtime_encrypted_digest_future_cancel_sigint_and_webdriver_po
             spider_name="enc_retry_digest",
             thread_count=1,
             retry=RetryConfig(max_retries=2, retry_delay_seconds=0.0, lease_seconds=30.0),
+            pipeline=PipelineConfig(allow_legacy_item_pipelines=True),
             result_conflict_policy="dead_letter",
         ),
         queue=q_enc,
@@ -618,7 +630,7 @@ def test_final_p1_control_plane_cluster_zombie_supervisor_store_and_flask(
         created_dirs.append(d)
         return d
 
-    monkeypatch.setattr("strider.control.supervisor.tempfile.mkdtemp", _track_mkdtemp)
+    monkeypatch.setattr("strider.control.execution.tempfile.mkdtemp", _track_mkdtemp)
     monkeypatch.setattr(
         mem_store,
         "confirm_worker_activation",
@@ -827,7 +839,7 @@ def test_final_p1_task_runtime_resurrection_redis_cap_explicit_reset_and_spiders
     sp_dup.run()
     assert dup_src.task_counts()["done"] == 2
 
-    # 5. __custom_setting__["REDIS_KEY"] defaults strict_run_id=False across Spider/TaskSpider/BatchSpider
+    # 5. D19: __custom_setting__["REDIS_KEY"] keeps strict_run_id=True by default (explicit opt-out allowed)
     class CustomKeySpider(Spider):
         __custom_setting__ = {"REDIS_KEY": "shared_from_custom"}
 
@@ -837,15 +849,16 @@ def test_final_p1_task_runtime_resurrection_redis_cap_explicit_reset_and_spiders
     class CustomKeyBatchSpider(BatchSpider):
         __custom_setting__ = {"REDIS_KEY": "shared_from_custom"}
 
-    assert CustomKeySpider(queue_backend="memory")._v2_strict_run_id is False
-    assert CustomKeyTaskSpider(task_source=InMemoryTaskSource(), queue_backend="memory")._v2_strict_run_id is False
+    assert CustomKeySpider(queue_backend="memory")._v2_strict_run_id is True
+    assert CustomKeySpider(queue_backend="memory", strict_run_id=False)._v2_strict_run_id is False
+    assert CustomKeyTaskSpider(task_source=InMemoryTaskSource(), queue_backend="memory")._v2_strict_run_id is True
     assert (
         CustomKeyBatchSpider(
             task_source=InMemoryTaskSource(),
             batch_coordinator=InMemoryBatchCoordinator("b"),
             queue_backend="memory",
         )._v2_strict_run_id
-        is False
+        is True
     )
 
     # 6. DebugSpider cross-call isolation: SpiderA(save_to_db=False) does NOT pollute SpiderB(save_to_db=True)
@@ -926,14 +939,14 @@ def test_final_p2_p3_queue_declared_keys_empty_token_renewer_and_validation(loca
         high_priority_threshold=100,
     )
     assert pq.enqueue("n_tok", payload, priority=300, max_retries=0) is True
-    pq._req_band_hints.clear()
+    pq.coordinator._routes.clear()
     assert pq.record_pipeline_committed("n_tok", "p_empty_tok", lease_token="") is True
     st_save, _ = pq.save_task_result("n_tok", '{"k":1}', lease_token="")
     assert st_save == "saved"
     p_idx = pq.partition_for("n_tok")
     assert pq._partitions[p_idx]["high"].get_task_result("n_tok") is None
     assert pq._partitions[p_idx]["normal"].get_task_result("n_tok") == '{"k":1}'
-    pq._req_band_hints.clear()
+    pq.coordinator._routes.clear()
     assert pq.reset_task_progress("n_tok", lease_token="") is True
     assert pq._partitions[p_idx]["normal"].get_task_result("n_tok") is None
 

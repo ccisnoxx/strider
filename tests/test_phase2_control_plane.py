@@ -998,7 +998,6 @@ def test_p2_atomic_reconcile_toctou_reap_fencing_pre_activate_stop_windows_and_d
     assert store_f.get("run_fenced_reap").owner_epoch == 2
 
     # 3. Concurrent STOPPING during handshake aborts BEFORE ACTIVATE (Spider NEVER runs)
-    store_st = RedisRunStore(client, namespace="p2_prestop")
     cmd_st = RedisCommandQueue(client, namespace="p2_prestop")
     out_never = tmp_path / "never_run_on_stop.json"
 

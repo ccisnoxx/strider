@@ -23,7 +23,6 @@ import shutil
 import socket
 import subprocess
 import tempfile
-import threading
 import time
 
 import pytest
@@ -33,8 +32,6 @@ import strider
 import strider.setting as setting
 from strider import (
     AirSpider,
-    BatchCoordinator,
-    BatchParser,
     BatchSpider,
     InMemoryBatchCoordinator,
     InMemoryTaskSource,
@@ -45,17 +42,15 @@ from strider import (
     Response,
     Spider,
     TaskParser,
-    TaskSource,
     TaskSpider,
 )
 from strider.core.base_parser import BaseParser
 from strider.core.runtime import (
-    RetryConfig,
     RuntimeConfig,
     RuntimeContext,
     RuntimeExecutor,
 )
-from strider.core.serialization import ParserRegistry, callback as callback_decorator
+from strider.core.serialization import ParserRegistry
 from strider.core.task_runtime import RedisTaskSource
 from strider.pipelines import BasePipeline
 from strider.queue.base import QueueFullError, QueueGovernanceConfig
@@ -191,6 +186,7 @@ def test_p4_task_spider_runs_on_runtime_v2_by_default_with_whole_tree_ack_and_na
                 # Explicit legacy update_task_state routes cleanly into V2 TaskSource
                 self.update_task_state(tid, state=1)
 
+        @strider.callback
         def parse_child(self, request, response):
             # Parent is acked, child is still running -> task t1 must still be doing (state=2)!
             child_done_before_ack["state_during_child"] = source.get_state(request.task_id)
