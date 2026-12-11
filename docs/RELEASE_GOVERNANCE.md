@@ -38,7 +38,7 @@
 > 请在确认具备仓库管理员权限后手动执行，不要在自动化流程中静默运行。
 
 ```bash
-# 1. 为 master 开启分支保护与 Required Status Checks
+# 1. 为 master 开启分支保护与 Required Status Checks（单人维护可将 required_approving_review_count 设为 0；团队协作建议设为 1）
 gh api \
   --method PUT \
   -H "Accept: application/vnd.github+json" \
@@ -47,33 +47,36 @@ gh api \
 {
   "required_status_checks": {
     "strict": true,
-    "contexts": [
-      "test (3.10)",
-      "test (3.11)",
-      "test (3.12)",
-      "test (3.13)",
-      "mysql8-integration",
-      "redis-cluster-integration",
-      "lint-and-wheel-clean-install",
-      "typecheck",
-      "security-audit"
+    "checks": [
+      {"context": "test (3.10)", "app_id": 15368},
+      {"context": "test (3.11)", "app_id": 15368},
+      {"context": "test (3.12)", "app_id": 15368},
+      {"context": "test (3.13)", "app_id": 15368},
+      {"context": "mysql8-integration", "app_id": 15368},
+      {"context": "redis-cluster-integration", "app_id": 15368},
+      {"context": "lint-and-wheel-clean-install", "app_id": 15368},
+      {"context": "typecheck", "app_id": 15368},
+      {"context": "security-audit", "app_id": 15368}
     ]
   },
   "enforce_admins": true,
   "required_pull_request_reviews": {
-    "required_approving_review_count": 1,
+    "required_approving_review_count": 0,
     "dismiss_stale_reviews": true
   },
   "restrictions": null,
   "allow_force_pushes": false,
-  "allow_deletions": false,
-  "required_signatures": true
+  "allow_deletions": false
 }
 EOF
 
+# 可选（启用本地 GPG/SSH 提交签名后开启强制签名校验）：
+# gh api --method POST -H "Accept: application/vnd.github+json" \
+#   /repos/ccisnoxx/strider/branches/master/protection/required_signatures
+
 # 2. 验证分支保护状态
 gh api /repos/ccisnoxx/strider/branches/master/protection \
-  --jq '{required_checks: .required_status_checks.contexts, enforce_admins: .enforce_admins.enabled, signed_commits: .required_signatures.enabled}'
+  --jq '{required_checks: [.required_status_checks.checks[].context], strict: .required_status_checks.strict, enforce_admins: .enforce_admins.enabled, pr_approvals: .required_pull_request_reviews.required_approving_review_count, force_push: .allow_force_pushes.enabled, deletions: .allow_deletions.enabled}'
 ```
 
 ---
