@@ -1,5 +1,5 @@
 -- Atomically save/fetch an immutable TaskResult snapshot or reset sink progress under lease ownership.
--- KEYS: [1] lease, [2] progress_result_key, [3] progress_sinks_key
+-- KEYS: [1] lease, [2] progress_result_key, [3] progress_sinks_key, [4] optional progress_children_key
 -- ARGV:
 --   mode="save":  [1] "save", [2] request_id, [3] lease_token, [4] result_json, [5] overwrite ("1"|"0"), [6] progress_ttl_seconds
 --   mode="reset": [1] "reset", [2] request_id, [3] lease_token
@@ -7,6 +7,7 @@
 local lease_key = KEYS[1]
 local result_key = KEYS[2]
 local sinks_key = KEYS[3]
+local children_key = KEYS[4]
 
 local mode = ARGV[1]
 local request_id = ARGV[2]
@@ -24,6 +25,12 @@ if supplied_token ~= "" then
 end
 
 if mode == "reset" then
+    if children_key and children_key ~= "" then
+        local child_count = tonumber(redis.call("SCARD", children_key)) or 0
+        if child_count > 0 then
+            return { "has_children", tostring(child_count) }
+        end
+    end
     redis.call("DEL", sinks_key)
     redis.call("DEL", result_key)
     return { "reset", "" }

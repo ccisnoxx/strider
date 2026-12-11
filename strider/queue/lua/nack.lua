@@ -1,7 +1,7 @@
 -- Atomically negative-acknowledge a task only if lease_token matches, using Redis server TIME.
 -- Transitions LEASED -> DELAYED/READY (returns 1) or DEAD if retries exhausted / force_dead (returns 2).
 -- Returns 0 if lease_token is missing or stale.
--- KEYS: [1] ready, [2] delayed, [3] processing, [4] lease, [5] meta, [6] dead, [7] payload
+-- KEYS: [1] ready, [2] delayed, [3] processing, [4] lease, [5] meta, [6] dead, [7] payload, [8] uncertain
 -- ARGV: [1] request_id, [2] lease_token, [3] delay_seconds, [4] error_msg, [5] force_dead, [6] dead_letter_ttl_seconds
 
 if redis.replicate_commands then
@@ -15,6 +15,7 @@ local lease_key = KEYS[4]
 local meta_key = KEYS[5]
 local dead_key = KEYS[6]
 local payload_key = KEYS[7]
+local uncertain_key = KEYS[8]
 
 local request_id = ARGV[1]
 local supplied_token = ARGV[2]
@@ -57,7 +58,9 @@ if force_dead or attempts > max_retries then
         local active = tonumber(redis.call("ZCARD", ready_key))
             + tonumber(redis.call("ZCARD", delayed_key))
             + tonumber(redis.call("ZCARD", processing_key))
-        if active == 0 then
+        local uncertain = (uncertain_key and uncertain_key ~= "")
+            and tonumber(redis.call("ZCARD", uncertain_key)) or 0
+        if active == 0 and uncertain == 0 then
             local ttl_ms = math.max(1, math.ceil(dead_ttl * 1000))
             redis.call("PEXPIRE", dead_key, ttl_ms)
             if payload_key and payload_key ~= "" then

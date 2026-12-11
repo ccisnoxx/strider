@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
 """
 Horizontally partitioned Queue V2 backend with Redis Cluster multi-slot distribution,
-cross-partition backpressure, aggregated observability/DLQ management, round-robin
-worker assignment, and weighted fair scheduling preventing high-priority starvation.
+single-slot atomic admission & routing registry (`PartitionCoordinator`),
+configurable capacity mode (`strict_global` | `per_partition`), optional parent-shard
+child affinity for atomic child enqueue, and cluster-shared fair scheduling.
 """
 
 from collections import OrderedDict
@@ -10,20 +11,41 @@ from dataclasses import replace
 import hashlib
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from strider.queue.base import (
     DeadLetterEntry,
     InMemoryLeaseQueue,
     Lease,
     QueueBackend,
+    QueueCapabilities,
     QueueFullError,
     QueueGovernanceConfig,
     QueueLimitError,
+    QueueState,
     QueueStats,
+    UncertaintyRecord,
+)
+from strider.queue.partition_coordinator import (
+    InMemoryPartitionCoordinator,
+    PartitionCoordinator,
+    RedisPartitionCoordinator,
 )
 from strider.utils.log import log
 from strider.utils.redact import QueueFieldEncryptor, redact_exception
+
+VALID_CAPACITY_MODES = ("strict_global", "per_partition")
+VALID_CHILD_AFFINITIES = ("hash", "parent_shard")
+
+
+def _compute_per_shard_quotas(max_queue_size: Optional[int], num_shards: int) -> List[Optional[int]]:
+    if max_queue_size is None or max_queue_size <= 0 or num_shards <= 0:
+        return [None] * max(num_shards, 0)
+    if max_queue_size < num_shards:
+        # Approximate per-shard minimum of 1 so no shard is permanently blocked.
+        return [1] * num_shards
+    base, rem = divmod(max_queue_size, num_shards)
+    return [base + (1 if i < rem else 0) for i in range(num_shards)]
 
 
 class PartitionedQueueBackend(QueueBackend):
@@ -31,12 +53,22 @@ class PartitionedQueueBackend(QueueBackend):
     Shards a logical Queue V2 across `num_partitions` independent QueueBackend shards
     via deterministic `blake2b(request_id) % num_partitions`.
 
-    When `enable_priority_fairness=True`, each partition maintains two priority bands:
-    - `high`: priorities `< high_priority_threshold`
-    - `normal`: priorities `>= high_priority_threshold`
-    After `high_priority_burst_limit` consecutive high-band claims in a partition, the
-    next claim prioritizes the `normal` band so sustained high-priority traffic cannot
-    starve normal or low priority tasks.
+    Coordination guarantees:
+    - All admissions pass through a single-slot atomic `PartitionCoordinator`
+      (`InMemoryPartitionCoordinator` or `RedisPartitionCoordinator`), preventing
+      concurrent cross-band duplicates and providing persistent O(1) route lookup.
+    - `capacity_mode="strict_global"` (default) enforces exact global `max_queue_size`
+      via O(1) coordinator SET `SCARD` with zero full-shard `stats()` scans.
+    - `capacity_mode="per_partition"` distributes `max_queue_size` as independent
+      per-shard quotas (approximate global limit, removing global capacity contention).
+    - `child_affinity="hash"` (default) hashes child tasks across partitions for even
+      load balancing (`capabilities.atomic_child_enqueue=False` when multi-shard).
+    - `child_affinity="parent_shard"` pins children enqueued via
+      `enqueue_child_with_progress()` to the parent's shard so parent-progress +
+      child-enqueue executes in one single-shard atomic Lua script
+      (`capabilities.atomic_child_enqueue=True`).
+    - When `enable_priority_fairness=True`, per-partition high-priority burst streaks
+      are stored in `PartitionCoordinator` (shared across all Worker processes in Redis).
     """
 
     def __init__(
@@ -49,12 +81,28 @@ class PartitionedQueueBackend(QueueBackend):
         enable_priority_fairness: bool = True,
         high_priority_threshold: int = 100,
         high_priority_burst_limit: int = 4,
+        coordinator: Optional[PartitionCoordinator] = None,
+        capacity_mode: str = "strict_global",
+        child_affinity: str = "hash",
+        orphan_grace_seconds: float = 60.0,
     ):
         if isinstance(num_partitions, bool) or not isinstance(num_partitions, int) or num_partitions < 1:
             raise ValueError(f"num_partitions must be a positive int, got {num_partitions!r}")
-        if isinstance(high_priority_burst_limit, bool) or not isinstance(high_priority_burst_limit, int) or high_priority_burst_limit < 1:
+        if (
+            isinstance(high_priority_burst_limit, bool)
+            or not isinstance(high_priority_burst_limit, int)
+            or high_priority_burst_limit < 1
+        ):
             raise ValueError(
                 f"high_priority_burst_limit must be >= 1, got {high_priority_burst_limit!r}"
+            )
+        if capacity_mode not in VALID_CAPACITY_MODES:
+            raise ValueError(
+                f"Invalid capacity_mode {capacity_mode!r}; expected one of {VALID_CAPACITY_MODES}"
+            )
+        if child_affinity not in VALID_CHILD_AFFINITIES:
+            raise ValueError(
+                f"Invalid child_affinity {child_affinity!r}; expected one of {VALID_CHILD_AFFINITIES}"
             )
 
         self.num_partitions = num_partitions
@@ -63,15 +111,20 @@ class PartitionedQueueBackend(QueueBackend):
         self.enable_priority_fairness = bool(enable_priority_fairness)
         self.high_priority_threshold = int(high_priority_threshold)
         self.high_priority_burst_limit = int(high_priority_burst_limit)
+        self.capacity_mode = capacity_mode
+        self.child_affinity = child_affinity
+        self._orphan_grace_seconds = max(0.0, float(orphan_grace_seconds))
+        self.coordinator: PartitionCoordinator = (
+            coordinator
+            if coordinator is not None
+            else InMemoryPartitionCoordinator(governance=self.governance)
+        )
 
         self._lock = threading.Lock()
         self._worker_cursors: OrderedDict[str, int] = OrderedDict()
         self._max_worker_cursors = 4096
         self._reap_cursor: int = 0
         self._purge_cursor: int = 0
-        self._high_streaks: List[int] = [0] * num_partitions
-        self._req_band_hints: OrderedDict[str, str] = OrderedDict()
-        self._max_hints = 50_000
 
         # Each partition stores either {"high": q, "normal": q} or {"all": q}
         self._partitions: List[Dict[str, QueueBackend]] = []
@@ -88,9 +141,58 @@ class PartitionedQueueBackend(QueueBackend):
                 self._partitions.append({"all": single_q})
                 self._all_shards.append(single_q)
 
+        # Apply per-shard quotas when capacity_mode == "per_partition" and shard had no explicit quota
+        if self.capacity_mode == "per_partition" and self.governance.max_queue_size:
+            quotas = _compute_per_shard_quotas(
+                self.governance.max_queue_size, len(self._all_shards)
+            )
+            for shard, quota in zip(self._all_shards, quotas):
+                if getattr(shard.governance, "max_queue_size", None) is None and quota is not None:
+                    shard.governance = replace(shard.governance, max_queue_size=quota)
+
         for shard in self._all_shards:
             if self.field_encryptor is not None and getattr(shard, "field_encryptor", None) is None:
                 shard.field_encryptor = self.field_encryptor
+        self._degraded_fallback_flag: bool = False
+        self._owned_redis_client: Optional[Any] = None
+
+    @property
+    def _allow_degraded_fallback(self) -> bool:
+        return self._degraded_fallback_flag
+
+    @_allow_degraded_fallback.setter
+    def _allow_degraded_fallback(self, value: bool) -> None:
+        flag = bool(value)
+        self._degraded_fallback_flag = flag
+        for shard in self._all_shards:
+            shard._allow_degraded_fallback = flag
+
+    @property
+    def capabilities(self) -> QueueCapabilities:
+        """
+        Report aggregate guarantees honestly across all underlying shards.
+        `atomic_child_enqueue` is True iff every shard supports it AND either there is
+        a single physical shard or `child_affinity == "parent_shard"` pins child
+        enqueue + parent progress onto the parent's single shard.
+        """
+        shards = self._all_shards
+        if not shards:
+            return QueueCapabilities()
+        caps = [s.capabilities for s in shards]
+        atomic_child = all(c.atomic_child_enqueue for c in caps) and (
+            len(shards) == 1 or self.child_affinity == "parent_shard"
+        )
+        return QueueCapabilities(
+            durable_progress=all(c.durable_progress for c in caps),
+            durable_task_result=all(c.durable_task_result for c in caps),
+            atomic_child_enqueue=atomic_child,
+            fencing=all(c.fencing for c in caps),
+            completed_tombstones=all(c.completed_tombstones for c in caps),
+            uncertainty_parking=all(c.uncertainty_parking for c in caps),
+            request_state_inspection=all(c.request_state_inspection for c in caps),
+            dead_letter_replay=all(c.dead_letter_replay for c in caps),
+            distributed=any(c.distributed for c in caps),
+        )
 
     @classmethod
     def in_memory(
@@ -103,21 +205,56 @@ class PartitionedQueueBackend(QueueBackend):
         enable_priority_fairness: bool = True,
         high_priority_threshold: int = 100,
         high_priority_burst_limit: int = 4,
+        capacity_mode: str = "strict_global",
+        child_affinity: str = "hash",
+        coordinator: Optional[PartitionCoordinator] = None,
     ) -> "PartitionedQueueBackend":
+        if capacity_mode not in VALID_CAPACITY_MODES:
+            raise ValueError(
+                f"Invalid capacity_mode {capacity_mode!r}; expected one of {VALID_CAPACITY_MODES}"
+            )
         gov = governance or QueueGovernanceConfig()
-        shard_gov = replace(gov, max_queue_size=None)
-        return cls(
-            lambda _idx, _band: InMemoryLeaseQueue(
+        num_shards = num_partitions * (2 if enable_priority_fairness else 1)
+        quotas = (
+            _compute_per_shard_quotas(gov.max_queue_size, num_shards)
+            if capacity_mode == "per_partition"
+            else [None] * num_shards
+        )
+        shard_idx_box = [0]
+
+        def _make_shard(_idx: int, _band: str) -> QueueBackend:
+            q_quota = quotas[shard_idx_box[0]] if shard_idx_box[0] < len(quotas) else None
+            shard_idx_box[0] += 1
+            # PartitionCoordinator is the single canonical global completed tombstone store;
+            # disable per-shard tombstones so global max_completed_tombstones stays consistent
+            # across all bands and partitions.
+            shard_gov = replace(
+                gov,
+                max_queue_size=q_quota,
+                completed_tombstone_ttl_seconds=None,
+            )
+            return InMemoryLeaseQueue(
                 clock=clock,
                 governance=shard_gov,
                 field_encryptor=field_encryptor,
-            ),
+            )
+
+        coord = (
+            coordinator
+            if coordinator is not None
+            else InMemoryPartitionCoordinator(clock=clock, governance=gov)
+        )
+        return cls(
+            _make_shard,
             num_partitions=num_partitions,
             governance=gov,
             field_encryptor=field_encryptor,
             enable_priority_fairness=enable_priority_fairness,
             high_priority_threshold=high_priority_threshold,
             high_priority_burst_limit=high_priority_burst_limit,
+            coordinator=coord,
+            capacity_mode=capacity_mode,
+            child_affinity=child_affinity,
         )
 
     @classmethod
@@ -139,6 +276,9 @@ class PartitionedQueueBackend(QueueBackend):
         enable_priority_fairness: bool = True,
         high_priority_threshold: int = 100,
         high_priority_burst_limit: int = 4,
+        capacity_mode: str = "strict_global",
+        child_affinity: str = "hash",
+        coordinator: Optional[PartitionCoordinator] = None,
     ) -> "PartitionedQueueBackend":
         import redis as redis_pkg
         from strider.queue.redis_lease import RedisLeaseQueue
@@ -147,8 +287,11 @@ class PartitionedQueueBackend(QueueBackend):
             raise ValueError(
                 f"Invalid queue_id {queue_id!r}: must be non-empty and must not contain '{{' or '}}'"
             )
+        if capacity_mode not in VALID_CAPACITY_MODES:
+            raise ValueError(
+                f"Invalid capacity_mode {capacity_mode!r}; expected one of {VALID_CAPACITY_MODES}"
+            )
         gov = governance or QueueGovernanceConfig()
-        shard_gov = replace(gov, max_queue_size=None)
         owns_client = redis_client is None
         if redis_client is not None:
             shared_client = redis_client
@@ -170,8 +313,24 @@ class PartitionedQueueBackend(QueueBackend):
                 socket_connect_timeout=socket_connect_timeout,
             )
 
+        num_shards = num_partitions * (2 if enable_priority_fairness else 1)
+        quotas = (
+            _compute_per_shard_quotas(gov.max_queue_size, num_shards)
+            if capacity_mode == "per_partition"
+            else [None] * num_shards
+        )
+        shard_idx_box = [0]
+
         def _make_shard(idx: int, band: str) -> QueueBackend:
             suffix = f"p{idx}" if band == "all" else f"p{idx}:{band[0]}"
+            q_quota = quotas[shard_idx_box[0]] if shard_idx_box[0] < len(quotas) else None
+            shard_idx_box[0] += 1
+            # PartitionCoordinator is the single canonical global completed tombstone store.
+            shard_gov = replace(
+                gov,
+                max_queue_size=q_quota,
+                completed_tombstone_ttl_seconds=None,
+            )
             return RedisLeaseQueue(
                 f"{queue_id}:{suffix}",
                 redis_client=shared_client,
@@ -179,6 +338,13 @@ class PartitionedQueueBackend(QueueBackend):
                 field_encryptor=field_encryptor,
             )
 
+        coord = (
+            coordinator
+            if coordinator is not None
+            else RedisPartitionCoordinator(
+                queue_id, redis_client=shared_client, governance=gov
+            )
+        )
         instance = cls(
             _make_shard,
             num_partitions=num_partitions,
@@ -187,9 +353,19 @@ class PartitionedQueueBackend(QueueBackend):
             enable_priority_fairness=enable_priority_fairness,
             high_priority_threshold=high_priority_threshold,
             high_priority_burst_limit=high_priority_burst_limit,
+            coordinator=coord,
+            capacity_mode=capacity_mode,
+            child_affinity=child_affinity,
         )
         instance._owned_redis_client = shared_client if owns_client else None
         return instance
+
+    def _tombstone_ttl(self) -> float:
+        ttl = self.governance.completed_tombstone_ttl_seconds
+        return float(ttl) if (ttl is not None and ttl > 0) else 0.0
+
+    def _max_tombstones(self) -> int:
+        return int(self.governance.max_completed_tombstones or 0)
 
     def partition_for(self, key: str) -> int:
         self._validate_identifier(key, "key")
@@ -201,31 +377,40 @@ class PartitionedQueueBackend(QueueBackend):
             return "all"
         return "high" if priority < self.high_priority_threshold else "normal"
 
-    def _remember_band(self, request_id: str, band: str) -> None:
-        with self._lock:
-            self._req_band_hints[request_id] = band
-            self._req_band_hints.move_to_end(request_id)
-            while len(self._req_band_hints) > self._max_hints:
-                self._req_band_hints.popitem(last=False)
+    def _shard_for_route(self, route: Tuple[int, str]) -> Optional[QueueBackend]:
+        p_idx, band = route
+        if 0 <= p_idx < self.num_partitions:
+            return self._partitions[p_idx].get(band)
+        return None
+
+    def _ordered_route_shards_for(
+        self, request_id: str
+    ) -> List[Tuple[int, str, QueueBackend]]:
+        """
+        Resolve candidate (partition, band, shard) entries for `request_id`.
+        Persistent coordinator route is placed first (O(1) cross-process lookup,
+        including children pinned by `child_affinity='parent_shard'`), followed by
+        hash-partition fallback bands for backward compatibility.
+        """
+        out: List[Tuple[int, str, QueueBackend]] = []
+        seen: set[Tuple[int, str]] = set()
+        route = self.coordinator.lookup_route(request_id)
+        if route is not None:
+            shard = self._shard_for_route(route)
+            if shard is not None:
+                out.append((route[0], route[1], shard))
+                seen.add(route)
+        p_hash = self.partition_for(request_id)
+        part = self._partitions[p_hash]
+        bands = ("high", "normal") if self.enable_priority_fairness else ("all",)
+        for b in bands:
+            if (p_hash, b) not in seen and b in part:
+                out.append((p_hash, b, part[b]))
+                seen.add((p_hash, b))
+        return out
 
     def _ordered_shards_for(self, request_id: str) -> List[Tuple[str, QueueBackend]]:
-        part = self._partitions[self.partition_for(request_id)]
-        if not self.enable_priority_fairness:
-            return [("all", part["all"])]
-        with self._lock:
-            hint = self._req_band_hints.get(request_id)
-        if hint == "normal":
-            return [("normal", part["normal"]), ("high", part["high"])]
-        return [("high", part["high"]), ("normal", part["normal"])]
-
-    def _check_global_capacity(self) -> None:
-        max_size = self.governance.max_queue_size
-        if max_size is not None and max_size > 0:
-            active = self.stats().active
-            if active >= max_size:
-                raise QueueFullError(
-                    f"Partitioned queue active backlog {active} reached global max_queue_size={max_size}"
-                )
+        return [(band, shard) for _, band, shard in self._ordered_route_shards_for(request_id)]
 
     def _next_partition_order(self, worker_id: str) -> List[int]:
         with self._lock:
@@ -253,17 +438,180 @@ class PartitionedQueueBackend(QueueBackend):
             return ordered[0]
         for band, shard in ordered:
             if shard.is_active_or_dead(request_id):
-                self._remember_band(request_id, band)
                 return band, shard
         for band, shard in ordered:
             if shard.get_task_result(request_id) is not None:
-                self._remember_band(request_id, band)
                 return band, shard
             prog = shard.get_task_progress(request_id)
             if prog.get("children") or prog.get("pipelines"):
-                self._remember_band(request_id, band)
                 return band, shard
         return ordered[0]
+
+    def _admit_for_enqueue(
+        self, request_id: str, target_partition: int, target_band: str
+    ) -> str:
+        """
+        Atomically check uniqueness and capacity via PartitionCoordinator.
+        Returns "admitted" or "duplicate"; raises QueueFullError on capacity exhaustion.
+        """
+        strict_global = self.capacity_mode == "strict_global"
+        max_q = self.governance.max_queue_size
+        comp_ttl = self._tombstone_ttl()
+
+        for _attempt in range(2):
+            res = self.coordinator.admit_and_register(
+                request_id,
+                target_partition,
+                target_band,
+                max_queue_size=max_q,
+                strict_global=strict_global,
+                completed_ttl=comp_ttl,
+            )
+            if res.status == "admitted":
+                return "admitted"
+            if res.status == "full":
+                raise QueueFullError(
+                    f"Partitioned queue active backlog reached global max_queue_size={max_q}"
+                )
+            if res.status == "route_inactive":
+                # Task previously moved to DEAD/UNCERTAIN. Verify whether it expired on shard.
+                existing_shard = self._shard_for_route(res.route) if res.route else None
+                if existing_shard is not None and (
+                    existing_shard.get_request_state(request_id) is not None
+                ):
+                    return "duplicate"
+                if self.coordinator.evict_stale_route(request_id, min_age_seconds=0.0):
+                    continue
+                return "duplicate"
+            if res.status == "duplicate":
+                # Only attempt orphan self-healing if reservation is older than grace window
+                if (
+                    self._orphan_grace_seconds > 0
+                    and res.route is not None
+                    and res.admitted_at > 0
+                    and (self.coordinator.now() - res.admitted_at) >= self._orphan_grace_seconds
+                ):
+                    existing_shard = self._shard_for_route(res.route)
+                    if (
+                        existing_shard is not None
+                        and existing_shard.get_request_state(request_id) is None
+                    ):
+                        if self.coordinator.evict_stale_route(
+                            request_id, min_age_seconds=self._orphan_grace_seconds
+                        ):
+                            continue
+                return "duplicate"
+        return "duplicate"
+
+    def _reconcile_shard_reject(
+        self, request_id: str, shard: QueueBackend, route: Tuple[int, str]
+    ) -> None:
+        """Reconcile coordinator state if shard rejected an admitted request_id."""
+        st = shard.get_request_state(request_id)
+        if st in (QueueState.READY, QueueState.DELAYED, QueueState.LEASED):
+            return
+        if st in (QueueState.DEAD, QueueState.UNCERTAIN):
+            self.coordinator.release_active(
+                request_id, mark_completed=False, remove_route=False
+            )
+        else:
+            # For None or shard-local SUCCEEDED tombstone, rollback admission without
+            # re-inserting stale tombstones into the global coordinator window.
+            self.coordinator.rollback_admission(request_id, expected_route=route)
+
+    def _handle_shard_write_error(
+        self,
+        request_id: str,
+        shard: QueueBackend,
+        route: Tuple[int, str],
+        exc: Exception,
+    ) -> None:
+        """
+        Roll back coordinator admission ONLY on deterministic rejections (QueueFullError,
+        QueueLimitError, ValueError, TypeError) or when shard state is confirmed absent.
+        On uncertain connection/timeout errors where shard write may have succeeded,
+        keep coordinator route & active membership intact so cross-band dedup and
+        parent_shard routing remain safe (orphan grace self-heals if shard never wrote).
+        """
+        if isinstance(exc, (QueueFullError, QueueLimitError, ValueError, TypeError)):
+            self.coordinator.rollback_admission(request_id, expected_route=route)
+            return
+        try:
+            st = shard.get_request_state(request_id)
+        except Exception:
+            # Shard unreachable; preserve reservation instead of risking duplicate/orphaned route
+            return
+        if st is None:
+            self.coordinator.rollback_admission(request_id, expected_route=route)
+        elif st in (QueueState.DEAD, QueueState.UNCERTAIN):
+            self.coordinator.release_active(
+                request_id, mark_completed=False, remove_route=False
+            )
+
+    def _safe_release_failed_replay(
+        self,
+        request_id: str,
+        shard: QueueBackend,
+        exc: Optional[Exception] = None,
+    ) -> None:
+        """Release active slot after failed replay only when shard is confirmed non-active."""
+        if exc is not None and isinstance(
+            exc, (QueueFullError, QueueLimitError, ValueError, TypeError)
+        ):
+            self.coordinator.release_active(
+                request_id, mark_completed=False, remove_route=False
+            )
+            return
+        try:
+            st = shard.get_request_state(request_id)
+        except Exception:
+            return
+        if st not in (QueueState.READY, QueueState.DELAYED, QueueState.LEASED):
+            self.coordinator.release_active(
+                request_id, mark_completed=False, remove_route=False
+            )
+
+    def _readmit_inactive_for_replay(
+        self,
+        request_id: str,
+        *,
+        partition: int,
+        band: str,
+        candidates: List[Tuple[int, str, QueueBackend]],
+    ) -> str:
+        """
+        Re-admit a confirmed DEAD/UNCERTAIN task into active capacity.
+        If coordinator still holds a phantom active entry from an earlier transient
+        release failure, verify no shard holds the task active and safely resync.
+        """
+        strict_global = self.capacity_mode == "strict_global"
+        res = self.coordinator.re_admit_active(
+            request_id,
+            partition=partition,
+            band=band,
+            max_queue_size=self.governance.max_queue_size,
+            strict_global=strict_global,
+            allow_resync=False,
+        )
+        if res != "already_active":
+            return res
+        # Check whether any shard actually has this request_id active
+        for _, _, cand_shard in candidates:
+            if cand_shard.get_request_state(request_id) in (
+                QueueState.READY,
+                QueueState.DELAYED,
+                QueueState.LEASED,
+            ):
+                return "already_active"
+        # Confirmed phantom active entry from prior release failure -> resync cleanly
+        return self.coordinator.re_admit_active(
+            request_id,
+            partition=partition,
+            band=band,
+            max_queue_size=self.governance.max_queue_size,
+            strict_global=strict_global,
+            allow_resync=True,
+        )
 
     def enqueue(
         self,
@@ -280,26 +628,29 @@ class PartitionedQueueBackend(QueueBackend):
         validated_delay = self._validate_delay_seconds(delay_seconds)
         validated_retries = self._validate_max_retries(max_retries)
 
-        part = self._partitions[self.partition_for(request_id)]
+        target_partition = self.partition_for(request_id)
         target_band = self._band_for_priority(validated_priority)
-        target_shard = part[target_band]
+        target_shard = self._partitions[target_partition][target_band]
 
-        # Enforce global per-request_id uniqueness & completed tombstone across ALL bands
-        # BEFORE checking max_queue_size so duplicate retries never fail with QueueFullError.
-        for _, shard in part.items():
-            if shard.is_active_or_dead(request_id) or shard.is_completed(request_id):
-                return False
+        admit = self._admit_for_enqueue(request_id, target_partition, target_band)
+        if admit != "admitted":
+            return False
 
-        self._check_global_capacity()
-        inserted = target_shard.enqueue(
-            request_id,
-            payload_json,
-            priority=validated_priority,
-            delay_seconds=validated_delay,
-            max_retries=validated_retries,
-        )
-        if inserted:
-            self._remember_band(request_id, target_band)
+        route = (target_partition, target_band)
+        try:
+            inserted = target_shard.enqueue(
+                request_id,
+                payload_json,
+                priority=validated_priority,
+                delay_seconds=validated_delay,
+                max_retries=validated_retries,
+            )
+        except Exception as exc:
+            self._handle_shard_write_error(request_id, target_shard, route, exc)
+            raise
+
+        if not inserted:
+            self._reconcile_shard_reject(request_id, target_shard, route)
         return inserted
 
     def claim(
@@ -337,13 +688,13 @@ class PartitionedQueueBackend(QueueBackend):
                         claimed.extend(batch)
                         break
 
-                    with self._lock:
-                        prefer_normal = self._high_streaks[p_idx] >= self.high_priority_burst_limit
-
+                    prefer_normal = self.coordinator.prefer_normal(
+                        p_idx, self.high_priority_burst_limit
+                    )
                     first_band = "normal" if prefer_normal else "high"
                     second_band = "high" if prefer_normal else "normal"
 
-                    # Claim 1 at a time across bands so fairness quota is honored accurately
+                    # Claim 1 at a time across bands so distributed fairness quota is honored accurately
                     got = part[first_band].claim(
                         worker_id, lease_seconds=validated_lease, count=1
                     )
@@ -356,14 +707,17 @@ class PartitionedQueueBackend(QueueBackend):
                     if not got:
                         break
 
-                    with self._lock:
-                        if picked_band == "high":
-                            self._high_streaks[p_idx] += 1
-                        else:
-                            self._high_streaks[p_idx] = 0
-                    for lease in got:
-                        self._remember_band(lease.request_id, picked_band)
                     claimed.extend(got)
+                    try:
+                        self.coordinator.record_claim_band(p_idx, picked_band)
+                    except Exception as fair_exc:
+                        log.warning(
+                            "PartitionedQueueBackend.claim failed updating fairness streak "
+                            "on partition %d (preserving %d already-leased task(s)): %s",
+                            p_idx,
+                            len(got),
+                            redact_exception(fair_exc),
+                        )
             except Exception as exc:
                 if claimed:
                     log.warning(
@@ -385,16 +739,21 @@ class PartitionedQueueBackend(QueueBackend):
         *,
         lease_seconds: float = 60.0,
     ) -> bool:
-        for band, shard in self._ordered_shards_for(request_id):
+        for _, shard in self._ordered_shards_for(request_id):
             if shard.renew(request_id, lease_token, lease_seconds=lease_seconds):
-                self._remember_band(request_id, band)
                 return True
         return False
 
     def ack(self, request_id: str, lease_token: str) -> bool:
-        for band, shard in self._ordered_shards_for(request_id):
+        for _, shard in self._ordered_shards_for(request_id):
             if shard.ack(request_id, lease_token):
-                self._remember_band(request_id, band)
+                self.coordinator.release_active(
+                    request_id,
+                    mark_completed=True,
+                    remove_route=True,
+                    completed_ttl=self._tombstone_ttl(),
+                    max_completed_tombstones=self._max_tombstones(),
+                )
                 return True
         return False
 
@@ -407,7 +766,7 @@ class PartitionedQueueBackend(QueueBackend):
         error: str = "",
         force_dead: bool = False,
     ) -> int:
-        for band, shard in self._ordered_shards_for(request_id):
+        for _, shard in self._ordered_shards_for(request_id):
             code = shard.nack(
                 request_id,
                 lease_token,
@@ -416,7 +775,10 @@ class PartitionedQueueBackend(QueueBackend):
                 force_dead=force_dead,
             )
             if code != 0:
-                self._remember_band(request_id, band)
+                if code == 2:
+                    self.coordinator.release_active(
+                        request_id, mark_completed=False, remove_route=False
+                    )
                 return code
         return 0
 
@@ -438,28 +800,57 @@ class PartitionedQueueBackend(QueueBackend):
         for shard in self._rotated_all_shards("_reap_cursor"):
             if remaining <= 0:
                 break
-            req_n, dead_n = shard.reap_expired(
-                retry_delay_seconds=validated_delay, limit=remaining
-            )
+            detailed_fn = getattr(shard, "_reap_expired_detailed", None)
+            if callable(detailed_fn):
+                req_n, dead_n, dead_ids = detailed_fn(
+                    retry_delay_seconds=validated_delay, limit=remaining
+                )
+                if dead_ids:
+                    self.coordinator.release_many(dead_ids, remove_route=False)
+            else:
+                req_n, dead_n = shard.reap_expired(
+                    retry_delay_seconds=validated_delay, limit=remaining
+                )
+                if dead_n > 0:
+                    dead_entries = shard.get_dead_letters(
+                        limit=min(
+                            max(dead_n, 100),
+                            int(self.governance.max_reap_limit or 1000),
+                        )
+                    )
+                    if dead_entries:
+                        self.coordinator.release_many(
+                            [e.request_id for e in dead_entries], remove_route=False
+                        )
             total_requeued += req_n
             total_dead += dead_n
             remaining -= req_n + dead_n
         return total_requeued, total_dead
 
     def stats(self) -> QueueStats:
-        ready = delayed = processing = dead = 0
+        ready = delayed = processing = dead = uncertain = shard_evictions = 0
         for shard in self._all_shards:
             st = shard.stats()
             ready += st.ready
             delayed += st.delayed
             processing += st.processing
             dead += st.dead
-        return QueueStats(ready=ready, delayed=delayed, processing=processing, dead=dead)
+            uncertain += st.uncertain
+            shard_evictions += st.completed_tombstone_evictions
+        coord_evictions = self.coordinator.completed_tombstone_evictions()
+        return QueueStats(
+            ready=ready,
+            delayed=delayed,
+            processing=processing,
+            dead=dead,
+            uncertain=uncertain,
+            completed_tombstone_evictions=max(shard_evictions, coord_evictions),
+        )
 
     def partition_stats(self) -> List[Dict[str, Any]]:
         out: List[Dict[str, Any]] = []
         for idx, part in enumerate(self._partitions):
-            ready = delayed = processing = dead = 0
+            ready = delayed = processing = dead = uncertain = 0
             bands: Dict[str, Dict[str, int]] = {}
             for band, shard in part.items():
                 st = shard.stats()
@@ -467,11 +858,13 @@ class PartitionedQueueBackend(QueueBackend):
                 delayed += st.delayed
                 processing += st.processing
                 dead += st.dead
+                uncertain += st.uncertain
                 bands[band] = {
                     "ready": st.ready,
                     "delayed": st.delayed,
                     "processing": st.processing,
                     "dead": st.dead,
+                    "uncertain": st.uncertain,
                 }
             out.append(
                 {
@@ -480,6 +873,10 @@ class PartitionedQueueBackend(QueueBackend):
                     "delayed": delayed,
                     "processing": processing,
                     "dead": dead,
+                    "uncertain": uncertain,
+                    "high_streak": self.coordinator.get_high_streak(idx)
+                    if self.enable_priority_fairness
+                    else 0,
                     "bands": bands,
                 }
             )
@@ -498,6 +895,11 @@ class PartitionedQueueBackend(QueueBackend):
         return entries[:cap]
 
     def get_task_progress(self, request_id: str) -> Dict[str, List[str]]:
+        route = self.coordinator.lookup_route(request_id)
+        if route is not None:
+            routed_shard = self._shard_for_route(route)
+            if routed_shard is not None:
+                return routed_shard.get_task_progress(request_id)
         children: List[str] = []
         pipelines: List[str] = []
         seen_c = set()
@@ -522,18 +924,14 @@ class PartitionedQueueBackend(QueueBackend):
         lease_token: Optional[str] = None,
     ) -> bool:
         if not lease_token:
-            band, shard = self._resolve_shard_without_token(parent_request_id)
-            if shard.record_child_enqueued(
+            _, shard = self._resolve_shard_without_token(parent_request_id)
+            return shard.record_child_enqueued(
                 parent_request_id, child_request_id, lease_token=None
-            ):
-                self._remember_band(parent_request_id, band)
-                return True
-            return False
-        for band, shard in self._ordered_shards_for(parent_request_id):
+            )
+        for _, shard in self._ordered_shards_for(parent_request_id):
             if shard.record_child_enqueued(
                 parent_request_id, child_request_id, lease_token=lease_token
             ):
-                self._remember_band(parent_request_id, band)
                 return True
         return False
 
@@ -545,27 +943,22 @@ class PartitionedQueueBackend(QueueBackend):
         lease_token: Optional[str] = None,
     ) -> bool:
         if not lease_token:
-            band, shard = self._resolve_shard_without_token(request_id)
-            if shard.record_pipeline_committed(
+            _, shard = self._resolve_shard_without_token(request_id)
+            return shard.record_pipeline_committed(
                 request_id, pipeline_id, lease_token=None
-            ):
-                self._remember_band(request_id, band)
-                return True
-            return False
-        for band, shard in self._ordered_shards_for(request_id):
+            )
+        for _, shard in self._ordered_shards_for(request_id):
             if shard.record_pipeline_committed(
                 request_id, pipeline_id, lease_token=lease_token
             ):
-                self._remember_band(request_id, band)
                 return True
         return False
 
     def verify_lease(self, request_id: str, lease_token: str) -> bool:
         if not lease_token:
             return False
-        for band, shard in self._ordered_shards_for(request_id):
+        for _, shard in self._ordered_shards_for(request_id):
             if shard.verify_lease(request_id, lease_token):
-                self._remember_band(request_id, band)
                 return True
         return False
 
@@ -599,83 +992,116 @@ class PartitionedQueueBackend(QueueBackend):
         validated_delay = self._validate_delay_seconds(delay_seconds)
         validated_retries = self._validate_max_retries(max_retries)
 
-        parent_shards = self._ordered_shards_for(parent_request_id)
+        parent_candidates = self._ordered_route_shards_for(parent_request_id)
+        owning_parent_partition: Optional[int] = None
         owning_parent_band: Optional[str] = None
         owning_parent_shard: Optional[QueueBackend] = None
 
         if lease_token:
-            # Strictly verify parent lease ownership BEFORE touching any child shard!
-            for band, p_shard in parent_shards:
+            for p_idx, band, p_shard in parent_candidates:
                 if p_shard.verify_lease(parent_request_id, lease_token):
+                    owning_parent_partition = p_idx
                     owning_parent_band = band
                     owning_parent_shard = p_shard
-                    self._remember_band(parent_request_id, band)
                     break
             if owning_parent_shard is None:
                 return 0
         else:
-            for band, p_shard in parent_shards:
+            for p_idx, band, p_shard in parent_candidates:
                 if p_shard.is_active_or_dead(parent_request_id):
+                    owning_parent_partition = p_idx
                     owning_parent_band = band
                     owning_parent_shard = p_shard
-                    self._remember_band(parent_request_id, band)
                     break
             if owning_parent_shard is None:
-                owning_parent_band, owning_parent_shard = parent_shards[0]
+                owning_parent_partition, owning_parent_band, owning_parent_shard = (
+                    parent_candidates[0]
+                )
+
+        assert owning_parent_partition is not None
+        assert owning_parent_band is not None
 
         parent_prog = owning_parent_shard.get_task_progress(parent_request_id)
         existing_children = parent_prog.get("children", ())
         if child_request_id in existing_children:
             return 2
 
-        child_part = self._partitions[self.partition_for(child_request_id)]
-        child_band = self._band_for_priority(validated_priority)
-        child_shard = child_part[child_band]
-
-        # Cross-band duplicate & tombstone check BEFORE max_queue_size so retries stay idempotent
-        for _, shard in child_part.items():
-            if shard.is_active_or_dead(child_request_id) or shard.is_completed(child_request_id):
-                ok = owning_parent_shard.record_child_enqueued(
-                    parent_request_id, child_request_id, lease_token=lease_token
-                )
-                return 2 if ok else 0
-
-        # Enforce max_children_per_task cap BEFORE enqueueing child across shards
         max_children = self.governance.max_children_per_task
         if max_children and max_children > 0 and len(existing_children) >= max_children:
             raise QueueLimitError(
                 f"Parent task {parent_request_id!r} exceeded max_children_per_task={max_children}"
             )
 
-        self._check_global_capacity()
+        if self.child_affinity == "parent_shard":
+            child_partition = owning_parent_partition
+            child_band = owning_parent_band
+            child_shard = owning_parent_shard
+        else:
+            child_partition = self.partition_for(child_request_id)
+            child_band = self._band_for_priority(validated_priority)
+            child_shard = self._partitions[child_partition][child_band]
 
-        # Fast path: single-shard atomic Lua (never falls through on stale 0!)
+        # Atomic coordinator admission enforces global uniqueness across all bands/partitions
+        # and exact O(1) global capacity BEFORE touching child shard.
+        admit = self._admit_for_enqueue(child_request_id, child_partition, child_band)
+        if admit != "admitted":
+            ok = owning_parent_shard.record_child_enqueued(
+                parent_request_id, child_request_id, lease_token=lease_token
+            )
+            return 2 if ok else 0
+
+        child_route = (child_partition, child_band)
+
+        # Single-shard atomic Lua path (guaranteed for child_affinity="parent_shard" & 1-shard)
         if owning_parent_shard is child_shard:
-            res = owning_parent_shard.enqueue_child_with_progress(
-                parent_request_id,
+            try:
+                res = owning_parent_shard.enqueue_child_with_progress(
+                    parent_request_id,
+                    child_request_id,
+                    child_payload_json,
+                    lease_token=lease_token,
+                    priority=validated_priority,
+                    delay_seconds=validated_delay,
+                    max_retries=validated_retries,
+                )
+            except Exception as exc:
+                self._handle_shard_write_error(
+                    child_request_id, child_shard, child_route, exc
+                )
+                raise
+            if res == 0:
+                self.coordinator.rollback_admission(
+                    child_request_id, expected_route=child_route
+                )
+                return 0
+            if res == 2:
+                self._reconcile_shard_reject(child_request_id, child_shard, child_route)
+            return res
+
+        # Cross-shard path (`child_affinity="hash"`): re-verify parent lease before child write
+        if lease_token and not owning_parent_shard.verify_lease(
+            parent_request_id, lease_token
+        ):
+            self.coordinator.rollback_admission(
+                child_request_id, expected_route=child_route
+            )
+            return 0
+        try:
+            inserted = child_shard.enqueue(
                 child_request_id,
                 child_payload_json,
-                lease_token=lease_token,
                 priority=validated_priority,
                 delay_seconds=validated_delay,
                 max_retries=validated_retries,
             )
-            if res in (1, 2):
-                self._remember_band(child_request_id, child_band)
-            return res
+        except Exception as exc:
+            self._handle_shard_write_error(
+                child_request_id, child_shard, child_route, exc
+            )
+            raise
+        if not inserted:
+            self._reconcile_shard_reject(child_request_id, child_shard, child_route)
 
-        # Cross-partition / cross-band path: re-check parent lease right before child enqueue
-        if lease_token and not owning_parent_shard.verify_lease(parent_request_id, lease_token):
-            return 0
-        inserted = child_shard.enqueue(
-            child_request_id,
-            child_payload_json,
-            priority=validated_priority,
-            delay_seconds=validated_delay,
-            max_retries=validated_retries,
-        )
-        if inserted:
-            self._remember_band(child_request_id, child_band)
         ok = owning_parent_shard.record_child_enqueued(
             parent_request_id, child_request_id, lease_token=lease_token
         )
@@ -699,19 +1125,15 @@ class PartitionedQueueBackend(QueueBackend):
         overwrite: bool = False,
     ) -> Tuple[str, Optional[str]]:
         if not lease_token:
-            band, shard = self._resolve_shard_without_token(request_id)
-            status, stored = shard.save_task_result(
+            _, shard = self._resolve_shard_without_token(request_id)
+            return shard.save_task_result(
                 request_id, result_json, lease_token=None, overwrite=overwrite
             )
-            if status != "stale":
-                self._remember_band(request_id, band)
-            return status, stored
-        for band, shard in self._ordered_shards_for(request_id):
+        for _, shard in self._ordered_shards_for(request_id):
             status, stored = shard.save_task_result(
                 request_id, result_json, lease_token=lease_token, overwrite=overwrite
             )
             if status != "stale":
-                self._remember_band(request_id, band)
                 return status, stored
         return "stale", None
 
@@ -727,17 +1149,132 @@ class PartitionedQueueBackend(QueueBackend):
                 if shard.reset_task_progress(request_id, lease_token=None):
                     any_ok = True
             return any_ok
-        for band, shard in self._ordered_shards_for(request_id):
+        for _, shard in self._ordered_shards_for(request_id):
             if shard.reset_task_progress(request_id, lease_token=lease_token):
-                self._remember_band(request_id, band)
                 return True
         return False
 
     def is_completed(self, request_id: str) -> bool:
+        self._validate_identifier(request_id, "request_id")
+        if self.coordinator.is_completed(request_id, completed_ttl=self._tombstone_ttl()):
+            return True
         for _, shard in self._ordered_shards_for(request_id):
             if shard.is_completed(request_id):
                 return True
         return False
+
+    def get_request_state(self, request_id: str) -> Optional[QueueState]:
+        completed_found = False
+        for _, shard in self._ordered_shards_for(request_id):
+            st = shard.get_request_state(request_id)
+            if st in (
+                QueueState.LEASED,
+                QueueState.READY,
+                QueueState.DELAYED,
+                QueueState.DEAD,
+                QueueState.UNCERTAIN,
+            ):
+                return st
+            if st == QueueState.SUCCEEDED:
+                completed_found = True
+        if completed_found or self.coordinator.is_completed(
+            request_id, completed_ttl=self._tombstone_ttl()
+        ):
+            return QueueState.SUCCEEDED
+        return None
+
+    def record_uncertainty(
+        self,
+        request_id: str,
+        lease_token: str,
+        record: UncertaintyRecord,
+    ) -> bool:
+        for _, shard in self._ordered_shards_for(request_id):
+            if shard.record_uncertainty(request_id, lease_token, record):
+                self.coordinator.release_active(
+                    request_id, mark_completed=False, remove_route=False
+                )
+                return True
+        return False
+
+    def get_uncertainties(self, limit: int = 100) -> List[UncertaintyRecord]:
+        cap = self._validate_count(
+            limit, max_limit=self.governance.max_reap_limit, field_name="limit"
+        )
+        if cap == 0:
+            return []
+        records: List[UncertaintyRecord] = []
+        for shard in self._all_shards:
+            records.extend(shard.get_uncertainties(limit=cap))
+        records.sort(key=lambda r: r.created_at)
+        return records[:cap]
+
+    def resolve_uncertainty(
+        self,
+        request_id: str,
+        *,
+        action: str = "replay",
+        reset_attempts: bool = True,
+        delay_seconds: float = 0.0,
+    ) -> bool:
+        self._validate_identifier(request_id, "request_id")
+        if action not in ("replay", "mark_completed"):
+            raise ValueError(
+                f"Invalid resolve_uncertainty action {action!r}; expected 'replay' or 'mark_completed'"
+            )
+        validated_delay = self._validate_delay_seconds(delay_seconds)
+        candidates = self._ordered_route_shards_for(request_id)
+        target: Optional[Tuple[int, str, QueueBackend]] = None
+        for p_idx, band, shard in candidates:
+            if shard.get_request_state(request_id) == QueueState.UNCERTAIN:
+                target = (p_idx, band, shard)
+                break
+        if target is None:
+            return False
+
+        p_idx, band, shard = target
+        if action == "replay":
+            readmit = self._readmit_inactive_for_replay(
+                request_id,
+                partition=p_idx,
+                band=band,
+                candidates=candidates,
+            )
+            if readmit == "already_active":
+                return False
+            if readmit == "full":
+                raise QueueFullError(
+                    f"Partitioned queue active backlog reached global max_queue_size={self.governance.max_queue_size}"
+                )
+            try:
+                ok = shard.resolve_uncertainty(
+                    request_id,
+                    action=action,
+                    reset_attempts=reset_attempts,
+                    delay_seconds=validated_delay,
+                )
+            except Exception as exc:
+                self._safe_release_failed_replay(request_id, shard, exc)
+                raise
+            if not ok:
+                self._safe_release_failed_replay(request_id, shard)
+            return ok
+
+        ok = shard.resolve_uncertainty(
+            request_id,
+            action=action,
+            reset_attempts=reset_attempts,
+            delay_seconds=validated_delay,
+        )
+        if ok:
+            self.coordinator.release_active(
+                request_id,
+                mark_completed=True,
+                remove_route=True,
+                completed_ttl=self._tombstone_ttl(),
+                max_completed_tombstones=self._max_tombstones(),
+            )
+        return ok
 
     def replay_dead_letter(
         self,
@@ -748,30 +1285,44 @@ class PartitionedQueueBackend(QueueBackend):
     ) -> bool:
         self._validate_identifier(request_id, "request_id")
         validated_delay = self._validate_delay_seconds(delay_seconds)
-        shards = self._ordered_shards_for(request_id)
-        dead_target: Optional[Tuple[str, QueueBackend]] = None
-        for band, shard in shards:
+        candidates = self._ordered_route_shards_for(request_id)
+        dead_target: Optional[Tuple[int, str, QueueBackend]] = None
+        for p_idx, band, shard in candidates:
             if shard.has_dead_letter(request_id):
-                dead_target = (band, shard)
+                dead_target = (p_idx, band, shard)
                 break
         if dead_target is None:
             return False
-        # Do not replay if a sibling band already holds this request_id active
-        for _, shard in shards:
-            if shard is not dead_target[1] and shard.is_active_or_dead(request_id):
-                return False
-        self._check_global_capacity()
-        band, shard = dead_target
-        if shard.replay_dead_letter(
-            request_id, reset_attempts=reset_attempts, delay_seconds=validated_delay
-        ):
-            self._remember_band(request_id, band)
-            return True
-        return False
+
+        p_idx, band, shard = dead_target
+        readmit = self._readmit_inactive_for_replay(
+            request_id,
+            partition=p_idx,
+            band=band,
+            candidates=candidates,
+        )
+        if readmit == "already_active":
+            return False
+        if readmit == "full":
+            raise QueueFullError(
+                f"Partitioned queue active backlog reached global max_queue_size={self.governance.max_queue_size}"
+            )
+        try:
+            ok = shard.replay_dead_letter(
+                request_id, reset_attempts=reset_attempts, delay_seconds=validated_delay
+            )
+        except Exception as exc:
+            self._safe_release_failed_replay(request_id, shard, exc)
+            raise
+        if not ok:
+            self._safe_release_failed_replay(request_id, shard)
+        return ok
 
     def delete_dead_letter(self, request_id: str) -> bool:
         for _, shard in self._ordered_shards_for(request_id):
             if shard.delete_dead_letter(request_id):
+                # Atomic active-guarded route deletion: never clobbers a concurrent re-enqueue
+                self.coordinator.release_many([request_id], remove_route=True)
                 return True
         return False
 
@@ -790,14 +1341,27 @@ class PartitionedQueueBackend(QueueBackend):
         for shard in self._rotated_all_shards("_purge_cursor"):
             if remaining <= 0:
                 break
-            purged = shard.purge_expired_dead_letters(
-                max_age_seconds=max_age_seconds, limit=remaining
-            )
+            detailed_fn = getattr(shard, "_purge_expired_dead_letters_detailed", None)
+            if callable(detailed_fn):
+                purged_ids = detailed_fn(
+                    max_age_seconds=max_age_seconds, limit=remaining
+                )
+                if purged_ids:
+                    self.coordinator.release_many(purged_ids, remove_route=True)
+                purged = len(purged_ids)
+            else:
+                purged = shard.purge_expired_dead_letters(
+                    max_age_seconds=max_age_seconds, limit=remaining
+                )
             total += purged
             remaining -= purged
         return total
 
     def close(self) -> None:
+        try:
+            self.coordinator.close()
+        except Exception:
+            pass
         for shard in self._all_shards:
             try:
                 shard.close()

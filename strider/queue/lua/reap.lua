@@ -1,6 +1,6 @@
 -- Atomically reap expired leases (processing score <= Redis server TIME) to delayed/ready or dead letter.
 -- Clears lease metadata so stale workers' ack/renew/nack calls are guaranteed to fail.
--- KEYS: [1] ready, [2] delayed, [3] processing, [4] lease, [5] meta, [6] dead, [7] payload
+-- KEYS: [1] ready, [2] delayed, [3] processing, [4] lease, [5] meta, [6] dead, [7] payload, [8] uncertain
 -- ARGV: [1] retry_delay_seconds, [2] limit, [3] dead_letter_ttl_seconds
 
 if redis.replicate_commands then
@@ -14,6 +14,7 @@ local lease_key = KEYS[4]
 local meta_key = KEYS[5]
 local dead_key = KEYS[6]
 local payload_key = KEYS[7]
+local uncertain_key = KEYS[8]
 
 local retry_delay = tonumber(ARGV[1]) or 0
 local limit = tonumber(ARGV[2]) or 100
@@ -25,6 +26,7 @@ local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
 local expired_ids = redis.call("ZRANGEBYSCORE", processing_key, "-inf", now, "LIMIT", 0, limit)
 local requeued = 0
 local dead = 0
+local dead_ids = {}
 
 for _, req_id in ipairs(expired_ids) do
     redis.call("ZREM", processing_key, req_id)
@@ -46,6 +48,7 @@ for _, req_id in ipairs(expired_ids) do
     if attempts > max_retries then
         redis.call("ZADD", dead_key, now, req_id)
         dead = dead + 1
+        table.insert(dead_ids, req_id)
     elseif retry_delay > 0 then
         redis.call("ZADD", delayed_key, now + retry_delay, req_id)
         requeued = requeued + 1
@@ -59,7 +62,9 @@ if dead > 0 and dead_ttl > 0 then
     local active = tonumber(redis.call("ZCARD", ready_key))
         + tonumber(redis.call("ZCARD", delayed_key))
         + tonumber(redis.call("ZCARD", processing_key))
-    if active == 0 and tonumber(redis.call("ZCARD", dead_key)) > 0 then
+    local uncertain = (uncertain_key and uncertain_key ~= "")
+        and tonumber(redis.call("ZCARD", uncertain_key)) or 0
+    if active == 0 and uncertain == 0 and tonumber(redis.call("ZCARD", dead_key)) > 0 then
         local ttl_ms = math.max(1, math.ceil(dead_ttl * 1000))
         redis.call("PEXPIRE", dead_key, ttl_ms)
         if payload_key and payload_key ~= "" then
@@ -69,4 +74,4 @@ if dead > 0 and dead_ttl > 0 then
     end
 end
 
-return { requeued, dead }
+return { requeued, dead, dead_ids }

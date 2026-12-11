@@ -27,11 +27,15 @@ from strider.queue.base import (
     DeadLetterEntry,
     Lease,
     QueueBackend,
+    QueueCapabilities,
     QueueConnectionError,
     QueueFullError,
     QueueGovernanceConfig,
     QueueLimitError,
+    QueueResetConflictError,
+    QueueState,
     QueueStats,
+    UncertaintyRecord,
 )
 
 _LUA_DIR = Path(__file__).resolve().parent / "lua"
@@ -86,6 +90,214 @@ def _to_str(val: Any) -> str:
     return str(val)
 
 
+_REDIS_GET_REQUEST_STATE_LUA = """
+if redis.replicate_commands then
+    pcall(redis.replicate_commands)
+end
+local processing_key = KEYS[1]
+local ready_key = KEYS[2]
+local delayed_key = KEYS[3]
+local dead_key = KEYS[4]
+local completed_key = KEYS[5]
+local uncertain_key = KEYS[6]
+
+local req_id = ARGV[1]
+local dead_ttl = tonumber(ARGV[2]) or 0
+local comp_ttl = tonumber(ARGV[3]) or 0
+
+if redis.call('ZSCORE', processing_key, req_id) then
+    return 'leased'
+end
+if redis.call('ZSCORE', ready_key, req_id) then
+    return 'ready'
+end
+if redis.call('ZSCORE', delayed_key, req_id) then
+    return 'delayed'
+end
+if redis.call('ZSCORE', uncertain_key, req_id) then
+    return 'uncertain'
+end
+local dead_score = redis.call('ZSCORE', dead_key, req_id)
+if dead_score then
+    if dead_ttl > 0 then
+        local t = redis.call('TIME')
+        local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
+        if (now - tonumber(dead_score)) >= dead_ttl then
+            return 'dead_expired'
+        end
+    end
+    return 'dead'
+end
+if comp_ttl > 0 then
+    local comp_score = redis.call('ZSCORE', completed_key, req_id)
+    if comp_score then
+        local t = redis.call('TIME')
+        local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
+        if (now - tonumber(comp_score)) < comp_ttl then
+            return 'succeeded'
+        end
+        redis.call('ZREM', completed_key, req_id)
+    end
+end
+return ''
+"""
+
+_REDIS_RECORD_UNCERTAINTY_LUA = """
+if redis.replicate_commands then
+    pcall(redis.replicate_commands)
+end
+local processing_key = KEYS[1]
+local lease_key = KEYS[2]
+local meta_key = KEYS[3]
+local uncertain_key = KEYS[4]
+local uncertain_meta_key = KEYS[5]
+local payload_key = KEYS[6]
+local dead_key = KEYS[7]
+
+local req_id = ARGV[1]
+local lease_token = ARGV[2]
+local record_json = ARGV[3]
+local reason = ARGV[4]
+
+if not redis.call('ZSCORE', processing_key, req_id) then
+    return 0
+end
+local lraw = redis.call('HGET', lease_key, req_id)
+if not lraw then
+    return 0
+end
+local lobj = cjson.decode(lraw)
+if tostring(lobj.lease_token or '') ~= lease_token then
+    return 0
+end
+
+local t = redis.call('TIME')
+local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
+
+redis.call('ZREM', processing_key, req_id)
+redis.call('HDEL', lease_key, req_id)
+-- Clear any dead-letter TTL on shared payload/meta/dead keys while an uncertain task exists
+redis.call('PERSIST', payload_key)
+redis.call('PERSIST', meta_key)
+redis.call('PERSIST', dead_key)
+
+local mraw = redis.call('HGET', meta_key, req_id)
+local meta = mraw and cjson.decode(mraw) or {priority = 300, attempts = 1, max_retries = 3}
+meta.last_error = reason
+redis.call('HSET', meta_key, req_id, cjson.encode(meta))
+
+local rec = cjson.decode(record_json)
+if not rec.created_at or tonumber(rec.created_at) <= 0 then
+    rec.created_at = now
+end
+rec.attempts = tonumber(meta.attempts or 0) or 0
+redis.call('ZADD', uncertain_key, tonumber(rec.created_at), req_id)
+redis.call('HSET', uncertain_meta_key, req_id, cjson.encode(rec))
+return 1
+"""
+
+_REDIS_RESOLVE_UNCERTAINTY_LUA = """
+if redis.replicate_commands then
+    pcall(redis.replicate_commands)
+end
+local ready_key = KEYS[1]
+local delayed_key = KEYS[2]
+local processing_key = KEYS[3]
+local payload_key = KEYS[4]
+local meta_key = KEYS[5]
+local uncertain_key = KEYS[6]
+local uncertain_meta_key = KEYS[7]
+local completed_key = KEYS[8]
+local prog_children_key = KEYS[9]
+local prog_sinks_key = KEYS[10]
+local prog_result_key = KEYS[11]
+local dead_key = KEYS[12]
+local evictions_key = KEYS[13]
+
+local action = ARGV[1]
+local req_id = ARGV[2]
+local reset_attempts = ARGV[3]
+local delay = tonumber(ARGV[4]) or 0
+local max_q = tonumber(ARGV[5]) or 0
+local comp_ttl = tonumber(ARGV[6]) or 0
+local max_tombstones = tonumber(ARGV[7]) or 0
+local dead_ttl = tonumber(ARGV[8]) or 0
+
+if not redis.call('ZSCORE', uncertain_key, req_id) then
+    return 0
+end
+
+local t = redis.call('TIME')
+local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
+
+if action == 'mark_completed' then
+    redis.call('ZREM', uncertain_key, req_id)
+    redis.call('HDEL', uncertain_meta_key, req_id)
+    redis.call('HDEL', payload_key, req_id)
+    redis.call('HDEL', meta_key, req_id)
+    redis.call('DEL', prog_children_key, prog_sinks_key, prog_result_key)
+    if comp_ttl > 0 then
+        redis.call('ZADD', completed_key, now, req_id)
+        redis.call('ZREMRANGEBYSCORE', completed_key, '-inf', now - comp_ttl)
+        if max_tombstones > 0 then
+            local count = redis.call('ZCARD', completed_key)
+            if count > max_tombstones then
+                local evicted = tonumber(redis.call('ZREMRANGEBYRANK', completed_key, 0, count - max_tombstones - 1)) or 0
+                if evicted > 0 and evictions_key and evictions_key ~= '' then
+                    redis.call('INCRBY', evictions_key, evicted)
+                end
+            end
+        end
+        redis.call('PEXPIRE', completed_key, math.max(1, math.ceil(comp_ttl * 1000)))
+    end
+    if dead_ttl > 0 then
+        local active = redis.call('ZCARD', ready_key) + redis.call('ZCARD', delayed_key) + redis.call('ZCARD', processing_key)
+        local uncertain_rem = redis.call('ZCARD', uncertain_key)
+        if active == 0 and uncertain_rem == 0 and redis.call('ZCARD', dead_key) > 0 then
+            local ttl_ms = math.max(1, math.ceil(dead_ttl * 1000))
+            redis.call('PEXPIRE', dead_key, ttl_ms)
+            redis.call('PEXPIRE', payload_key, ttl_ms)
+            redis.call('PEXPIRE', meta_key, ttl_ms)
+        end
+    end
+    return 1
+end
+
+if redis.call('HEXISTS', payload_key, req_id) == 0 then
+    redis.call('ZREM', uncertain_key, req_id)
+    redis.call('HDEL', uncertain_meta_key, req_id)
+    redis.call('DEL', prog_children_key, prog_sinks_key, prog_result_key)
+    return 0
+end
+
+if max_q > 0 then
+    local active = redis.call('ZCARD', ready_key) + redis.call('ZCARD', delayed_key) + redis.call('ZCARD', processing_key)
+    if active >= max_q then
+        return -1
+    end
+end
+
+redis.call('ZREM', uncertain_key, req_id)
+redis.call('HDEL', uncertain_meta_key, req_id)
+redis.call('PERSIST', payload_key)
+redis.call('PERSIST', meta_key)
+redis.call('PERSIST', dead_key)
+local mraw = redis.call('HGET', meta_key, req_id)
+local meta = mraw and cjson.decode(mraw) or {priority = 300, attempts = 0, max_retries = 3}
+if reset_attempts == '1' then
+    meta.attempts = 0
+    meta.last_error = cjson.null
+end
+redis.call('HSET', meta_key, req_id, cjson.encode(meta))
+if delay > 0 then
+    redis.call('ZADD', delayed_key, now + delay, req_id)
+else
+    redis.call('ZADD', ready_key, tonumber(meta.priority or 300) or 300, req_id)
+end
+return 1
+"""
+
+
 class RedisLeaseQueue(QueueBackend):
     """
     Queue V2 backed by Redis + atomic Lua scripts.
@@ -93,6 +305,22 @@ class RedisLeaseQueue(QueueBackend):
     All keys share a single hash tag (`sq:{<queue_id>}:*`) so multi-key Lua scripts
     execute atomically in both standalone Redis and Redis Cluster environments.
     """
+
+    _CAPABILITIES = QueueCapabilities(
+        durable_progress=True,
+        durable_task_result=True,
+        atomic_child_enqueue=True,
+        fencing=True,
+        completed_tombstones=True,
+        uncertainty_parking=True,
+        request_state_inspection=True,
+        dead_letter_replay=True,
+        distributed=True,
+    )
+
+    @property
+    def capabilities(self) -> QueueCapabilities:
+        return self._CAPABILITIES
 
     def __init__(
         self,
@@ -156,9 +384,12 @@ class RedisLeaseQueue(QueueBackend):
         self.key_lease = f"{prefix}:lease"
         self.key_meta = f"{prefix}:meta"
         self.key_dead = f"{prefix}:dead"
+        self.key_uncertain = f"{prefix}:uncertain"
+        self.key_uncertain_meta = f"{prefix}:uncertain_meta"
         self.key_fence = f"{prefix}:fence"
         self.key_progress = f"{prefix}:progress"
         self.key_completed = f"{prefix}:completed"
+        self.key_tombstone_evictions = f"{prefix}:tombstone_evictions"
 
         self._script_enqueue = self._redis.register_script(_load_lua("enqueue.lua"))
         self._script_enqueue_child = self._redis.register_script(
@@ -180,6 +411,15 @@ class RedisLeaseQueue(QueueBackend):
             _load_lua("dead_letter_admin.lua")
         )
         self._script_is_completed = self._redis.register_script(_IS_COMPLETED_LUA)
+        self._script_get_request_state = self._redis.register_script(
+            _REDIS_GET_REQUEST_STATE_LUA
+        )
+        self._script_record_uncertainty = self._redis.register_script(
+            _REDIS_RECORD_UNCERTAINTY_LUA
+        )
+        self._script_resolve_uncertainty = self._redis.register_script(
+            _REDIS_RESOLVE_UNCERTAINTY_LUA
+        )
         self._script_purge_dead_progress = self._redis.register_script(
             _PURGE_DEAD_PROGRESS_LUA
         )
@@ -249,6 +489,7 @@ class RedisLeaseQueue(QueueBackend):
             pipe.zscore(self.key_delayed, request_id)
             pipe.zscore(self.key_processing, request_id)
             pipe.zscore(self.key_dead, request_id)
+            pipe.zscore(self.key_uncertain, request_id)
             return pipe.execute()
 
         scores = self._call_redis(_check)
@@ -276,6 +517,32 @@ class RedisLeaseQueue(QueueBackend):
             args=[request_id, ttl],
         )
         return int(res) == 1
+
+    def get_request_state(self, request_id: str) -> Optional[QueueState]:
+        self._validate_identifier(request_id, "request_id")
+        res = self._call_redis(
+            self._script_get_request_state,
+            keys=[
+                self.key_processing,
+                self.key_ready,
+                self.key_delayed,
+                self.key_dead,
+                self.key_completed,
+                self.key_uncertain,
+            ],
+            args=[
+                request_id,
+                self._dead_letter_ttl_arg(),
+                self._tombstone_ttl_arg(),
+            ],
+        )
+        state_str = _to_str(res) if res else ""
+        if state_str == "dead_expired":
+            self.delete_dead_letter(request_id)
+            return None
+        if not state_str:
+            return None
+        return QueueState(state_str)
 
     def enqueue(
         self,
@@ -457,6 +724,8 @@ class RedisLeaseQueue(QueueBackend):
                 self.key_ready,
                 self.key_delayed,
                 self.key_dead,
+                self.key_uncertain,
+                self.key_tombstone_evictions,
             ],
             args=[
                 request_id,
@@ -490,6 +759,7 @@ class RedisLeaseQueue(QueueBackend):
                 self.key_meta,
                 self.key_dead,
                 self.key_payload,
+                self.key_uncertain,
             ],
             args=[
                 request_id,
@@ -502,18 +772,18 @@ class RedisLeaseQueue(QueueBackend):
         )
         return int(res)
 
-    def reap_expired(
+    def _reap_expired_detailed(
         self,
         *,
         retry_delay_seconds: float = 0.0,
         limit: int = 100,
-    ) -> Tuple[int, int]:
+    ) -> Tuple[int, int, List[str]]:
         validated_delay = self._validate_delay_seconds(retry_delay_seconds)
         validated_limit = self._validate_count(
             limit, max_limit=self.governance.max_reap_limit, field_name="limit"
         )
         if validated_limit <= 0:
-            return 0, 0
+            return 0, 0, []
         res = self._call_redis(
             self._script_reap,
             keys=[
@@ -524,10 +794,24 @@ class RedisLeaseQueue(QueueBackend):
                 self.key_meta,
                 self.key_dead,
                 self.key_payload,
+                self.key_uncertain,
             ],
             args=[validated_delay, validated_limit, self._dead_letter_ttl_arg()],
         )
-        return int(res[0]), int(res[1])
+        raw_dead_ids = res[2] if (res and len(res) > 2 and res[2]) else []
+        dead_ids = [_to_str(rid) for rid in raw_dead_ids]
+        return int(res[0]), int(res[1]), dead_ids
+
+    def reap_expired(
+        self,
+        *,
+        retry_delay_seconds: float = 0.0,
+        limit: int = 100,
+    ) -> Tuple[int, int]:
+        requeued, dead, _ = self._reap_expired_detailed(
+            retry_delay_seconds=retry_delay_seconds, limit=limit
+        )
+        return requeued, dead
 
     def stats(self) -> QueueStats:
         ready, delayed, processing, dead = self._call_redis(
@@ -535,11 +819,16 @@ class RedisLeaseQueue(QueueBackend):
             keys=[self.key_ready, self.key_delayed, self.key_processing, self.key_dead],
             args=[],
         )
+        uncertain = self._call_redis(self._redis.zcard, self.key_uncertain) or 0
+        raw_evictions = self._call_redis(self._redis.get, self.key_tombstone_evictions)
+        evictions = int(_to_str(raw_evictions)) if raw_evictions else 0
         return QueueStats(
             ready=int(ready),
             delayed=int(delayed),
             processing=int(processing),
             dead=int(dead),
+            uncertain=int(uncertain),
+            completed_tombstone_evictions=evictions,
         )
 
     def get_dead_letters(self, limit: int = 100) -> List[DeadLetterEntry]:
@@ -695,10 +984,17 @@ class RedisLeaseQueue(QueueBackend):
                 self.key_lease,
                 self._key_progress_result(request_id),
                 self._key_progress_sinks(request_id),
+                self._key_progress_children(request_id),
             ],
             args=["reset", request_id, lease_token or ""],
         )
         status = _to_str(res[0]) if res else "stale"
+        if status == "has_children":
+            child_n = _to_str(res[1]) if (res and len(res) > 1) else "1"
+            raise QueueResetConflictError(
+                f"Cannot reset task progress for request_id={request_id}: "
+                f"{child_n} child request(s) were already enqueued"
+            )
         return status == "reset"
 
     def replay_dead_letter(
@@ -759,17 +1055,17 @@ class RedisLeaseQueue(QueueBackend):
         )
         return int(res) == 1
 
-    def purge_expired_dead_letters(
+    def _purge_expired_dead_letters_detailed(
         self,
         max_age_seconds: Optional[float] = None,
         *,
         limit: int = 500,
-    ) -> int:
+    ) -> List[str]:
         validated_limit = self._validate_count(
             limit, max_limit=self.governance.max_reap_limit, field_name="limit"
         )
         if validated_limit <= 0:
-            return 0
+            return []
         raw_ttl = (
             max_age_seconds
             if max_age_seconds is not None
@@ -777,7 +1073,7 @@ class RedisLeaseQueue(QueueBackend):
         )
         ttl = self._validate_ttl_seconds(raw_ttl, field_name="max_age_seconds")
         if ttl is None:
-            return 0
+            return []
         purged_ids = self._call_redis(
             self._script_dead_letter_admin,
             keys=[
@@ -791,7 +1087,7 @@ class RedisLeaseQueue(QueueBackend):
             args=["purge_expired", ttl, validated_limit],
         )
         if not purged_ids:
-            return 0
+            return []
         id_strs = [_to_str(rid) for rid in purged_ids]
         # Clean up progress keys via declared-KEYS atomic Lua checking HEXISTS/ZSCORE
         # so re-enqueued request_ids are NEVER clobbered and Redis Cluster migration stays safe.
@@ -808,7 +1104,131 @@ class RedisLeaseQueue(QueueBackend):
                     )
                 )
             self._call_redis(self._script_purge_dead_progress, keys=keys, args=batch)
-        return len(id_strs)
+        return id_strs
+
+    def purge_expired_dead_letters(
+        self,
+        max_age_seconds: Optional[float] = None,
+        *,
+        limit: int = 500,
+    ) -> int:
+        return len(
+            self._purge_expired_dead_letters_detailed(
+                max_age_seconds=max_age_seconds, limit=limit
+            )
+        )
+
+    def record_uncertainty(
+        self,
+        request_id: str,
+        lease_token: str,
+        record: UncertaintyRecord,
+    ) -> bool:
+        self._validate_identifier(request_id, "request_id")
+        safe_reason = self._truncate_error(record.reason)
+        rec_dict = record.to_dict()
+        rec_dict["request_id"] = request_id
+        rec_dict["reason"] = safe_reason
+        res = self._call_redis(
+            self._script_record_uncertainty,
+            keys=[
+                self.key_processing,
+                self.key_lease,
+                self.key_meta,
+                self.key_uncertain,
+                self.key_uncertain_meta,
+                self.key_payload,
+                self.key_dead,
+            ],
+            args=[
+                request_id,
+                lease_token,
+                json.dumps(rec_dict, ensure_ascii=False, separators=(",", ":")),
+                safe_reason,
+            ],
+        )
+        return int(res or 0) == 1
+
+    def get_uncertainties(self, limit: int = 100) -> List[UncertaintyRecord]:
+        validated_limit = self._validate_count(
+            limit, max_limit=self.governance.max_reap_limit, field_name="limit"
+        )
+        if validated_limit <= 0:
+            return []
+        items = self._call_redis(
+            self._redis.zrange,
+            self.key_uncertain,
+            0,
+            validated_limit - 1,
+            withscores=True,
+        )
+        records: List[UncertaintyRecord] = []
+        for raw_id, created_at in items or []:
+            req_id = _to_str(raw_id)
+            raw_meta = self._call_redis(
+                self._redis.hget, self.key_uncertain_meta, req_id
+            )
+            payload_raw = self._call_redis(self._redis.hget, self.key_payload, req_id)
+            data = json.loads(_to_str(raw_meta)) if raw_meta else {"request_id": req_id}
+            if not data.get("created_at"):
+                data["created_at"] = float(created_at)
+            records.append(
+                UncertaintyRecord.from_dict(
+                    data,
+                    payload=_to_str(payload_raw) if payload_raw is not None else None,
+                )
+            )
+        return records
+
+    def resolve_uncertainty(
+        self,
+        request_id: str,
+        *,
+        action: str = "replay",
+        reset_attempts: bool = True,
+        delay_seconds: float = 0.0,
+    ) -> bool:
+        self._validate_identifier(request_id, "request_id")
+        if action not in ("replay", "mark_completed"):
+            raise ValueError(
+                f"Invalid resolve_uncertainty action {action!r}; expected 'replay' or 'mark_completed'"
+            )
+        delay = self._validate_delay_seconds(delay_seconds)
+        max_q = int(self.governance.max_queue_size or 0)
+        res = self._call_redis(
+            self._script_resolve_uncertainty,
+            keys=[
+                self.key_ready,
+                self.key_delayed,
+                self.key_processing,
+                self.key_payload,
+                self.key_meta,
+                self.key_uncertain,
+                self.key_uncertain_meta,
+                self.key_completed,
+                self._key_progress_children(request_id),
+                self._key_progress_sinks(request_id),
+                self._key_progress_result(request_id),
+                self.key_dead,
+                self.key_tombstone_evictions,
+            ],
+            args=[
+                action,
+                request_id,
+                "1" if reset_attempts else "0",
+                delay,
+                max_q,
+                self._tombstone_ttl_arg(),
+                int(self.governance.max_completed_tombstones or 0),
+                self._dead_letter_ttl_arg(),
+            ],
+        )
+        code = int(res or 0)
+        if code == -1:
+            raise QueueFullError(
+                f"Redis queue {self.queue_id!r} backlog reached max_queue_size={max_q}"
+            )
+        return code == 1
 
     def close(self) -> None:
         if self._owns_client and self._redis is not None:

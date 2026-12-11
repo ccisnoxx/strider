@@ -1,7 +1,8 @@
 -- Atomically acknowledge a completed task only if lease_token matches.
 -- Cleans processing, lease, payload, meta, per-task progress keys, and records completed tombstone.
 -- KEYS: [1] processing, [2] lease, [3] payload, [4] meta, [5] progress_children,
---       [6] progress_sinks, [7] progress_result, [8] completed, [9] ready, [10] delayed, [11] dead
+--       [6] progress_sinks, [7] progress_result, [8] completed, [9] ready, [10] delayed, [11] dead, [12] uncertain,
+--       [13] tombstone_evictions (optional)
 -- ARGV: [1] request_id, [2] lease_token, [3] tombstone_ttl_seconds, [4] max_completed_tombstones, [5] dead_letter_ttl_seconds
 
 if redis.replicate_commands then
@@ -19,6 +20,8 @@ local completed_key = KEYS[8]
 local ready_key = KEYS[9]
 local delayed_key = KEYS[10]
 local dead_key = KEYS[11]
+local uncertain_key = KEYS[12]
+local evictions_key = KEYS[13]
 
 local request_id = ARGV[1]
 local supplied_token = ARGV[2]
@@ -59,7 +62,10 @@ if completed_key and completed_key ~= "" and tombstone_ttl > 0 then
     if max_tombstones > 0 then
         local total = tonumber(redis.call("ZCARD", completed_key))
         if total > max_tombstones then
-            redis.call("ZREMRANGEBYRANK", completed_key, 0, total - max_tombstones - 1)
+            local evicted = tonumber(redis.call("ZREMRANGEBYRANK", completed_key, 0, total - max_tombstones - 1)) or 0
+            if evicted > 0 and evictions_key and evictions_key ~= "" then
+                redis.call("INCRBY", evictions_key, evicted)
+            end
         end
     end
     redis.call("PEXPIRE", completed_key, math.max(1, math.ceil(tombstone_ttl * 1000)))
@@ -69,7 +75,9 @@ if dead_ttl > 0 and ready_key and delayed_key and dead_key then
     local active = tonumber(redis.call("ZCARD", ready_key))
         + tonumber(redis.call("ZCARD", delayed_key))
         + tonumber(redis.call("ZCARD", processing_key))
-    if active == 0 and tonumber(redis.call("ZCARD", dead_key)) > 0 then
+    local uncertain = (uncertain_key and uncertain_key ~= "")
+        and tonumber(redis.call("ZCARD", uncertain_key)) or 0
+    if active == 0 and uncertain == 0 and tonumber(redis.call("ZCARD", dead_key)) > 0 then
         local ttl_ms = math.max(1, math.ceil(dead_ttl * 1000))
         redis.call("PEXPIRE", dead_key, ttl_ms)
         redis.call("PEXPIRE", payload_key, ttl_ms)
