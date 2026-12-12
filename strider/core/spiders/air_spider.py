@@ -291,6 +291,18 @@ class AirSpider(BaseParser, TailThread):
     def stop(self):
         self.stop_spider()
 
+    @property
+    def result(self):
+        if getattr(self, "_use_runtime_v2", False) and self._runtime_adapter is not None:
+            return self._runtime_adapter.result
+        return None
+
+    @property
+    def executor(self):
+        if getattr(self, "_use_runtime_v2", False) and self._runtime_adapter is not None:
+            return self._runtime_adapter.executor
+        return None
+
     @classmethod
     def as_runtime_adapter(cls, **kwargs):
         from strider.core.legacy_adapter import LegacySpiderAdapter

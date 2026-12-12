@@ -497,6 +497,20 @@ class TaskSpider(TaskParser, Scheduler):
     def stop(self):
         self.stop_spider()
 
+    @property
+    def result(self):
+        if getattr(self, "_use_runtime_v2", False):
+            if self._task_runner is not None and self._task_runner.result is not None:
+                return self._task_runner.result
+            return getattr(self, "_v2_last_result", None)
+        return None
+
+    @property
+    def executor(self):
+        if getattr(self, "_use_runtime_v2", False) and self._task_runner is not None:
+            return self._task_runner.executor
+        return None
+
     def start_monitor_task(self):
         """
         @summary: 监控任务状态
@@ -861,6 +875,12 @@ class TaskSpider(TaskParser, Scheduler):
         """
         if getattr(self, "_use_runtime_v2", False):
             if getattr(self, "_v2_stop_requested", False):
+                from strider.core.runtime import RunResult
+
+                self._v2_last_result = RunResult(
+                    execution_status="stopped",
+                    delivery_status="incomplete",
+                )
                 return
             runner = self._ensure_task_runner()
             started_blocking = False
@@ -869,13 +889,30 @@ class TaskSpider(TaskParser, Scheduler):
                     self._begin_callback()
                 started_blocking = True
                 runner.run_blocking()
-            finally:
+            except BaseException as exc:
                 if not started_blocking:
-                    runner.context.close()
-                if callable(self._end_callback):
-                    self._end_callback()
-                if self._v2_owned_task_source and self._v2_task_source is not None:
-                    self._v2_task_source.close()
+                    with runner.executor._state_lock:
+                        if isinstance(exc, Exception):
+                            runner.executor.error = exc
+                            runner.executor._execution_status = "failed"
+                        else:
+                            runner.executor._stop_requested = True
+                            runner.executor._execution_status = "stopped"
+                raise
+            finally:
+                try:
+                    if not started_blocking:
+                        try:
+                            runner.executor._finalize_run_resources()
+                        finally:
+                            runner._close_owned_dispatch_store()
+                    if runner.result is not None:
+                        self._v2_last_result = runner.result
+                    if callable(self._end_callback):
+                        self._end_callback()
+                finally:
+                    if self._v2_owned_task_source and self._v2_task_source is not None:
+                        self._v2_task_source.close()
             return
 
         try:

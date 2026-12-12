@@ -20,6 +20,7 @@ from contextlib import nullcontext
 import copy
 from dataclasses import dataclass, field
 from enum import Enum
+import hashlib
 import inspect
 import threading
 import time
@@ -43,9 +44,12 @@ import warnings
 from strider.core.base_parser import RunParser, WorkerParser  # noqa: F401
 from strider.core.events import (
     CompensationEvent,  # noqa: F401
+    DEFERRED_CHILD_PUBLISH_HANDLER,
+    EventBackpressureRetryError,
     EventHandlerRegistry,
     EventOutboxDispatcher,
     EventOutboxStore,
+    EventStatus,
     InMemoryEventOutboxStore,
     NotificationEvent,  # noqa: F401
     PostCommitEvent,  # noqa: F401
@@ -171,23 +175,25 @@ class RunResult:
     """
 
     execution_status: str  # "succeeded" | "failed" | "stopped"
-    delivery_status: str  # "complete" | "partial_failure" | "failed" | "uncertain" | "incomplete"
+    delivery_status: str  # "complete" | "partial_failure" | "failed" | "uncertain" | "incomplete" | "unknown"
     succeeded: int = 0
     dead: int = 0
     uncertain: int = 0
     pending_events: int = 0
     failed_events: int = 0
     shutdown_incomplete: bool = False
+    missing_evidence: Tuple[str, ...] = ()
 
     @property
     def is_complete(self) -> bool:
         return (
             self.execution_status == "succeeded"
             and self.delivery_status == "complete"
+            and not self.missing_evidence
         )
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        out: Dict[str, Any] = {
             "execution_status": self.execution_status,
             "delivery_status": self.delivery_status,
             "succeeded": int(self.succeeded),
@@ -197,6 +203,9 @@ class RunResult:
             "failed_events": int(self.failed_events),
             "shutdown_incomplete": bool(self.shutdown_incomplete),
         }
+        if self.missing_evidence:
+            out["missing_evidence"] = list(self.missing_evidence)
+        return out
 
 
 @dataclass(frozen=True)
@@ -214,6 +223,9 @@ class RuntimeStats:
     stale: int
     uncertain: int
     queue: QueueStats
+    enqueue_attempted: int = 0
+    enqueue_inserted: int = 0
+    enqueue_duplicate: int = 0
 
 
 @runtime_checkable
@@ -815,7 +827,9 @@ class RuntimeContext:
         on_child_enqueued: Optional[Callable[[str, str], None]] = None,
         on_task_finished: Optional[Callable[[str, str, Optional[str]], None]] = None,
         resolve_task_context: Optional[Callable[[str], Optional[Any]]] = None,
-        on_task_state_event_staged: Optional[Callable[[str, str, int], None]] = None,
+        on_task_state_event_staged: Optional[Callable[[str, str, int], Any]] = None,
+        on_task_state_event_committed: Optional[Callable[[str, str], None]] = None,
+        on_task_state_event_rollback: Optional[Callable[[str, str], None]] = None,
     ):
         self.config = config
         self.run_id = validate_bounded_identifier(
@@ -949,8 +963,12 @@ class RuntimeContext:
             self._validate_queue_capabilities(config, self.queue, self._sink_router)
 
             # D16: Durable EventOutboxStore & EventHandlerRegistry
+            # Copy caller-provided registry so binding per-context built-in handlers
+            # (e.g. DEFERRED_CHILD_PUBLISH_HANDLER) never leaks across runs.
             self.event_handlers: EventHandlerRegistry = (
-                event_handler_registry or EventHandlerRegistry()
+                event_handler_registry.copy()
+                if event_handler_registry is not None
+                else EventHandlerRegistry()
             )
             if event_handlers:
                 for h_name, h_fn in event_handlers.items():
@@ -1011,11 +1029,32 @@ class RuntimeContext:
         self._on_task_finished = on_task_finished
         self._resolve_task_context = resolve_task_context
         self._on_task_state_event_staged = on_task_state_event_staged
+        self._on_task_state_event_committed = on_task_state_event_committed
+        self._on_task_state_event_rollback = on_task_state_event_rollback
         self.succeeded_count = 0
         self.failed_count = 0
         self.stale_count = 0
         self.uncertain_count = 0
+        self.enqueue_attempted = 0
+        self.enqueue_inserted = 0
+        self.enqueue_duplicate = 0
         self.sink_shutdown_incomplete = False
+        # Run-scoped delivery evidence so TTL DLQ purge or transient stats disconnects
+        # never mask unresolved failures observed during this run.
+        self._unresolved_dead_ids: Set[str] = set()
+        self._unresolved_dead_anonymous: int = 0
+        self._unresolved_uncertain_ids: Set[str] = set()
+        self._unresolved_uncertain_anonymous: int = 0
+        self._unresolved_failed_event_ids: Set[str] = set()
+        self._pending_deferred_child_ids: Set[str] = set()
+        self._deferred_event_to_child: Dict[str, str] = {}
+        self._staging_deferred_child_counts: Dict[str, int] = {}
+        self._deferred_stage_seq: int = 0
+        if self.event_handlers.get(DEFERRED_CHILD_PUBLISH_HANDLER) is None:
+            self.event_handlers.register(
+                DEFERRED_CHILD_PUBLISH_HANDLER,
+                self._handle_deferred_child_publish,
+            )
 
     def _create_redis_item_dedup(self, config: RuntimeConfig) -> RedisItemDedup:
         shared_client = self._extract_queue_redis_client(self.queue)
@@ -1437,9 +1476,20 @@ class RuntimeContext:
     def notify_task_finished(
         self, request_id: str, outcome: str, error: Optional[str] = None
     ) -> None:
+        with self._stats_lock:
+            if outcome == "dead":
+                self._unresolved_dead_ids.add(request_id)
+                self._unresolved_uncertain_ids.discard(request_id)
+            elif outcome == "uncertain":
+                self._unresolved_uncertain_ids.add(request_id)
+                self._unresolved_dead_ids.discard(request_id)
+            elif outcome == "succeeded":
+                self._unresolved_dead_ids.discard(request_id)
+                self._unresolved_uncertain_ids.discard(request_id)
         if self._on_task_finished is not None:
+            tree_outcome = "dead" if outcome == "uncertain" else outcome
             try:
-                self._on_task_finished(request_id, outcome, error)
+                self._on_task_finished(request_id, tree_outcome, error)
             except Exception as exc:
                 log.warning(
                     "on_task_finished callback error request_id=%s outcome=%s: %s",
@@ -1447,6 +1497,21 @@ class RuntimeContext:
                     outcome,
                     redact_exception(exc),
                 )
+
+    def record_anonymous_dead(self, count: int = 1) -> None:
+        if count <= 0:
+            return
+        with self._stats_lock:
+            self._unresolved_dead_anonymous += int(count)
+
+    def get_delivery_evidence(self) -> Tuple[int, int, int]:
+        """Return run-scoped (unresolved_dead, unresolved_uncertain, unresolved_failed_events)."""
+        with self._stats_lock:
+            return (
+                len(self._unresolved_dead_ids) + self._unresolved_dead_anonymous,
+                len(self._unresolved_uncertain_ids) + self._unresolved_uncertain_anonymous,
+                len(self._unresolved_failed_event_ids),
+            )
 
     def resolve_task_context(self, request_id: str) -> Optional[Any]:
         if self._resolve_task_context is None:
@@ -1473,9 +1538,22 @@ class RuntimeContext:
         with self._stats_lock:
             self.stale_count += 1
 
-    def record_uncertain(self) -> None:
+    def record_uncertain(self, request_id: Optional[str] = None) -> None:
         with self._stats_lock:
             self.uncertain_count += 1
+            if request_id:
+                self._unresolved_uncertain_ids.add(str(request_id))
+                self._unresolved_dead_ids.discard(str(request_id))
+            else:
+                self._unresolved_uncertain_anonymous += 1
+
+    def record_enqueue(self, *, inserted: bool) -> None:
+        with self._stats_lock:
+            self.enqueue_attempted += 1
+            if inserted:
+                self.enqueue_inserted += 1
+            else:
+                self.enqueue_duplicate += 1
 
     def set_run_state(self, parser_name: str, state: Any) -> None:
         self._run_states[parser_name] = state
@@ -1501,30 +1579,66 @@ class RuntimeContext:
         return self.event_handlers.register(name, handler)
 
     def stage_runtime_events(
-        self, events: Sequence[RuntimeEvent]
+        self,
+        events: Sequence[RuntimeEvent],
+        *,
+        pre_marked_dispatch_ids: Sequence[str] = (),
     ) -> Tuple[int, List[str]]:
         if not events:
             return 0, []
-        newly, eids = self.event_outbox.stage_events(events)
-        # P0-1: Synchronously mark explicit task-state transitions BEFORE caller ACKs or
-        # finalizes the request tree so auto-convergence never races ahead of TaskStateEvent.
+        pre_marked = set(pre_marked_dispatch_ids) if pre_marked_dispatch_ids else set()
+        # T2: Persist explicit task-state intent BEFORE staging into Outbox / ACKing
+        # so a transient dispatch-store failure fails closed instead of letting auto-ACK
+        # override an already-staged TaskStateEvent.
         ts_cb = self._on_task_state_event_staged
-        if callable(ts_cb):
-            for ev in events:
-                if ev.event_type == "task_state":
-                    pl = ev.payload or {}
-                    tid = str(pl.get("task_id") or "")
-                    disp_id = str(pl.get("dispatch_id") or "")
-                    if tid and disp_id:
-                        try:
-                            ts_cb(tid, disp_id, int(pl.get("state", 1)))
-                        except Exception as cb_exc:
-                            log.warning(
-                                "on_task_state_event_staged error task_id=%s dispatch_id=%s: %s",
-                                tid,
-                                disp_id,
-                                redact_exception(cb_exc),
-                            )
+        commit_cb = self._on_task_state_event_committed
+        rollback_cb = self._on_task_state_event_rollback
+        entered_task_state: List[Tuple[str, str]] = []
+        marked_for_rollback: List[Tuple[str, str]] = []
+        try:
+            if callable(ts_cb):
+                for ev in events:
+                    if ev.event_type == "task_state":
+                        pl = ev.payload or {}
+                        tid = str(pl.get("task_id") or "")
+                        disp_id = str(pl.get("dispatch_id") or "")
+                        if tid and disp_id:
+                            if disp_id in pre_marked:
+                                continue
+                            newly_marked = ts_cb(tid, disp_id, int(pl.get("state", 1)))
+                            entered_task_state.append((tid, disp_id))
+                            if newly_marked is not False:
+                                marked_for_rollback.append((tid, disp_id))
+            newly, eids = self.event_outbox.stage_events(events)
+        except Exception:
+            if callable(rollback_cb) and entered_task_state:
+                rollback_targets = (
+                    entered_task_state
+                    if callable(commit_cb)
+                    else marked_for_rollback
+                )
+                for tid, disp_id in reversed(rollback_targets):
+                    try:
+                        rollback_cb(tid, disp_id)
+                    except Exception as rb_exc:
+                        log.warning(
+                            "on_task_state_event_rollback error task_id=%s dispatch_id=%s: %s",
+                            tid,
+                            disp_id,
+                            redact_exception(rb_exc),
+                        )
+            raise
+        if callable(commit_cb) and entered_task_state:
+            for tid, disp_id in entered_task_state:
+                try:
+                    commit_cb(tid, disp_id)
+                except Exception as cm_exc:
+                    log.warning(
+                        "on_task_state_event_committed error task_id=%s dispatch_id=%s: %s",
+                        tid,
+                        disp_id,
+                        redact_exception(cm_exc),
+                    )
         wake_fn = self._on_events_staged
         if callable(wake_fn):
             try:
@@ -1537,6 +1651,240 @@ class RuntimeContext:
         if self._sink_router is None:
             return []
         return self._sink_router.sink_health()
+
+    def has_active_event_dispatcher(self) -> bool:
+        """Return True iff an active EventOutboxDispatcher is attached to drain staged events."""
+        return callable(self._on_events_staged)
+
+    def wake_event_outbox(self) -> None:
+        wake_fn = self._on_events_staged
+        if callable(wake_fn):
+            try:
+                wake_fn()
+            except Exception:
+                pass
+
+    def stage_deferred_children(self, events: Sequence[RuntimeEvent]) -> int:
+        """
+        Durably stage deferred child-request publish events into EventOutbox and track
+        their child_ids BEFORE writing to Outbox / waking the dispatcher so fast
+        consumption or immediate dead-lettering never races ahead of registration.
+        """
+        ev_list = list(events)
+        if not ev_list:
+            return 0
+        pre_pairs: List[Tuple[str, str, bool]] = []
+        with self._stats_lock:
+            for ev in ev_list:
+                cid = str((ev.payload or {}).get("child_id") or "")
+                if not cid:
+                    continue
+                pre_eid = str(ev.event_id or "")
+                was_pending = cid in self._pending_deferred_child_ids
+                pre_pairs.append((pre_eid, cid, was_pending))
+                self._staging_deferred_child_counts[cid] = (
+                    self._staging_deferred_child_counts.get(cid, 0) + 1
+                )
+                self._pending_deferred_child_ids.add(cid)
+                if pre_eid:
+                    self._deferred_event_to_child[pre_eid] = cid
+            self._deferred_stage_seq += 1
+        try:
+            staged_count, eids = self.stage_runtime_events(ev_list)
+            all_newly_staged = int(staged_count) >= len(ev_list)
+            for ev, eid in zip(ev_list, eids):
+                cid = str((ev.payload or {}).get("child_id") or "")
+                if not cid:
+                    continue
+                pre_eid = str(ev.event_id or "")
+                canon_eid = str(eid or pre_eid)
+                if not all_newly_staged or (canon_eid and canon_eid != pre_eid):
+                    rec = None
+                    if canon_eid:
+                        try:
+                            rec = self.event_outbox.get_event(canon_eid)
+                        except Exception:
+                            rec = None
+                    is_active = rec is None or rec.status in (
+                        EventStatus.PENDING,
+                        EventStatus.LEASED,
+                    )
+                    with self._stats_lock:
+                        if is_active:
+                            if canon_eid and canon_eid != pre_eid:
+                                if pre_eid:
+                                    self._deferred_event_to_child.pop(pre_eid, None)
+                                self._deferred_event_to_child[canon_eid] = cid
+                        else:
+                            self._pending_deferred_child_ids.discard(cid)
+                            if pre_eid:
+                                self._deferred_event_to_child.pop(pre_eid, None)
+                            if canon_eid:
+                                self._deferred_event_to_child.pop(canon_eid, None)
+            with self._stats_lock:
+                self._deferred_stage_seq += 1
+            return int(staged_count)
+        except BaseException:
+            # Roll back pre-registered entries unless Outbox already durably holds an active record.
+            for pre_eid, cid, was_pending in pre_pairs:
+                keep = was_pending
+                if not keep and pre_eid:
+                    try:
+                        rec = self.event_outbox.get_event(pre_eid)
+                        if rec is not None and rec.status in (
+                            EventStatus.PENDING,
+                            EventStatus.LEASED,
+                        ):
+                            keep = True
+                    except Exception:
+                        keep = False
+                if not keep:
+                    with self._stats_lock:
+                        self._pending_deferred_child_ids.discard(cid)
+                        if pre_eid:
+                            self._deferred_event_to_child.pop(pre_eid, None)
+            raise
+        finally:
+            with self._stats_lock:
+                for _, cid, _ in pre_pairs:
+                    rem = self._staging_deferred_child_counts.get(cid, 0) - 1
+                    if rem > 0:
+                        self._staging_deferred_child_counts[cid] = rem
+                    else:
+                        self._staging_deferred_child_counts.pop(cid, None)
+                self._deferred_stage_seq += 1
+
+    def deferred_stage_seq(self) -> int:
+        with self._stats_lock:
+            return int(self._deferred_stage_seq)
+
+    def _inspect_pending_deferred_children(
+        self,
+        *,
+        include_outbox: bool = False,
+        log_error: bool = True,
+    ) -> Tuple[bool, bool]:
+        """Return (has_pending, outbox_query_failed)."""
+        with self._stats_lock:
+            if bool(self._pending_deferred_child_ids) or bool(
+                self._staging_deferred_child_counts
+            ):
+                return True, False
+        if include_outbox:
+            has_type_fn = getattr(self.event_outbox, "has_active_event_type", None)
+            if callable(has_type_fn):
+                try:
+                    return bool(has_type_fn("deferred_child")), False
+                except Exception as exc:
+                    if log_error:
+                        log.warning(
+                            "RuntimeContext unable to check outbox active deferred_child events (fail-closed): %s",
+                            redact_exception(exc),
+                        )
+                    return True, True
+        return False, False
+
+    def has_pending_deferred_children(
+        self,
+        *,
+        include_outbox: bool = False,
+        fail_closed: bool = False,
+    ) -> bool:
+        pending, outbox_err = self._inspect_pending_deferred_children(
+            include_outbox=include_outbox,
+            log_error=fail_closed,
+        )
+        if outbox_err:
+            return bool(fail_closed)
+        return pending
+
+    def is_deferred_child_pending(self, child_id: str) -> bool:
+        cid = str(child_id or "")
+        if not cid:
+            return False
+        with self._stats_lock:
+            if (
+                cid in self._pending_deferred_child_ids
+                or self._staging_deferred_child_counts.get(cid, 0) > 0
+            ):
+                return True
+        idem_key = f"{self.run_id}:deferred_child:{cid}"
+        ev_id = f"ev_def_{hashlib.sha256(idem_key.encode('utf-8')).hexdigest()[:24]}"
+        try:
+            rec = self.event_outbox.get_event(ev_id)
+        except Exception:
+            return False
+        return rec is not None and rec.status in (
+            EventStatus.PENDING,
+            EventStatus.LEASED,
+        )
+
+    def get_deferred_child_event_status(self, child_id: str) -> Optional[EventStatus]:
+        cid = str(child_id or "")
+        if not cid:
+            return None
+        idem_key = f"{self.run_id}:deferred_child:{cid}"
+        ev_id = f"ev_def_{hashlib.sha256(idem_key.encode('utf-8')).hexdigest()[:24]}"
+        try:
+            rec = self.event_outbox.get_event(ev_id)
+        except Exception:
+            return None
+        return rec.status if rec is not None else None
+
+    def _handle_deferred_child_publish(self, ev: RuntimeEvent) -> None:
+        payload = ev.payload or {}
+        parent_id = str(payload.get("parent_request_id") or ev.request_id or "")
+        child_id = str(payload.get("child_id") or "")
+        payload_json = str(payload.get("payload_json") or "")
+        priority = int(payload.get("priority", 300))
+        max_retries = int(payload.get("max_retries", self.config.retry.max_retries))
+        if not child_id or not payload_json:
+            raise ValueError(
+                f"Malformed deferred_child event {ev.event_id!r}: missing child_id or payload_json"
+            )
+        try:
+            inserted = self.queue.enqueue(
+                child_id,
+                payload_json,
+                priority=priority,
+                max_retries=max_retries,
+            )
+        except QueueFullError as exc:
+            raise EventBackpressureRetryError(
+                f"Queue full while publishing deferred child {child_id!r}: {exc}",
+                delay_seconds=0.005,
+            ) from exc
+
+        self.record_enqueue(inserted=bool(inserted))
+
+        if parent_id:
+            self.notify_child_enqueued(parent_id, child_id)
+        if not inserted and (
+            self.queue.capabilities.request_state_inspection
+            or hasattr(self.queue, "get_request_state")
+        ):
+            try:
+                q_state = self.queue.get_request_state(child_id)
+            except Exception:
+                q_state = None
+            if q_state == QueueState.DEAD:
+                self.notify_task_finished(
+                    child_id,
+                    "dead",
+                    "Deferred child request already dead-lettered",
+                )
+            elif q_state == QueueState.UNCERTAIN:
+                self.notify_task_finished(
+                    child_id,
+                    "uncertain",
+                    "Deferred child request parked in sink commit uncertainty",
+                )
+            elif q_state == QueueState.SUCCEEDED:
+                self.notify_task_finished(child_id, "succeeded")
+        with self._stats_lock:
+            self._pending_deferred_child_ids.discard(child_id)
+            self._deferred_event_to_child.pop(ev.event_id, None)
+            self._deferred_stage_seq += 1
 
     def has_pipeline_route(self, route_name: str) -> bool:
         if self._sink_router is None:
@@ -1566,6 +1914,30 @@ class RuntimeContext:
         )
         with self._hook_events_lock:
             self._hook_events.append(event)
+        dead_deferred_cid: Optional[str] = None
+        if hook_type.startswith("event:") and details and details.get("event_id"):
+            ev_id = str(details["event_id"])
+            detail_cid = str(details.get("child_id") or "")
+            with self._stats_lock:
+                if status == "dead":
+                    self._unresolved_failed_event_ids.add(ev_id)
+                    cid = self._deferred_event_to_child.pop(ev_id, None) or detail_cid
+                    if cid:
+                        self._pending_deferred_child_ids.discard(cid)
+                        self._deferred_stage_seq += 1
+                        dead_deferred_cid = cid
+                elif status == "succeeded":
+                    self._unresolved_failed_event_ids.discard(ev_id)
+                    cid = self._deferred_event_to_child.pop(ev_id, None) or detail_cid
+                    if cid:
+                        self._pending_deferred_child_ids.discard(cid)
+                        self._deferred_stage_seq += 1
+        if dead_deferred_cid:
+            self.notify_task_finished(
+                dead_deferred_cid,
+                "dead",
+                error or "Deferred child publish event dead-lettered",
+            )
         if self._hook_event_sink is not None:
             try:
                 self._hook_event_sink(event)
@@ -2161,9 +2533,13 @@ class RuntimeExecutor:
         self._result: Optional[RunResult] = None
         self._graceful_stop = True
         self._stop_requested = False
+        self._input_finished = False
         self._remaining_workers = 0
+        self._seed_thread_active = False
+        self._reaper_thread_active = False
         self._deferred_close_armed = False
         self._finalized = False
+        self._result_finalized = False
         self._started_parsers: List[str] = []
         self._run_primary_parsers: Dict[str, Any] = {}
         self._parsers_started = False
@@ -2220,6 +2596,9 @@ class RuntimeExecutor:
             stale=int(self.context.stale_count),
             uncertain=int(self.context.uncertain_count),
             queue=q_stats,
+            enqueue_attempted=int(self.context.enqueue_attempted),
+            enqueue_inserted=int(self.context.enqueue_inserted),
+            enqueue_duplicate=int(self.context.enqueue_duplicate),
         )
 
     def ensure_parsers_started(self) -> None:
@@ -2253,26 +2632,75 @@ class RuntimeExecutor:
         with self._state_lock:
             return self._result
 
-    def _compute_run_result(self, execution_status: str) -> Tuple[RunResult, str]:
+    def _compute_run_result(
+        self,
+        execution_status: str,
+        *,
+        ignore_active_tasks: bool = False,
+    ) -> Tuple[RunResult, str]:
         dead = 0
         uncertain = 0
-        try:
-            q_stats = self.context.queue.stats()
-            dead = int(getattr(q_stats, "dead", 0) or 0)
-            uncertain = int(getattr(q_stats, "uncertain", 0) or 0)
-        except Exception:
-            pass
+        active_tasks = 0
+        queue_stats_ok = False
+        last_q_err: Optional[Exception] = None
+        for attempt in range(3):
+            try:
+                q_stats = self.context.queue.stats()
+                dead = int(getattr(q_stats, "dead", 0) or 0)
+                uncertain = int(getattr(q_stats, "uncertain", 0) or 0)
+                active_tasks = int(getattr(q_stats, "active", 0) or 0)
+                queue_stats_ok = True
+                break
+            except Exception as exc:
+                last_q_err = exc
+                if attempt < 2:
+                    time.sleep(0.02)
+        if not queue_stats_ok and last_q_err is not None:
+            log.warning(
+                "RuntimeExecutor unable to read final queue.stats() for run_id=%s: %s",
+                self.context.run_id,
+                redact_exception(last_q_err),
+            )
 
         pending_events = 0
         failed_events = 0
-        try:
-            ev_stats = self.context.event_outbox.stats()
-            pending_events = int(ev_stats.get("pending", 0) or 0) + int(
-                ev_stats.get("leased", 0) or 0
+        event_stats_ok = False
+        last_ev_err: Optional[Exception] = None
+        for attempt in range(3):
+            try:
+                ev_stats = self.context.event_outbox.stats()
+                pending_events = int(ev_stats.get("pending", 0) or 0) + int(
+                    ev_stats.get("leased", 0) or 0
+                )
+                failed_events = int(ev_stats.get("dead", 0) or 0)
+                event_stats_ok = True
+                break
+            except Exception as exc:
+                last_ev_err = exc
+                if attempt < 2:
+                    time.sleep(0.02)
+        if not event_stats_ok and last_ev_err is not None:
+            log.warning(
+                "RuntimeExecutor unable to read final event_outbox.stats() for run_id=%s: %s",
+                self.context.run_id,
+                redact_exception(last_ev_err),
             )
-            failed_events = int(ev_stats.get("dead", 0) or 0)
-        except Exception:
-            pass
+
+        # Merge live queue/outbox inventory with run-scoped delivery evidence so
+        # TTL dead-letter expiry or final stats disconnects never hide observed failures.
+        ev_fn = getattr(self.context, "get_delivery_evidence", None)
+        if callable(ev_fn):
+            rec_dead, rec_uncertain, rec_failed_events = ev_fn()
+            dead = max(dead, int(rec_dead))
+            uncertain = max(uncertain, int(rec_uncertain))
+            failed_events = max(failed_events, int(rec_failed_events))
+
+        missing_list: List[str] = []
+        if not queue_stats_ok:
+            missing_list.append("queue_stats")
+        if not event_stats_ok:
+            missing_list.append("event_outbox_stats")
+        missing_evidence = tuple(missing_list)
 
         succeeded = int(getattr(self.context, "succeeded_count", 0) or 0)
         shutdown_incomplete = bool(self.shutdown_incomplete)
@@ -2281,10 +2709,14 @@ class RuntimeExecutor:
             delivery_status = "failed"
         elif execution_status == "stopped" or shutdown_incomplete:
             delivery_status = "incomplete"
+        elif not ignore_active_tasks and queue_stats_ok and active_tasks > 0:
+            delivery_status = "incomplete"
         elif uncertain > 0:
             delivery_status = "uncertain"
         elif dead > 0 or failed_events > 0 or pending_events > 0:
             delivery_status = "partial_failure" if succeeded > 0 else "failed"
+        elif missing_evidence:
+            delivery_status = "unknown"
         else:
             delivery_status = "complete"
 
@@ -2297,6 +2729,7 @@ class RuntimeExecutor:
             pending_events=pending_events,
             failed_events=failed_events,
             shutdown_incomplete=shutdown_incomplete,
+            missing_evidence=missing_evidence,
         )
 
         if execution_status in ("failed", "stopped"):
@@ -2305,6 +2738,7 @@ class RuntimeExecutor:
             resolved_status = "succeeded"
         elif (
             delivery_status == "partial_failure"
+            and not missing_evidence
             and bool(self.context.config.allow_partial_success)
         ):
             resolved_status = "partial_success"
@@ -2312,15 +2746,28 @@ class RuntimeExecutor:
             resolved_status = delivery_status
         return res, resolved_status
 
-    def _capture_run_result(self) -> RunResult:
+    def _capture_run_result(
+        self,
+        *,
+        finalized: bool = False,
+        ignore_active_tasks: bool = False,
+    ) -> RunResult:
         with self._state_lock:
+            if not finalized and self._result_finalized and self._result is not None:
+                return self._result
             exec_st = self._execution_status
             if exec_st not in ("succeeded", "failed", "stopped"):
                 exec_st = "stopped" if self._stop_requested else "failed"
-        run_res, resolved_status = self._compute_run_result(exec_st)
+        run_res, resolved_status = self._compute_run_result(
+            exec_st, ignore_active_tasks=ignore_active_tasks
+        )
         with self._state_lock:
+            if not finalized and self._result_finalized and self._result is not None:
+                return self._result
             self._result = run_res
             self._status = resolved_status
+            if finalized:
+                self._result_finalized = True
         return run_res
 
     @staticmethod
@@ -2508,7 +2955,7 @@ class RuntimeExecutor:
                         redact_exception(exc),
                     )
 
-    def _finalize_run_resources(self) -> None:
+    def _finalize_run_resources(self, *, ignore_active_tasks: bool = False) -> None:
         """
         Idempotent teardown invoked strictly AFTER all ParserWorker threads have exited.
         Order: drain event outbox -> close render downloaders -> end_callback/finish & close parsers -> close context.
@@ -2535,7 +2982,9 @@ class RuntimeExecutor:
             self._finish_and_close_parsers()
         finally:
             try:
-                self._capture_run_result()
+                self._capture_run_result(
+                    finalized=True, ignore_active_tasks=ignore_active_tasks
+                )
             except Exception as exc:
                 log.warning("capture_run_result error: %s", redact_exception(exc))
             try:
@@ -2645,15 +3094,32 @@ class RuntimeExecutor:
                             backoff = max(0.002, float(backpressure_interval))
                             while not self._stop_event.is_set():
                                 try:
-                                    self.context.queue.enqueue_request(
-                                        res,
-                                        request_id=seed_req_id,
-                                        run_id=self.context.run_id,
-                                        max_retries=cfg.retry.max_retries,
-                                        log_duplicate=not dedup_filtered,
+                                    enqueue_with_status = getattr(
+                                        self.context.queue,
+                                        "enqueue_request_with_status",
+                                        None,
                                     )
-                                    seeded += 1
-                                    self._seeded_count += 1
+                                    if callable(enqueue_with_status):
+                                        _, inserted = enqueue_with_status(
+                                            res,
+                                            request_id=seed_req_id,
+                                            run_id=self.context.run_id,
+                                            max_retries=cfg.retry.max_retries,
+                                            log_duplicate=not dedup_filtered,
+                                        )
+                                    else:
+                                        self.context.queue.enqueue_request(
+                                            res,
+                                            request_id=seed_req_id,
+                                            run_id=self.context.run_id,
+                                            max_retries=cfg.retry.max_retries,
+                                            log_duplicate=not dedup_filtered,
+                                        )
+                                        inserted = True
+                                    self.context.record_enqueue(inserted=bool(inserted))
+                                    if inserted:
+                                        seeded += 1
+                                        self._seeded_count += 1
                                     break
                                 except QueueFullError:
                                     if not wait_on_full:
@@ -2750,38 +3216,71 @@ class RuntimeExecutor:
             self._stop_event.set()
         finally:
             self._seeding_done.set()
+            self._mark_owned_thread_exited("seed")
 
     def _reaper_loop(self) -> None:
         cfg = self.context.config
-        while not self._stop_event.wait(cfg.retry.reap_interval_seconds):
-            try:
-                _, dead_n = self.context.queue.reap_expired(
-                    retry_delay_seconds=cfg.retry.retry_delay_seconds
-                )
-                if dead_n > 0 and self.context._on_task_finished is not None:
-                    q_gov = getattr(self.context.queue, "governance", None)
-                    max_lim = int(
-                        getattr(q_gov, "max_reap_limit", None)
-                        or cfg.queue_governance.max_reap_limit
-                        or 1000
-                    )
-                    stats_now = self.context.queue.stats()
-                    fetch_lim = min(max_lim, max(100, int(stats_now.dead or dead_n)))
-                    for dl_entry in self.context.queue.get_dead_letters(limit=fetch_lim):
-                        self.context.notify_task_finished(
-                            dl_entry.request_id,
-                            "dead",
-                            dl_entry.last_error
-                            or "lease expired and max_retries exhausted",
+        try:
+            while not self._stop_event.wait(cfg.retry.reap_interval_seconds):
+                try:
+                    detailed_reap = getattr(self.context.queue, "_reap_expired_detailed", None)
+                    reaped_dead_ids: List[str] = []
+                    if callable(detailed_reap):
+                        _, dead_n, reaped_dead_ids = detailed_reap(
+                            retry_delay_seconds=cfg.retry.retry_delay_seconds
                         )
-                ttl = cfg.queue_governance.dead_letter_ttl_seconds
-                if ttl is None:
-                    q_gov = getattr(self.context.queue, "governance", None)
-                    ttl = getattr(q_gov, "dead_letter_ttl_seconds", None)
-                if ttl is not None:
-                    self.context.queue.purge_expired_dead_letters(max_age_seconds=ttl)
-            except Exception as exc:
-                log.warning("Queue V2 reaper transient error: %s", redact_exception(exc))
+                    else:
+                        _, dead_n = self.context.queue.reap_expired(
+                            retry_delay_seconds=cfg.retry.retry_delay_seconds
+                        )
+                    if dead_n > 0:
+                        notified_ids: Set[str] = set()
+                        if reaped_dead_ids:
+                            for rid in reaped_dead_ids:
+                                self.context.notify_task_finished(
+                                    rid,
+                                    "dead",
+                                    "lease expired and max_retries exhausted",
+                                )
+                                notified_ids.add(rid)
+                        if self.context._on_task_finished is not None or not notified_ids:
+                            q_gov = getattr(self.context.queue, "governance", None)
+                            max_lim = int(
+                                getattr(q_gov, "max_reap_limit", None)
+                                or cfg.queue_governance.max_reap_limit
+                                or 1000
+                            )
+                            stats_now = self.context.queue.stats()
+                            fetch_lim = min(max_lim, max(100, int(stats_now.dead or dead_n)))
+                            for dl_entry in self.context.queue.get_dead_letters(limit=fetch_lim):
+                                if dl_entry.request_id not in notified_ids:
+                                    self.context.notify_task_finished(
+                                        dl_entry.request_id,
+                                        "dead",
+                                        dl_entry.last_error
+                                        or "lease expired and max_retries exhausted",
+                                    )
+                                    notified_ids.add(dl_entry.request_id)
+                        if dead_n > len(notified_ids):
+                            self.context.record_anonymous_dead(dead_n - len(notified_ids))
+                    ttl = cfg.queue_governance.dead_letter_ttl_seconds
+                    if ttl is None:
+                        q_gov = getattr(self.context.queue, "governance", None)
+                        ttl = getattr(q_gov, "dead_letter_ttl_seconds", None)
+                    if ttl is not None:
+                        self.context.queue.purge_expired_dead_letters(max_age_seconds=ttl)
+                except Exception as exc:
+                    log.warning("Queue V2 reaper transient error: %s", redact_exception(exc))
+        finally:
+            self._mark_owned_thread_exited("reaper")
+
+    def finish_input(self) -> None:
+        """
+        Signal normal input exhaustion for a `keep_alive=True` executor so it drains
+        remaining work cleanly and concludes with `execution_status='succeeded'` rather
+        than `stopped`/`incomplete`.
+        """
+        self._input_finished = True
 
     def stop(self, *, graceful: bool = True) -> None:
         """Async-signal-safe stop (lock-free so signal handlers can never self-deadlock)."""
@@ -2790,15 +3289,30 @@ class RuntimeExecutor:
         self._stop_requested = True
         self._stop_event.set()
 
-    def _on_worker_exit(self) -> None:
+    def _has_live_owned_threads_locked(self) -> bool:
+        return (
+            self._remaining_workers > 0
+            or self._seed_thread_active
+            or self._reaper_thread_active
+        )
+
+    def _mark_owned_thread_exited(self, kind: str) -> None:
         should_finalize = False
         with self._state_lock:
-            self._remaining_workers = max(0, self._remaining_workers - 1)
-            if self._deferred_close_armed and self._remaining_workers == 0:
+            if kind == "worker":
+                self._remaining_workers = max(0, self._remaining_workers - 1)
+            elif kind == "seed":
+                self._seed_thread_active = False
+            elif kind == "reaper":
+                self._reaper_thread_active = False
+            if self._deferred_close_armed and not self._has_live_owned_threads_locked():
                 self._deferred_close_armed = False
                 should_finalize = True
         if should_finalize:
             self._finalize_run_resources()
+
+    def _on_worker_exit(self) -> None:
+        self._mark_owned_thread_exited("worker")
 
     def run_blocking(self, *, seed: bool = True) -> None:
         cfg = self.context.config
@@ -2846,7 +3360,7 @@ class RuntimeExecutor:
 
             worker_count = max(1, cfg.thread_count)
             with self._state_lock:
-                self._remaining_workers = worker_count
+                self._remaining_workers = 0
             self._workers = [
                 ParserWorker(
                     worker_id=f"{cfg.spider_name}-worker-{idx}",
@@ -2856,16 +3370,30 @@ class RuntimeExecutor:
                 )
                 for idx in range(worker_count)
             ]
-            for worker in self._workers:
-                worker.start()
             all_workers_exited = False
+            for worker in self._workers:
+                with self._state_lock:
+                    self._remaining_workers += 1
+                try:
+                    worker.start()
+                except BaseException:
+                    with self._state_lock:
+                        self._remaining_workers = max(0, self._remaining_workers - 1)
+                    raise
 
             self._reaper_thread = threading.Thread(
                 target=self._reaper_loop,
                 name=f"{cfg.spider_name}-reaper",
                 daemon=True,
             )
-            self._reaper_thread.start()
+            with self._state_lock:
+                self._reaper_thread_active = True
+            try:
+                self._reaper_thread.start()
+            except BaseException:
+                with self._state_lock:
+                    self._reaper_thread_active = False
+                raise
 
             self._seed_error = None
             if seed:
@@ -2875,7 +3403,14 @@ class RuntimeExecutor:
                     name=f"{cfg.spider_name}-seeder",
                     daemon=True,
                 )
-                self._seed_thread.start()
+                with self._state_lock:
+                    self._seed_thread_active = True
+                try:
+                    self._seed_thread.start()
+                except BaseException:
+                    with self._state_lock:
+                        self._seed_thread_active = False
+                    raise
             else:
                 self._seeding_done.set()
 
@@ -2884,8 +3419,16 @@ class RuntimeExecutor:
             while not self._stop_event.is_set():
                 if self._seed_error is not None:
                     raise self._seed_error
-                if not cfg.keep_alive:
+                if not cfg.keep_alive or self._input_finished:
+                    seq_before = self.context.deferred_stage_seq()
                     seeding_done = self._seeding_done.is_set()
+                    has_deferred = self.context.has_pending_deferred_children()
+                    if (
+                        has_deferred
+                        and self._event_dispatcher is not None
+                        and not self._event_dispatcher.is_in_backpressure_backoff()
+                    ):
+                        self._event_dispatcher.wake()
                     try:
                         stats = self.context.queue.stats()
                     except QueueConnectionError as exc:
@@ -2898,13 +3441,81 @@ class RuntimeExecutor:
                     if (
                         seeding_done
                         and stats.active == 0
+                        and not has_deferred
                         and self.is_idle()
                     ):
+                        # P0/P2: Double-check deferred-child sequence, durable Outbox deferred_child
+                        # events (crash recovery), and queue after observing idle so workers are
+                        # never shut down while deferred children await publication.
+                        outbox_pending, outbox_err = (
+                            self.context._inspect_pending_deferred_children(
+                                include_outbox=True
+                            )
+                        )
+                        if outbox_err:
+                            if self._workers and all(
+                                not w.is_alive() for w in self._workers
+                            ):
+                                raise RuntimeError(
+                                    f"All {len(self._workers)} ParserWorker threads exited while "
+                                    "deferred-child outbox verification is unavailable"
+                                )
+                            # Fail-closed without waking dispatcher: back off like QueueConnectionError.
+                            self._stop_event.wait(0.2)
+                            continue
+                        if (
+                            outbox_pending
+                            or self.context.deferred_stage_seq() != seq_before
+                            or not self.is_idle()
+                        ):
+                            if (
+                                self._event_dispatcher is not None
+                                and not self._event_dispatcher.is_in_backpressure_backoff()
+                            ):
+                                self._event_dispatcher.wake()
+                            if (
+                                outbox_pending
+                                and self._workers
+                                and all(not w.is_alive() for w in self._workers)
+                            ):
+                                raise RuntimeError(
+                                    f"All {len(self._workers)} ParserWorker threads exited while "
+                                    "deferred child events remain pending"
+                                )
+                            self._stop_event.wait(0.01)
+                            continue
+                        try:
+                            recheck_stats = self.context.queue.stats()
+                        except QueueConnectionError:
+                            self._stop_event.wait(0.2)
+                            continue
+                        recheck_pending, recheck_outbox_err = (
+                            self.context._inspect_pending_deferred_children(
+                                include_outbox=True
+                            )
+                        )
+                        if recheck_outbox_err:
+                            if self._workers and all(
+                                not w.is_alive() for w in self._workers
+                            ):
+                                raise RuntimeError(
+                                    f"All {len(self._workers)} ParserWorker threads exited while "
+                                    "deferred-child outbox verification is unavailable"
+                                )
+                            self._stop_event.wait(0.2)
+                            continue
+                        if (
+                            recheck_stats.active > 0
+                            or recheck_pending
+                            or self.context.deferred_stage_seq() != seq_before
+                        ):
+                            self._stop_event.wait(0.01)
+                            continue
                         if self._seed_error is not None:
                             raise self._seed_error
                         break
                     if (
-                        (stats.active > 0 or not seeding_done)
+                        (stats.active > 0 or not seeding_done or has_deferred)
                         and self._workers
                         and all(not w.is_alive() for w in self._workers)
                     ):
@@ -2918,11 +3529,12 @@ class RuntimeExecutor:
                 raise self._seed_error
 
             with self._state_lock:
-                final_status = (
-                    "stopped"
-                    if (self._stop_event.is_set() or self._stop_requested)
-                    else "succeeded"
-                )
+                if self.error is not None:
+                    final_status = "failed"
+                elif self._stop_event.is_set() or self._stop_requested:
+                    final_status = "stopped"
+                else:
+                    final_status = "succeeded"
                 graceful = self._graceful_stop
                 self._stop_event.set()
             join_timeout = (
@@ -2957,34 +3569,53 @@ class RuntimeExecutor:
             else:
                 finalize_now = False
                 with self._state_lock:
-                    if self._remaining_workers == 0:
+                    if not self._has_live_owned_threads_locked():
                         finalize_now = True
                     else:
-                        self._deferred_close_armed = True
                         self.shutdown_incomplete = True
                 if finalize_now:
                     self._finalize_run_resources()
                 else:
-                    self._capture_run_result()
-                    still_alive = [w.worker_id for w in self._workers if w.is_alive()]
-                    log.error(
-                        "RuntimeExecutor shutdown grace period expired with live workers %s; "
-                        "deferring end_callback and close of shared parsers/pipelines/queue until workers exit",
-                        still_alive,
-                    )
+                    # Capture preliminary snapshot BEFORE arming deferred close so we never
+                    # read a closed queue/outbox or overwrite a finalized RunResult.
+                    self._capture_run_result(finalized=False)
+                    with self._state_lock:
+                        if not self._has_live_owned_threads_locked():
+                            finalize_now = True
+                        else:
+                            self._deferred_close_armed = True
+                    if finalize_now:
+                        self._finalize_run_resources()
+                    else:
+                        still_alive = [w.worker_id for w in self._workers if w.is_alive()]
+                        if self._seed_thread is not None and self._seed_thread.is_alive():
+                            still_alive.append(self._seed_thread.name)
+                        if self._reaper_thread is not None and self._reaper_thread.is_alive():
+                            still_alive.append(self._reaper_thread.name)
+                        log.error(
+                            "RuntimeExecutor shutdown grace period expired with live owned threads %s; "
+                            "deferring end_callback and close of shared parsers/pipelines/queue until threads exit",
+                            still_alive,
+                        )
 
     def _join_owned_threads(self, timeout: float = 10.0) -> bool:
         deadline = time.monotonic() + max(0.01, timeout)
-        if self._seed_thread is not None and self._seed_thread.is_alive():
-            remaining = max(0.0, deadline - time.monotonic())
-            self._seed_thread.join(timeout=min(2.0, max(0.05, remaining)))
         for worker in self._workers:
             remaining = max(0.0, deadline - time.monotonic())
-            if worker.is_alive():
+            if worker.is_alive() and remaining > 0:
                 worker.join(timeout=remaining)
         if self._reaper_thread is not None and self._reaper_thread.is_alive():
-            self._reaper_thread.join(timeout=min(1.0, max(0.05, timeout)))
-        return all(not w.is_alive() for w in self._workers)
+            remaining = max(0.0, deadline - time.monotonic())
+            if remaining > 0:
+                self._reaper_thread.join(timeout=remaining)
+        if self._seed_thread is not None and self._seed_thread.is_alive():
+            remaining = max(0.0, deadline - time.monotonic())
+            if remaining > 0:
+                self._seed_thread.join(timeout=remaining)
+        workers_dead = all(not w.is_alive() for w in self._workers)
+        seed_dead = self._seed_thread is None or not self._seed_thread.is_alive()
+        reaper_dead = self._reaper_thread is None or not self._reaper_thread.is_alive()
+        return workers_dead and seed_dead and reaper_dead
 
     def start_run(self, *, seed: bool = True):
         from strider.control.models import RunHandle
