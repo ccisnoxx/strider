@@ -172,7 +172,7 @@ class RunStore(ABC):
         run_id: str,
         *,
         expected_statuses: Optional[Collection[RunStatus]],
-        updater: Callable[[RunRecord], None],
+        updater: Callable[[RunRecord], Any],
     ) -> Tuple[Optional[RunRecord], bool]:
         """Atomically read-modify-write a RunRecord only if its status is allowed."""
         pass
@@ -199,6 +199,7 @@ class RunStore(ABC):
         claimed_flag = [False]
 
         def _updater(rec: RunRecord):
+            claimed_flag[0] = False
             if (
                 expected_owner_epoch is not None
                 and int(rec.owner_epoch or 0) != int(expected_owner_epoch)
@@ -209,7 +210,7 @@ class RunStore(ABC):
                 not allowed
                 and allow_expired_takeover
                 and rec.status == RunStatus.RUNNING
-                and rec.activation_stage != ActivationStage.ACTIVATED.value
+                and rec.activation_stage == ActivationStage.CLAIMED.value
                 and rec.pid is None
                 and rec.execution_ref is None
                 and (
@@ -233,6 +234,7 @@ class RunStore(ABC):
             rec.terminal_receipt = None
             rec.execution_ref = None
             rec.termination_unverified = False
+            rec.termination_fenced_epoch = 0
             if execution_backend:
                 rec.execution_backend = str(execution_backend)
             if rec.started_at is None:
@@ -244,6 +246,105 @@ class RunStore(ABC):
             run_id, expected_statuses=all_allowed, updater=_updater
         )
         return rec, bool(changed and claimed_flag[0])
+
+    def record_launch_intent(
+        self,
+        run_id: str,
+        supervisor_id: str,
+        owner_epoch: int,
+        *,
+        execution_backend: str,
+        execution_ref: str,
+    ) -> Tuple[Optional[RunRecord], bool]:
+        """
+        Atomically persist deterministic remote launch intent (`ActivationStage.SPAWNED` +
+        `execution_ref`) BEFORE invoking remote `spawn()` so a crash between remote creation
+        and `confirm_worker_activation()` cannot trigger duplicate remote jobs.
+        """
+        recorded = [False]
+
+        def _updater(rec: RunRecord) -> Any:
+            recorded[0] = False
+            if (
+                rec.supervisor_id == supervisor_id
+                and int(rec.owner_epoch or 0) == int(owner_epoch)
+                and int(rec.termination_fenced_epoch or 0) < int(owner_epoch)
+                and rec.status in (RunStatus.RUNNING, RunStatus.STOPPING)
+            ):
+                rec.execution_backend = str(execution_backend)
+                rec.execution_ref = str(execution_ref)
+                if rec.activation_stage != ActivationStage.ACTIVATED.value:
+                    rec.activation_stage = ActivationStage.SPAWNED.value
+                recorded[0] = True
+                return True
+            return False
+
+        rec, changed = self.transition(
+            run_id,
+            expected_statuses=(RunStatus.RUNNING, RunStatus.STOPPING),
+            updater=_updater,
+        )
+        return rec, bool(changed and recorded[0])
+
+    def claim_termination(
+        self,
+        run_id: str,
+        *,
+        expected_owner_epoch: int,
+        terminator_id: str,
+        require_remote_grace_seconds: Optional[float] = None,
+        expected_execution_ref: Optional[str] = None,
+        allow_same_owner: bool = False,
+    ) -> Tuple[Optional[RunRecord], bool]:
+        """
+        Atomically acquire termination authority BEFORE issuing a remote `terminate()` call.
+        Verifies authoritative server-time lease expiry (and optional remote dead grace)
+        and fences `owner_epoch` so concurrent `renew_owner()` for the same epoch is rejected.
+        """
+        now = self.server_time()
+        claimed = [False]
+
+        def _updater(rec: RunRecord) -> Any:
+            claimed[0] = False
+            if int(rec.owner_epoch or 0) != int(expected_owner_epoch):
+                return False
+            if expected_execution_ref is not None and rec.execution_ref != expected_execution_ref:
+                return False
+            same_owner_stop = bool(
+                terminator_id
+                and rec.supervisor_id == terminator_id
+                and (allow_same_owner or rec.status == RunStatus.STOPPING)
+            )
+            if not same_owner_stop:
+                if (
+                    rec.owner_lease_expires_at is not None
+                    and float(rec.owner_lease_expires_at) > now
+                ):
+                    return False
+                if require_remote_grace_seconds is not None and rec.status != RunStatus.STOPPING:
+                    grace = max(0.0, float(require_remote_grace_seconds))
+                    if (
+                        rec.owner_lease_expires_at is not None
+                        and (float(rec.owner_lease_expires_at) + grace) > now
+                    ):
+                        return False
+                    if (
+                        rec.worker_heartbeat_at is not None
+                        and (float(rec.worker_heartbeat_at) + grace) > now
+                    ):
+                        return False
+            rec.termination_fenced_epoch = max(
+                int(rec.termination_fenced_epoch or 0), int(expected_owner_epoch)
+            )
+            claimed[0] = True
+            return True
+
+        rec, changed = self.transition(
+            run_id,
+            expected_statuses=(RunStatus.RUNNING, RunStatus.STOPPING),
+            updater=_updater,
+        )
+        return rec, bool(changed and claimed[0])
 
     def confirm_worker_activation(
         self,
@@ -262,10 +363,12 @@ class RunStore(ABC):
         ttl = max(0.1, float(owner_lease_seconds))
         confirmed = [False]
 
-        def _updater(rec: RunRecord) -> None:
+        def _updater(rec: RunRecord) -> Any:
+            confirmed[0] = False
             if (
                 rec.supervisor_id == supervisor_id
                 and int(rec.owner_epoch or 0) == int(owner_epoch)
+                and int(rec.termination_fenced_epoch or 0) < int(owner_epoch)
                 and rec.activation_token == activation_token
                 and rec.status in (RunStatus.RUNNING, RunStatus.STOPPING)
             ):
@@ -279,6 +382,8 @@ class RunStore(ABC):
                 if execution_ref is not None:
                     rec.execution_ref = str(execution_ref)
                 confirmed[0] = True
+                return True
+            return False
 
         rec, changed = self.transition(
             run_id,
@@ -298,14 +403,18 @@ class RunStore(ABC):
         ttl = max(0.1, float(owner_lease_seconds))
         renewed = [False]
 
-        def _updater(rec: RunRecord) -> None:
+        def _updater(rec: RunRecord) -> Any:
+            renewed[0] = False
             if (
                 rec.supervisor_id == supervisor_id
                 and int(rec.owner_epoch or 0) == int(owner_epoch)
+                and int(rec.termination_fenced_epoch or 0) < int(owner_epoch)
                 and rec.status in (RunStatus.RUNNING, RunStatus.STOPPING)
             ):
                 rec.owner_lease_expires_at = now + ttl
                 renewed[0] = True
+                return True
+            return False
 
         rec, changed = self.transition(
             run_id,
@@ -327,7 +436,8 @@ class RunStore(ABC):
         now = self.server_time()
         released = [False]
 
-        def _updater(rec: RunRecord) -> None:
+        def _updater(rec: RunRecord) -> Any:
+            released[0] = False
             if (
                 rec.supervisor_id == supervisor_id
                 and int(rec.owner_epoch or 0) == int(owner_epoch)
@@ -341,6 +451,8 @@ class RunStore(ABC):
                 if error is not None:
                     rec.error = error
                 released[0] = True
+                return True
+            return False
 
         rec, changed = self.transition(
             run_id,
@@ -359,7 +471,8 @@ class RunStore(ABC):
         now = self.server_time()
         ok = [False]
 
-        def _updater(rec: RunRecord) -> None:
+        def _updater(rec: RunRecord) -> Any:
+            ok[0] = False
             if (
                 rec.activation_token == activation_token
                 and int(rec.owner_epoch or 0) == int(owner_epoch)
@@ -367,6 +480,8 @@ class RunStore(ABC):
             ):
                 rec.worker_heartbeat_at = now
                 ok[0] = True
+                return True
+            return False
 
         _, changed = self.transition(
             run_id,
@@ -389,7 +504,8 @@ class RunStore(ABC):
         now = self.server_time()
         ok = [False]
 
-        def _updater(rec: RunRecord) -> None:
+        def _updater(rec: RunRecord) -> Any:
+            ok[0] = False
             if (
                 rec.activation_token == activation_token
                 and int(rec.owner_epoch or 0) == int(owner_epoch)
@@ -406,6 +522,8 @@ class RunStore(ABC):
                     receipt_obj["run_result"] = dict(run_result)
                 rec.terminal_receipt = receipt_obj
                 ok[0] = True
+                return True
+            return False
 
         rec, changed = self.transition(run_id, expected_statuses=None, updater=_updater)
         return rec, bool(changed and ok[0])
@@ -442,14 +560,15 @@ class RunStore(ABC):
         now = self.server_time()
         reconciled = [False]
 
-        def _updater(rec: RunRecord) -> None:
+        def _updater(rec: RunRecord) -> Any:
+            reconciled[0] = False
             if int(rec.owner_epoch or 0) != int(expected_owner_epoch):
-                return
+                return False
             if (
                 rec.owner_lease_expires_at is not None
                 and float(rec.owner_lease_expires_at) > now
             ):
-                return
+                return False
             receipt = rec.terminal_receipt if isinstance(rec.terminal_receipt, dict) else None
             valid_receipt = (
                 receipt is not None
@@ -464,12 +583,12 @@ class RunStore(ABC):
                     rec.owner_lease_expires_at is not None
                     and (float(rec.owner_lease_expires_at) + grace) > now
                 ):
-                    return
+                    return False
                 if (
                     rec.worker_heartbeat_at is not None
                     and (float(rec.worker_heartbeat_at) + grace) > now
                 ):
-                    return
+                    return False
 
             rec.owner_lease_expires_at = None
             rec.termination_unverified = bool(termination_unverified and not valid_receipt)
@@ -519,6 +638,7 @@ class RunStore(ABC):
                 rec.error = orphan_reason
                 rec.finished_at = now
             reconciled[0] = True
+            return True
 
         rec, changed = self.transition(
             run_id,
@@ -750,7 +870,7 @@ class InMemoryRunStore(RunStore):
         run_id: str,
         *,
         expected_statuses: Optional[Collection[RunStatus]],
-        updater: Callable[[RunRecord], None],
+        updater: Callable[[RunRecord], Any],
     ) -> Tuple[Optional[RunRecord], bool]:
         with self._lock:
             existing = self._runs.get(run_id)
@@ -796,7 +916,7 @@ class InMemoryRunStore(RunStore):
                 not allowed
                 and allow_expired_takeover
                 and current.status == RunStatus.RUNNING
-                and current.activation_stage != ActivationStage.ACTIVATED.value
+                and current.activation_stage == ActivationStage.CLAIMED.value
                 and current.pid is None
                 and current.execution_ref is None
                 and (
@@ -820,6 +940,7 @@ class InMemoryRunStore(RunStore):
             current.terminal_receipt = None
             current.execution_ref = None
             current.termination_unverified = False
+            current.termination_fenced_epoch = 0
             if execution_backend:
                 current.execution_backend = str(execution_backend)
             if current.started_at is None:
@@ -1464,7 +1585,7 @@ if (not allowed) and allow_expired_takeover and rec.status == "running" then
     local has_ref = rec.execution_ref ~= nil and rec.execution_ref ~= cjson.null and rec.execution_ref ~= ""
     local stage = rec.activation_stage or ""
     local exp = tonumber(rec.owner_lease_expires_at)
-    if (not has_pid) and (not has_ref) and stage ~= "activated" and ((not exp) or exp <= now) then
+    if (not has_pid) and (not has_ref) and stage ~= "activated" and stage ~= "spawned" and ((not exp) or exp <= now) then
         allowed = true
     end
 end
@@ -1490,6 +1611,7 @@ rec.worker_heartbeat_at = cjson.null
 rec.terminal_receipt = cjson.null
 rec.execution_ref = cjson.null
 rec.termination_unverified = false
+rec.termination_fenced_epoch = 0
 if execution_backend ~= "" then
     rec.execution_backend = execution_backend
 end
@@ -1531,7 +1653,8 @@ if not raw then
 end
 local rec = cjson.decode(raw)
 if rec.supervisor_id ~= supervisor_id
-    or tonumber(rec.owner_epoch or 0) ~= owner_epoch
+    or (tonumber(rec.owner_epoch or 0) or 0) ~= owner_epoch
+    or (tonumber(rec.termination_fenced_epoch or 0) or 0) >= owner_epoch
     or rec.activation_token ~= activation_token
     or (rec.status ~= "running" and rec.status ~= "stopping") then
     return { "rejected", raw }
@@ -1567,6 +1690,100 @@ end
 return { "confirmed", encoded }
 """
 
+_RUN_RECORD_LAUNCH_INTENT_LUA = """
+local run_key = KEYS[1]
+local supervisor_id = ARGV[1]
+local owner_epoch = tonumber(ARGV[2]) or 0
+local execution_backend = ARGV[3] or ""
+local execution_ref = ARGV[4] or ""
+
+local raw = redis.call("GET", run_key)
+if not raw then
+    return { "missing", "" }
+end
+local rec = cjson.decode(raw)
+if rec.supervisor_id ~= supervisor_id
+    or (tonumber(rec.owner_epoch or 0) or 0) ~= owner_epoch
+    or (tonumber(rec.termination_fenced_epoch or 0) or 0) >= owner_epoch
+    or (rec.status ~= "running" and rec.status ~= "stopping") then
+    return { "rejected", raw }
+end
+if execution_backend ~= "" then
+    rec.execution_backend = execution_backend
+end
+if execution_ref ~= "" then
+    rec.execution_ref = execution_ref
+end
+if rec.activation_stage ~= "activated" then
+    rec.activation_stage = "spawned"
+end
+local encoded = cjson.encode(rec)
+redis.call("SET", run_key, encoded)
+return { "recorded", encoded }
+"""
+
+_RUN_CLAIM_TERMINATION_LUA = """
+if redis.replicate_commands then
+    pcall(redis.replicate_commands)
+end
+local run_key = KEYS[1]
+local expected_epoch = tonumber(ARGV[1]) or 0
+local remote_grace_str = ARGV[2] or ""
+local expected_ref = ARGV[3] or ""
+local terminator_id = ARGV[4] or ""
+local allow_same_owner = ARGV[5] == "1"
+
+local raw = redis.call("GET", run_key)
+if not raw then
+    return { "missing", "" }
+end
+local rec = cjson.decode(raw)
+if rec.status ~= "running" and rec.status ~= "stopping" then
+    return { "rejected", raw }
+end
+if tonumber(rec.owner_epoch or 0) ~= expected_epoch then
+    return { "rejected", raw }
+end
+if expected_ref ~= "" and tostring(rec.execution_ref or "") ~= expected_ref then
+    return { "rejected", raw }
+end
+
+local t = redis.call("TIME")
+local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
+
+local same_owner_stop = (
+    terminator_id ~= ""
+    and tostring(rec.supervisor_id or "") == terminator_id
+    and (allow_same_owner or rec.status == "stopping")
+)
+
+if not same_owner_stop then
+    local exp = tonumber(rec.owner_lease_expires_at)
+    if exp and exp > now then
+        return { "rejected", raw }
+    end
+
+    if remote_grace_str ~= "" and rec.status ~= "stopping" then
+        local grace = math.max(0, tonumber(remote_grace_str) or 0)
+        if exp and (exp + grace) > now then
+            return { "rejected", raw }
+        end
+        local hb = tonumber(rec.worker_heartbeat_at)
+        if hb and (hb + grace) > now then
+            return { "rejected", raw }
+        end
+    end
+end
+
+local cur_fenced = tonumber(rec.termination_fenced_epoch or 0) or 0
+if expected_epoch > cur_fenced then
+    rec.termination_fenced_epoch = expected_epoch
+end
+local encoded = cjson.encode(rec)
+redis.call("SET", run_key, encoded)
+return { "claimed", encoded }
+"""
+
 _RUN_RENEW_OWNER_LUA = """
 if redis.replicate_commands then
     pcall(redis.replicate_commands)
@@ -1584,7 +1801,8 @@ if not raw then
 end
 local rec = cjson.decode(raw)
 if rec.supervisor_id ~= supervisor_id
-    or tonumber(rec.owner_epoch or 0) ~= owner_epoch
+    or (tonumber(rec.owner_epoch or 0) or 0) ~= owner_epoch
+    or (tonumber(rec.termination_fenced_epoch or 0) or 0) >= owner_epoch
     or (rec.status ~= "running" and rec.status ~= "stopping") then
     return { "rejected", raw }
 end
@@ -1902,6 +2120,48 @@ _RUN_SERVER_TIME_LUA = """
 return redis.call("TIME")
 """
 
+# Single-slot atomic backfill for legacy status-set members into `runs:queued` / `runs:lease_exp`.
+# KEYS: [1] status_set_key, [2] target_zset_key, [3..2+N] run_keys[1..N]
+# ARGV: [1] mode ("queued"|"active"), [2..1+N] run_ids[1..N]
+_RUN_BACKFILL_INDEX_BATCH_LUA = """
+local status_set_key = KEYS[1]
+local target_zset_key = KEYS[2]
+local mode = ARGV[1] or ""
+local added = 0
+local count = #ARGV - 1
+for i = 1, count do
+    local rid = ARGV[i + 1]
+    local rkey = KEYS[i + 2]
+    local raw = redis.call("GET", rkey)
+    if not raw then
+        redis.call("SREM", status_set_key, rid)
+        redis.call("ZREM", target_zset_key, rid)
+    else
+        local ok, rec = pcall(cjson.decode, raw)
+        if not ok or type(rec) ~= "table" then
+            redis.call("SREM", status_set_key, rid)
+        elseif mode == "queued" then
+            if rec.status == "queued" then
+                local score = tonumber(rec.created_at or 0) or 0
+                added = added + (tonumber(redis.call("ZADD", target_zset_key, "NX", score, rid)) or 0)
+            else
+                redis.call("SREM", status_set_key, rid)
+                redis.call("ZREM", target_zset_key, rid)
+            end
+        else
+            if rec.status == "running" or rec.status == "stopping" then
+                local score = tonumber(rec.owner_lease_expires_at) or 0
+                added = added + (tonumber(redis.call("ZADD", target_zset_key, "NX", score, rid)) or 0)
+            else
+                redis.call("SREM", status_set_key, rid)
+                redis.call("ZREM", target_zset_key, rid)
+            end
+        end
+    end
+end
+return added
+"""
+
 _RUN_TRANSITION_LUA = """
 local run_key = KEYS[1]
 local old_status_key = KEYS[2]
@@ -1998,7 +2258,18 @@ class RedisRunStore(RunStore):
         self._script_confirm_activation = self._redis.register_script(
             _RUN_CONFIRM_ACTIVATION_LUA
         )
+        self._script_record_launch_intent = self._redis.register_script(
+            _RUN_RECORD_LAUNCH_INTENT_LUA
+        )
+        self._script_claim_termination = self._redis.register_script(
+            _RUN_CLAIM_TERMINATION_LUA
+        )
         self._script_renew_owner = self._redis.register_script(_RUN_RENEW_OWNER_LUA)
+        self._script_backfill_index_batch = self._redis.register_script(
+            _RUN_BACKFILL_INDEX_BATCH_LUA
+        )
+        self._last_index_backfill_at: float = 0.0
+        self._index_backfill_interval_seconds: float = 30.0
         self._script_release_owner = self._redis.register_script(_RUN_RELEASE_OWNER_LUA)
         self._script_worker_event = self._redis.register_script(_RUN_WORKER_EVENT_LUA)
         self._script_check_lease = self._redis.register_script(_RUN_CHECK_LEASE_LUA)
@@ -2179,6 +2450,61 @@ class RedisRunStore(RunStore):
         counts = pipe.execute()
         return sum(int(c or 0) for c in counts)
 
+    def backfill_active_indexes(self, *, batch_size: int = 200) -> int:
+        """
+        Idempotently backfill `runs:lease_exp` and `runs:queued` sorted-set indexes
+        from legacy status sets (`runs:status:queued|running|stopping`) using bounded
+        SSCAN chunks and single-slot atomic Lua verification so rolling upgrades never
+        miss legacy runs, resurrect terminal runs, or block Redis on large sets.
+        """
+        chunk_size = max(1, int(batch_size))
+        backfilled = 0
+
+        def _scan_and_backfill(
+            status_set_key: str, target_zset_key: str, mode: str
+        ) -> int:
+            added_total = 0
+            cursor: Any = 0
+            while True:
+                cursor, raw_members = self._redis.sscan(
+                    status_set_key, cursor=cursor, count=chunk_size
+                )
+                ids = [_decode_str(m) for m in (raw_members or ()) if m]
+                for idx in range(0, len(ids), chunk_size):
+                    batch = ids[idx : idx + chunk_size]
+                    if not batch:
+                        continue
+                    keys = [status_set_key, target_zset_key] + [
+                        self._run_key(rid) for rid in batch
+                    ]
+                    res = self._script_backfill_index_batch(
+                        keys=keys,
+                        args=[mode, *batch],
+                    )
+                    added_total += int(res or 0)
+                if int(cursor or 0) == 0:
+                    break
+            return added_total
+
+        backfilled += _scan_and_backfill(
+            self._status_keys[RunStatus.QUEUED], self._queued_key, "queued"
+        )
+        for st in (RunStatus.RUNNING, RunStatus.STOPPING):
+            backfilled += _scan_and_backfill(
+                self._status_keys[st], self._lease_exp_key, "active"
+            )
+        self._last_index_backfill_at = time.monotonic()
+        return backfilled
+
+    def _maybe_backfill_active_indexes(self) -> None:
+        now_mono = time.monotonic()
+        if (
+            self._last_index_backfill_at <= 0.0
+            or (now_mono - self._last_index_backfill_at)
+            >= self._index_backfill_interval_seconds
+        ):
+            self.backfill_active_indexes()
+
     def list_expired_active_runs(
         self,
         *,
@@ -2186,6 +2512,7 @@ class RedisRunStore(RunStore):
         limit: int = 200,
         offset: int = 0,
     ) -> List[RunRecord]:
+        self._maybe_backfill_active_indexes()
         eff_now = self.server_time() if now is None else float(now)
         eff_offset = max(0, int(offset))
         eff_limit = max(0, int(limit))
@@ -2231,6 +2558,7 @@ class RedisRunStore(RunStore):
         limit: int = 200,
         offset: int = 0,
     ) -> List[RunRecord]:
+        self._maybe_backfill_active_indexes()
         eff_offset = max(0, int(offset))
         eff_limit = max(0, int(limit))
         if eff_limit == 0:
@@ -2445,6 +2773,60 @@ class RedisRunStore(RunStore):
                 "1" if allow_expired_takeover else "0",
                 str(execution_backend or ""),
                 "" if expected_owner_epoch is None else str(int(expected_owner_epoch)),
+            ],
+        )
+        status = _decode_str(res[0])
+        raw = _decode_str(res[1]) if res[1] else ""
+        if status == "missing" or not raw:
+            return None, False
+        rec = self._decode_record(raw)
+        return rec, status == "claimed"
+
+    def record_launch_intent(
+        self,
+        run_id: str,
+        supervisor_id: str,
+        owner_epoch: int,
+        *,
+        execution_backend: str,
+        execution_ref: str,
+    ) -> Tuple[Optional[RunRecord], bool]:
+        res = self._script_record_launch_intent(
+            keys=[self._run_key(run_id)],
+            args=[
+                supervisor_id,
+                int(owner_epoch),
+                str(execution_backend or ""),
+                str(execution_ref or ""),
+            ],
+        )
+        status = _decode_str(res[0])
+        raw = _decode_str(res[1]) if res[1] else ""
+        if status == "missing" or not raw:
+            return None, False
+        rec = self._decode_record(raw)
+        return rec, status == "recorded"
+
+    def claim_termination(
+        self,
+        run_id: str,
+        *,
+        expected_owner_epoch: int,
+        terminator_id: str,
+        require_remote_grace_seconds: Optional[float] = None,
+        expected_execution_ref: Optional[str] = None,
+        allow_same_owner: bool = False,
+    ) -> Tuple[Optional[RunRecord], bool]:
+        res = self._script_claim_termination(
+            keys=[self._run_key(run_id)],
+            args=[
+                int(expected_owner_epoch),
+                ""
+                if require_remote_grace_seconds is None
+                else repr(max(0.0, float(require_remote_grace_seconds))),
+                "" if expected_execution_ref is None else str(expected_execution_ref),
+                str(terminator_id or ""),
+                "1" if allow_same_owner else "0",
             ],
         )
         status = _decode_str(res[0])

@@ -5,6 +5,7 @@ monotonic owner_epoch fencing, two-phase worker activation handshake, and OS
 process birth-time identity verification.
 """
 
+import inspect
 import json
 import os
 import shutil
@@ -428,6 +429,78 @@ class WorkerSupervisor:
             "store_config": self._extract_worker_store_config(),
         }
 
+        # C4: For remote backends with deterministic execution_ref (e.g. Kubernetes Jobs),
+        # durably persist launch intent (`ActivationStage.SPAWNED` + `execution_ref`) BEFORE
+        # calling `spawn()` so a crash between remote create and activation confirmation
+        # cannot cause a takeover supervisor to spawn a duplicate remote job.
+        prepare_fn = self.execution_backend.prepare_execution_ref
+        try:
+            sig = inspect.signature(prepare_fn)
+            accepts_host_id = "host_id" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD
+                for p in sig.parameters.values()
+            )
+        except (TypeError, ValueError):
+            accepts_host_id = False
+        if accepts_host_id:
+            planned_ref = prepare_fn(
+                run_id=claimed_record.run_id,
+                owner_epoch=owner_epoch,
+                host_id=self.host_id,
+            )
+        else:
+            planned_ref = prepare_fn(
+                run_id=claimed_record.run_id,
+                owner_epoch=owner_epoch,
+            )
+        intent_rec: Optional[RunRecord] = None
+        if planned_ref:
+            intent_rec, intent_ok = self.store.record_launch_intent(
+                claimed_record.run_id,
+                self.supervisor_id,
+                owner_epoch,
+                execution_backend=self.execution_backend.backend_name,
+                execution_ref=planned_ref,
+            )
+            if not intent_ok or intent_rec is None:
+                log.warning(
+                    "Supervisor %s lost ownership before persisting launch intent for run_id=%s (epoch=%s)",
+                    self.supervisor_id,
+                    claimed_record.run_id,
+                    owner_epoch,
+                )
+                return True
+            if intent_rec.status == RunStatus.STOPPING or self._stop_event.is_set():
+                log.info(
+                    "Supervisor %s aborting spawn for run_id=%s (epoch=%s) after launch intent: status=%s stop_requested=%s",
+                    self.supervisor_id,
+                    claimed_record.run_id,
+                    owner_epoch,
+                    intent_rec.status.value,
+                    self._stop_event.is_set(),
+                )
+                self.store.release_owner(
+                    claimed_record.run_id,
+                    self.supervisor_id,
+                    owner_epoch,
+                    final_status=RunStatus.STOPPED,
+                )
+                return True
+        elif self._stop_event.is_set():
+            log.info(
+                "Supervisor %s aborting spawn for run_id=%s (epoch=%s): supervisor stopping",
+                self.supervisor_id,
+                claimed_record.run_id,
+                owner_epoch,
+            )
+            self.store.release_owner(
+                claimed_record.run_id,
+                self.supervisor_id,
+                owner_epoch,
+                final_status=RunStatus.STOPPED,
+            )
+            return True
+
         try:
             execution = self.execution_backend.spawn(
                 run_id=claimed_record.run_id,
@@ -449,6 +522,41 @@ class WorkerSupervisor:
                 claimed_record.run_id,
                 redacted_exc,
             )
+            if planned_ref and intent_rec is not None:
+                # C4: Because `planned_ref` may have already been created remotely before
+                # spawn() raised (e.g. HTTP timeout / 5xx), verify it is terminated/absent
+                # before releasing to terminal FAILED; otherwise mark STOPPING so
+                # reconcile_runs() closes the loop without orphaning a live remote job.
+                cleanup_verified = False
+                try:
+                    term_res = self.execution_backend.terminate(
+                        intent_rec,
+                        grace_period_seconds=self.grace_period_seconds,
+                    )
+                    cleanup_verified = bool(term_res.terminated and term_res.verified)
+                except Exception as term_exc:
+                    log.warning(
+                        "Failed to verify remote cleanup of planned_ref=%s after spawn error for run_id=%s: %s",
+                        planned_ref,
+                        claimed_record.run_id,
+                        redact_exception(term_exc),
+                    )
+                if not cleanup_verified:
+                    def _mark_spawn_cleanup_pending(rec: RunRecord) -> None:
+                        if (
+                            rec.supervisor_id == self.supervisor_id
+                            and int(rec.owner_epoch or 0) == int(owner_epoch)
+                            and rec.status == RunStatus.RUNNING
+                        ):
+                            rec.status = RunStatus.STOPPING
+                            rec.error = f"Spawn failed (pending remote cleanup): {redacted_exc}"
+
+                    self.store.transition(
+                        claimed_record.run_id,
+                        expected_statuses=(RunStatus.RUNNING,),
+                        updater=_mark_spawn_cleanup_pending,
+                    )
+                    return True
             self.store.release_owner(
                 claimed_record.run_id,
                 self.supervisor_id,
@@ -646,6 +754,25 @@ class WorkerSupervisor:
             and record.execution_backend == self.execution_backend.backend_name
             and record.execution_ref is not None
         ):
+            _, term_claimed = self.store.claim_termination(
+                cmd.run_id,
+                expected_owner_epoch=int(record.owner_epoch or 0),
+                terminator_id=self.supervisor_id,
+                require_remote_grace_seconds=None,
+                expected_execution_ref=record.execution_ref,
+                allow_same_owner=(record.supervisor_id == self.supervisor_id),
+            )
+            if not term_claimed:
+                if record.status == RunStatus.RUNNING:
+                    def _mark_stopping_refreshed(rec: RunRecord):
+                        rec.status = RunStatus.STOPPING
+
+                    self.store.transition(
+                        cmd.run_id,
+                        expected_statuses=(RunStatus.RUNNING,),
+                        updater=_mark_stopping_refreshed,
+                    )
+                return True
             term = self.execution_backend.terminate(
                 record, grace_period_seconds=self.grace_period_seconds
             )
@@ -663,9 +790,31 @@ class WorkerSupervisor:
                         record, force_stopped=True, termination_unverified=False
                     )
                 return True
+            if record.status == RunStatus.RUNNING:
+                def _mark_stopping_after_failed_term(rec: RunRecord):
+                    rec.status = RunStatus.STOPPING
+
+                self.store.transition(
+                    cmd.run_id,
+                    expected_statuses=(RunStatus.RUNNING,),
+                    updater=_mark_stopping_after_failed_term,
+                )
+            log.warning(
+                "Supervisor %s remote termination unverified for run_id=%s (backend=%s ref=%s reason=%s); keeping STOPPING",
+                self.supervisor_id,
+                cmd.run_id,
+                record.execution_backend,
+                record.execution_ref,
+                term.reason,
+            )
+            return True
 
         # 2. Same-host local OS process termination with birth-time verification
-        if record.host_id == self.host_id and record.pid is not None:
+        if (
+            record.host_id == self.host_id
+            and record.pid is not None
+            and (not record.execution_backend or record.execution_backend == "local_process")
+        ):
             terminated = self._terminate_orphaned_pid(
                 record.pid,
                 cmd.run_id,
@@ -684,8 +833,17 @@ class WorkerSupervisor:
                     self._apply_reconciled_terminal(
                         record, force_stopped=True, termination_unverified=False
                     )
-            return True
+                return True
 
+        if record.status == RunStatus.RUNNING:
+            def _mark_stopping_unverified(rec: RunRecord):
+                rec.status = RunStatus.STOPPING
+
+            self.store.transition(
+                cmd.run_id,
+                expected_statuses=(RunStatus.RUNNING,),
+                updater=_mark_stopping_unverified,
+            )
         log.warning(
             "Supervisor %s cannot verify remote/unowned process for run_id=%s "
             "(owner=%s host=%s backend=%s pid=%s ref=%s); keeping STOPPING",
@@ -1055,6 +1213,22 @@ class WorkerSupervisor:
                         if rec.status == RunStatus.STOPPING or (
                             lease_dead_past_grace and hb_dead_past_grace
                         ):
+                            # C5: Atomically verify lease/heartbeat expiry and fence owner_epoch
+                            # renewal BEFORE sending any remote DELETE/terminate request!
+                            grace_req = (
+                                None
+                                if rec.status == RunStatus.STOPPING
+                                else self.remote_dead_grace_seconds
+                            )
+                            _, term_claimed = self.store.claim_termination(
+                                rec.run_id,
+                                expected_owner_epoch=int(rec.owner_epoch or 0),
+                                terminator_id=self.supervisor_id,
+                                require_remote_grace_seconds=grace_req,
+                                expected_execution_ref=rec.execution_ref,
+                            )
+                            if not term_claimed:
+                                continue
                             term_res = self.execution_backend.terminate(
                                 rec, grace_period_seconds=self.grace_period_seconds
                             )
@@ -1130,6 +1304,15 @@ class WorkerSupervisor:
                             reconciled += 1
                             removed_on_page += 1
                     elif rec.status == RunStatus.STOPPING:
+                        _, term_claimed = self.store.claim_termination(
+                            rec.run_id,
+                            expected_owner_epoch=int(rec.owner_epoch or 0),
+                            terminator_id=self.supervisor_id,
+                            require_remote_grace_seconds=None,
+                            expected_execution_ref=rec.execution_ref,
+                        )
+                        if not term_claimed:
+                            continue
                         term_res = self.execution_backend.terminate(
                             rec, grace_period_seconds=self.grace_period_seconds
                         )

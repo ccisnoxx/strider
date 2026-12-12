@@ -27,7 +27,7 @@ from typing import Any, Callable, Dict, Optional, Tuple
 from strider.control.models import RunStatus
 from strider.control.process_identity import get_process_birth_time
 from strider.core.exceptions import SpiderRuntimeError
-from strider.core.runtime import RuntimeExecutor
+from strider.core.runtime import RunResult, RuntimeExecutor
 from strider.utils.log import log
 from strider.utils.redact import redact_exception
 
@@ -132,6 +132,74 @@ def _connect_worker_store(store_config: Optional[Dict[str, Any]]):
         return None, None
 
 
+def _try_extract_run_result_dict(val: Any) -> Optional[Dict[str, Any]]:
+    if val is None:
+        return None
+    if isinstance(val, RunResult):
+        return val.to_dict()
+    to_dict_fn = getattr(val, "to_dict", None)
+    if not callable(to_dict_fn):
+        return None
+    try:
+        parsed = to_dict_fn()
+    except Exception:
+        return None
+    if (
+        isinstance(parsed, dict)
+        and isinstance(parsed.get("delivery_status"), str)
+        and isinstance(parsed.get("execution_status"), str)
+    ):
+        return parsed
+    return None
+
+
+def _extract_result_and_executor(obj: Any) -> Tuple[Optional[Dict[str, Any]], Any]:
+    if obj is None:
+        return None, None
+    run_result_dict: Optional[Dict[str, Any]] = None
+    exec_ref: Any = None
+
+    def _has_config_holder(cand: Any) -> bool:
+        if cand is None:
+            return False
+        if isinstance(cand, RuntimeExecutor):
+            return True
+        ctx = getattr(cand, "context", None)
+        return ctx is not None and getattr(ctx, "config", None) is not None
+
+    # 1. Target itself returned a RunResult (or duck-typed object with to_dict())
+    if not hasattr(obj, "run_blocking") and not hasattr(obj, "run"):
+        run_result_dict = _try_extract_run_result_dict(obj)
+
+    # 2. obj.result (only accept valid to_dict() results so arbitrary attrs never shadow inner executor)
+    if run_result_dict is None:
+        run_result_dict = _try_extract_run_result_dict(getattr(obj, "result", None))
+
+    if _has_config_holder(obj):
+        exec_ref = obj
+
+    for attr_name in ("executor", "_runtime_adapter", "_task_runner"):
+        candidate = getattr(obj, attr_name, None)
+        if candidate is None:
+            continue
+        if run_result_dict is None:
+            run_result_dict = _try_extract_run_result_dict(
+                getattr(candidate, "result", None)
+            )
+        if exec_ref is None and _has_config_holder(candidate):
+            exec_ref = candidate
+        nested_exec = getattr(candidate, "executor", None)
+        if nested_exec is not None:
+            if exec_ref is None and _has_config_holder(nested_exec):
+                exec_ref = nested_exec
+            if run_result_dict is None:
+                run_result_dict = _try_extract_run_result_dict(
+                    getattr(nested_exec, "result", None)
+                )
+
+    return run_result_dict, exec_ref
+
+
 def _execute_worker_detailed(
     target_spec: str,
     run_id: str,
@@ -183,6 +251,8 @@ def _execute_worker_detailed(
     exit_code = 0
     error_msg: Optional[str] = None
     obj = None
+    run_result_dict: Optional[Dict[str, Any]] = None
+    exec_ref: Any = None
     try:
         if stop_event.is_set() or signal_received[0]:
             stop_event.set()
@@ -221,25 +291,20 @@ def _execute_worker_detailed(
                 signal.signal(sig_val, prev)
             except Exception:
                 pass
+        # Extract RunResult & executor reference BEFORE obj.close() so adapters that
+        # clear internal state during close() never erase delivery evidence.
+        run_result_dict, exec_ref = _extract_result_and_executor(obj)
         if obj is not None and hasattr(obj, "close"):
             try:
                 obj.close()
             except Exception:
                 pass
-
-    raw_result = getattr(obj, "result", None) if obj is not None else None
-    if raw_result is None and obj is not None:
-        inner_exec = getattr(obj, "executor", None)
-        if inner_exec is not None:
-            raw_result = getattr(inner_exec, "result", None)
-    run_result_dict: Optional[Dict[str, Any]] = None
-    if raw_result is not None and hasattr(raw_result, "to_dict"):
-        try:
-            parsed_rr = raw_result.to_dict()
-            if isinstance(parsed_rr, dict):
-                run_result_dict = parsed_rr
-        except Exception:
-            run_result_dict = None
+        if run_result_dict is None or exec_ref is None:
+            post_dict, post_exec = _extract_result_and_executor(obj)
+            if run_result_dict is None:
+                run_result_dict = post_dict
+            if exec_ref is None:
+                exec_ref = post_exec
 
     if signal_received[0]:
         return exit_code, RunStatus.STOPPED, error_msg, run_result_dict
@@ -248,16 +313,26 @@ def _execute_worker_detailed(
             delivery_status = str(run_result_dict.get("delivery_status") or "complete")
             if delivery_status == "complete":
                 return 0, RunStatus.SUCCEEDED, None, run_result_dict
-            exec_ref = obj if isinstance(obj, RuntimeExecutor) else getattr(obj, "executor", None)
             allow_partial = bool(
                 getattr(
                     getattr(getattr(exec_ref, "context", None), "config", None),
                     "allow_partial_success",
                     False,
                 )
+                or getattr(
+                    getattr(obj, "config", None),
+                    "allow_partial_success",
+                    False,
+                )
             )
-            if delivery_status == "partial_failure" and allow_partial:
+            if (
+                delivery_status == "partial_failure"
+                and allow_partial
+                and not run_result_dict.get("missing_evidence")
+            ):
                 return 0, RunStatus.SUCCEEDED, None, run_result_dict
+            missing_ev = run_result_dict.get("missing_evidence")
+            missing_suffix = f", missing_evidence={missing_ev}" if missing_ev else ""
             summary = (
                 f"Run delivery {delivery_status} "
                 f"(succeeded={run_result_dict.get('succeeded', 0)}, "
@@ -265,7 +340,8 @@ def _execute_worker_detailed(
                 f"uncertain={run_result_dict.get('uncertain', 0)}, "
                 f"pending_events={run_result_dict.get('pending_events', 0)}, "
                 f"failed_events={run_result_dict.get('failed_events', 0)}, "
-                f"shutdown_incomplete={run_result_dict.get('shutdown_incomplete', False)})"
+                f"shutdown_incomplete={run_result_dict.get('shutdown_incomplete', False)}"
+                f"{missing_suffix})"
             )
             return 1, RunStatus.FAILED, summary, run_result_dict
         return 0, RunStatus.SUCCEEDED, None, run_result_dict
