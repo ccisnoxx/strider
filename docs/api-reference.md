@@ -333,6 +333,46 @@ mem_queue = PartitionedQueueBackend.in_memory(num_partitions=4)
   - `MysqlBatchCoordinator(batch_record_table, batch_name, *, batch_interval_days=1.0, mysqldb=..., mysql_config=...)`：通过数据库分布式锁（`strider_batch:{table}`）协调多节点批次开合、进度统计与下一批次调度。
 - **核心编排器**：`TaskBatchRunner`，负责驱动 `TaskSource`、`BatchCoordinator` 与 `RuntimeExecutor` 协同运行。
 
+### 7.1 重新排队与任务结果
+
+同一业务轮次中租约过期，新的领取者继承已经提交的种子数据、有效请求树以及已登记的显式状态事件。
+`TaskStateEvent(task_id, state=0)` 成功把任务放回待办时，`requeue_epoch` 才加一；新轮次可提交新的种子数据。
+重排仍消耗任务源的尝试预算，预算耗尽时任务失败。跨轮次不要复用显式的事件或请求 ID；可以让框架自动生成。
+
+`runner.result.source_succeeded` 和 `source_failed` 统计已结束周期的任务源结果，按任务计数，不按请求、事件或领取次数计数。
+显式拒绝或重试耗尽计入失败。全部源任务失败时交付结果为 `failed`，有成功也有失败时为 `partial_failure`；
+遇到写入不确定或关闭未完成时优先报告对应状态。默认 Worker 对上述非完整交付返回非零退出码。
+已有的 `allow_partial_success` 只允许证据齐全的部分成功。
+
+### 7.2 运行期间向当前批次追加任务
+
+内存任务源和启用 `retain_seed=True` 的 Redis 任务源，在封批后把迟到输入留给下一批。
+MySQL 同库追加需要与关批共用批次行锁，使用 `MysqlBatchCoordinator.batch_input`：
+
+```python
+# batch 是 open_batch(task_source=source) 返回的已就绪 BatchInfo。
+with coordinator.batch_input(batch, task_source=source) as cursor:
+    cursor.execute(
+        "INSERT INTO tasks (url, state, batch_epoch) VALUES (%s, 0, %s)",
+        (url, batch.batch_epoch),
+    )
+```
+
+上下文负责提交或回滚。已封批、代次不匹配或尚未就绪时，进入上下文会抛出 `RuntimeError`。
+跨库追加不支持该接口；需要等下一批时，将新任务写为 `batch_epoch=0`，由下一次批次重置接收。
+直接用 SQL 指定当前代次、绕过批次行锁的写入不受封批保护。
+
+### 7.3 从旧版恢复未投递的任务状态
+
+计划升级必须先排空、停写并备份，禁止新旧版本共用同一队列或 Outbox 命名空间混跑。
+仅在 `7ec3043` 异常中断后恢复未投递事件时，确认旧进程全部退出并备份现场，沿用原 `run_id`、任务源、队列、派发表和 Outbox。
+`TaskBatchRunner.run_blocking()` 在开批、启动消费者和领取任务前检查历史显式状态；
+直接调用 `recover_unfinished_dispatches()` 时也会检查。能确认归属的事件按原 ID 交付，不要另建一条事件。
+
+证据缺失或冲突时会抛出 `MigrationError`；存储读取失败会向上抛出原异常。
+核对[冷切换检查表](review3-preflight.md)后重新启动。接管旧记录的自定义后端需要支持
+`EventOutboxStore.iter_active_task_states()` 和派发存储的 `list_legacy_intents()`、`restore_state_intent()`。
+
 ---
 
 ## 8. 隔离运行时内核（`strider.core.runtime`）
@@ -446,6 +486,9 @@ supervisor.start()
 | `GET /runs?limit=50` | 查询运行记录列表 | `200` |
 | `GET /runs/<run_id>` | 查询单个运行状态、子进程 PID、退出码与错误信息 | `200` / `404` |
 | `POST /runs/<run_id>/stop` | 发布 `stop` 命令，由 Supervisor 校验进程身份后发送 `SIGTERM` 触发优雅停机 | `202` / `404` |
+
+停止请求被接受不等于作业已终止。未确认终止时，运行记录保持 `stopping` 并继续占用配额。
+只有相应执行后端能核实远端作业状态；匹配当前所有者代次的终态回执也可用于恢复结算。
 
 ### 9.3 Worker 工厂函数规范
 

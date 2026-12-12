@@ -16,6 +16,7 @@ Key Phase-2 invariants:
 
 from abc import ABC, abstractmethod
 from collections import OrderedDict, deque
+from copy import deepcopy
 import math
 import threading
 import time
@@ -743,7 +744,7 @@ class InMemoryRunStore(RunStore):
                 bucket.discard(run_id)
 
     def _clone(self, rec: RunRecord) -> RunRecord:
-        return RunRecord.from_dict(rec.to_internal_dict())
+        return RunRecord.from_dict(deepcopy(rec.to_internal_dict()))
 
     def save(self, record: RunRecord) -> None:
         with self._lock:

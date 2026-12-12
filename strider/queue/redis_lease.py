@@ -106,6 +106,15 @@ local req_id = ARGV[1]
 local dead_ttl = tonumber(ARGV[2]) or 0
 local comp_ttl = tonumber(ARGV[3]) or 0
 local include_staged = ARGV[4] == '1'
+local function terminal_state(st)
+    if include_staged then
+        local raw = redis.call('HGET', staged_key, req_id)
+        if raw then
+            return st .. '|' .. tostring(cjson.decode(raw).publish_epoch or 0)
+        end
+    end
+    return st
+end
 
 if redis.call('ZSCORE', processing_key, req_id) then
     return 'leased'
@@ -117,7 +126,7 @@ if redis.call('ZSCORE', delayed_key, req_id) then
     return 'delayed'
 end
 if redis.call('ZSCORE', uncertain_key, req_id) then
-    return 'uncertain'
+    return terminal_state('uncertain')
 end
 local dead_score = redis.call('ZSCORE', dead_key, req_id)
 if dead_score then
@@ -128,7 +137,7 @@ if dead_score then
             return 'dead_expired'
         end
     end
-    return 'dead'
+    return terminal_state('dead')
 end
 if comp_ttl > 0 then
     local comp_score = redis.call('ZSCORE', completed_key, req_id)
@@ -293,6 +302,23 @@ if max_q > 0 then
     end
 end
 
+if ARGV[10] == '1' then
+    local staged_key = KEYS[14]
+    local epoch = tonumber(ARGV[9]) or 0
+    local old = redis.call('HGET', staged_key, req_id)
+    if old and (tonumber(cjson.decode(old).publish_epoch) or 0) >= epoch then return 0 end
+    local mraw = redis.call('HGET', meta_key, req_id)
+    local meta = mraw and cjson.decode(mraw) or {}
+    redis.call('HSET', staged_key, req_id, cjson.encode({
+        payload = redis.call('HGET', payload_key, req_id), priority = meta.priority or 300,
+        max_retries = meta.max_retries or 3, attempts = meta.attempts or 0,
+        last_error = meta.last_error, available_at = now + delay, staged_at = now,
+        publish_epoch = epoch, replay = true, replay_source = 'uncertain',
+        failed_at = redis.call('ZSCORE', uncertain_key, req_id), reset_attempts = reset_attempts == '1'
+    }))
+    if KEYS[15] and KEYS[15] ~= '' then redis.call('ZADD', KEYS[15], now, req_id) end
+    return 1
+end
 redis.call('ZREM', uncertain_key, req_id)
 redis.call('HDEL', uncertain_meta_key, req_id)
 redis.call('PERSIST', payload_key)
@@ -523,8 +549,15 @@ end
 local t = redis.call("TIME")
 local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
 
-local already_exists = redis.call("HEXISTS", payload_key, request_id) == 1
-if not already_exists and tombstone_ttl > 0 and completed_key and completed_key ~= "" then
+local is_replay = staged.replay == true
+local uncertain_replay = staged.replay_source == 'uncertain'
+local replay_key = uncertain_replay and KEYS[15] or dead_key
+if is_replay and redis.call("ZSCORE", replay_key, request_id) ~= staged.failed_at then
+    del_staged()
+    return 0
+end
+local already_exists = not is_replay and redis.call("HEXISTS", payload_key, request_id) == 1
+if not is_replay and not already_exists and tombstone_ttl > 0 and completed_key and completed_key ~= "" then
     local completed_at = redis.call("ZSCORE", completed_key, request_id)
     if completed_at then
         if (now - tonumber(completed_at)) < tombstone_ttl then
@@ -557,6 +590,15 @@ if max_queue_size > 0 then
 end
 
 del_staged()
+if is_replay then
+    redis.call("ZREM", replay_key, request_id)
+    if uncertain_replay then redis.call('HDEL', KEYS[16], request_id) end
+    if staged.reset_attempts and not uncertain_replay then
+        for i = 12, 14 do
+            if KEYS[i] and KEYS[i] ~= "" then redis.call("DEL", KEYS[i]) end
+        end
+    end
+end
 redis.call("PERSIST", payload_key)
 redis.call("PERSIST", meta_key)
 if dead_key and dead_key ~= "" then
@@ -573,6 +615,10 @@ local meta_obj = {
     last_error = cjson.null,
     publish_epoch = publish_epoch
 }
+if is_replay and not staged.reset_attempts then
+    meta_obj.attempts = tonumber(staged.attempts) or 0
+    meta_obj.last_error = staged.last_error or cjson.null
+end
 redis.call("HSET", payload_key, request_id, tostring(staged.payload or ""))
 redis.call("HSET", meta_key, request_id, cjson.encode(meta_obj))
 if available_at > now then
@@ -782,6 +828,7 @@ class RedisLeaseQueue(QueueBackend):
         distributed=True,
     )
     _supports_staged_publish: bool = True
+    _supports_staged_replay: bool = True
 
     @property
     def capabilities(self) -> QueueCapabilities:
@@ -1045,6 +1092,9 @@ class RedisLeaseQueue(QueueBackend):
                 return None, int(state_str.split(":", 1)[1])
             except (ValueError, TypeError):
                 return None, 0
+        if "|" in state_str:
+            terminal, staged_epoch = state_str.split("|", 1)
+            return QueueState(terminal), int(staged_epoch)
         return QueueState(state_str), None
 
     def enqueue(
@@ -1181,6 +1231,11 @@ class RedisLeaseQueue(QueueBackend):
                     self.key_lease,
                     parent_children_key,
                     self.key_staged_ts,
+                    self._key_progress_children(request_id),
+                    self._key_progress_sinks(request_id),
+                    self._key_progress_result(request_id),
+                    self.key_uncertain,
+                    self.key_uncertain_meta,
                 ],
                 args=[
                     request_id,
@@ -1803,6 +1858,8 @@ class RedisLeaseQueue(QueueBackend):
         *,
         reset_attempts: bool = True,
         delay_seconds: float = 0.0,
+        _publish_epoch: Optional[int] = None,
+        _staged: bool = False,
     ) -> bool:
         self._validate_identifier(request_id, "request_id")
         delay = self._validate_delay_seconds(delay_seconds)
@@ -1820,6 +1877,7 @@ class RedisLeaseQueue(QueueBackend):
                 self._key_progress_sinks(request_id),
                 self._key_progress_result(request_id),
                 self.key_staged,
+                self.key_staged_ts,
             ],
             args=[
                 "replay",
@@ -1828,6 +1886,8 @@ class RedisLeaseQueue(QueueBackend):
                 delay,
                 max_q,
                 self._dead_letter_ttl_arg(),
+                int(_publish_epoch or 0),
+                1 if _staged else 0,
             ],
         )
         code = int(res)
@@ -1988,6 +2048,8 @@ class RedisLeaseQueue(QueueBackend):
         action: str = "replay",
         reset_attempts: bool = True,
         delay_seconds: float = 0.0,
+        _publish_epoch: Optional[int] = None,
+        _staged: bool = False,
     ) -> bool:
         self._validate_identifier(request_id, "request_id")
         if action not in ("replay", "mark_completed"):
@@ -2013,6 +2075,7 @@ class RedisLeaseQueue(QueueBackend):
                 self.key_dead,
                 self.key_tombstone_evictions,
                 self.key_staged,
+                self.key_staged_ts,
             ],
             args=[
                 action,
@@ -2023,6 +2086,8 @@ class RedisLeaseQueue(QueueBackend):
                 self._tombstone_ttl_arg(),
                 int(self.governance.max_completed_tombstones or 0),
                 self._dead_letter_ttl_arg(),
+                int(_publish_epoch or 0),
+                1 if _staged else 0,
             ],
         )
         code = int(res or 0)

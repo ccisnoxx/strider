@@ -624,9 +624,15 @@ def test_p2_p3_control_plane_pagination_poison_tz_supervisor_and_flask(
     sup_reap._process_meta["run_receipt_stopped"] = {"owner_epoch": 1, "temp_dir": td2}
 
     assert sup_reap.reap_finished() == 2
-    assert not os.path.exists(td1)
+    # Store lookup failed for the first run. Preserve its receipt and handle,
+    # without preventing the second run from finalizing independently.
+    assert os.path.isdir(td1) and "run_bad_first" in sup_reap._processes
     assert not os.path.exists(td2)
     assert real_get("run_receipt_stopped").status == RunStatus.STOPPED
+    monkeypatch.setattr(mem_store, "get", real_get)
+    assert sup_reap.reap_finished() == 1
+    assert not os.path.exists(td1)
+    assert "run_bad_first" not in sup_reap._processes
 
     # 6. Flask API: unauthenticated rate limit blocks brute-force (429) without starving auth traffic,
     #    and GET /runs & GET /runs/<id> return 503 on store exceptions

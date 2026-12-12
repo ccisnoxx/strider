@@ -59,6 +59,7 @@ from strider.pipelines import (
 )
 from strider.pipelines.receipt import StaleFencingTokenError
 from strider.pipelines.sink_router import (
+    ItemDedupPlan,
     SinkCommitUncertaintyError,
     buckets_from_item_events as _buckets_from_item_events,
     compute_children_digest as _compute_children_digest,
@@ -350,6 +351,7 @@ class TaskResultManager:
         post_commit_event_dicts: List[Dict[str, Any]],
         has_custom_pipelines: bool,
         callbacks: List[Callable],
+        dedup_plan: ItemDedupPlan,
     ) -> str:
         cfg = self.context.config
         queue = self.context.queue
@@ -370,6 +372,8 @@ class TaskResultManager:
                 children_digest=children_digest,
                 children_replayable=True,
                 post_commit_events=tuple(post_commit_event_dicts),
+                raw_item_digest=dedup_plan.raw_digest,
+                item_dedup_decisions=dedup_plan.decisions,
             )
             try:
                 candidate = safe_dumps(full_tr.to_dict(), allow_bytes_envelope=True)
@@ -396,6 +400,8 @@ class TaskResultManager:
                 children_digest=children_digest,
                 children_replayable=bool(child_entries),
                 post_commit_events=tuple(post_commit_event_dicts),
+                raw_item_digest=dedup_plan.raw_digest,
+                item_dedup_decisions=dedup_plan.decisions,
             )
             try:
                 candidate = safe_dumps(
@@ -418,6 +424,8 @@ class TaskResultManager:
                 children_digest=children_digest,
                 children_replayable=False,
                 post_commit_events=(),
+                raw_item_digest=dedup_plan.raw_digest,
+                item_dedup_decisions=dedup_plan.decisions,
             )
             tr_json = safe_dumps(digest_only_tr.to_dict())
         return tr_json
@@ -596,12 +604,57 @@ class TaskResultManager:
                     }
                 )
 
+            dedup_plan = ItemDedupPlan()
+            replay_decisions = None
+            # Global item dedup already includes this request's successful writes.
+            # A digest-only/L2 retry must reuse the first selection, not filter its
+            # own rows out and manufacture a result conflict after sink progress.
+            if existing_task_result is not None and existing_task_result.raw_item_digest:
+                if len(existing_task_result.item_dedup_decisions) != len(items):
+                    if not self._try_reset_or_conflict(
+                        lease,
+                        f"Parsed item count changed on retry for request_id={lease.request_id}",
+                        enqueued_children=enqueued_children,
+                        committed_pipelines=committed_pipelines,
+                        has_staged_events=has_staged_events,
+                    ):
+                        return PreparedLeaseOutput(status="stale")
+                    force_overwrite_result = True
+                else:
+                    replay_decisions = existing_task_result.item_dedup_decisions
             buckets, item_events, has_custom_pipelines = _normalize_items_into_buckets(
                 items,
                 invoke_pre_to_db=True,
                 item_dedup=self.context.item_dedup,
                 allow_legacy_item_pipelines=cfg.pipeline.allow_legacy_item_pipelines,
+                dedup_plan=(
+                    dedup_plan
+                    if self.context.item_dedup is not None or replay_decisions is not None
+                    else None
+                ),
+                replay_decisions=replay_decisions,
             )
+            if (
+                replay_decisions is not None
+                and existing_task_result is not None
+                and existing_task_result.raw_item_digest != dedup_plan.raw_digest
+            ):
+                if not self._try_reset_or_conflict(
+                    lease,
+                    f"Raw item content changed on retry for request_id={lease.request_id}",
+                    enqueued_children=enqueued_children,
+                    committed_pipelines=committed_pipelines,
+                    has_staged_events=has_staged_events,
+                ):
+                    return PreparedLeaseOutput(status="stale")
+                force_overwrite_result = True
+                buckets, item_events, has_custom_pipelines = _normalize_items_into_buckets(
+                    items,
+                    invoke_pre_to_db=False,
+                    item_dedup=self.context.item_dedup,
+                    allow_legacy_item_pipelines=cfg.pipeline.allow_legacy_item_pipelines,
+                    dedup_plan=dedup_plan,
+                )
             now_ev_ts = time.time()
             bound_events = [
                 bind_runtime_event_with_task_context(
@@ -703,6 +756,7 @@ class TaskResultManager:
                     post_commit_event_dicts=post_commit_event_dicts,
                     has_custom_pipelines=has_custom_pipelines,
                     callbacks=callbacks,
+                    dedup_plan=dedup_plan,
                 )
                 save_status, stored_raw = queue.save_task_result(
                     lease.request_id,
@@ -1017,7 +1071,6 @@ class CommitCoordinator:
             and has_dispatcher_fn()
         )
         deferred_children: List[Dict[str, Any]] = []
-        deferred_child_ids: Set[str] = set()
         raw_max_children = getattr(
             getattr(queue, "governance", None), "max_children_per_task", None
         )
@@ -1047,6 +1100,7 @@ class CommitCoordinator:
                     self.context.notify_child_enqueue_aborted(lease.request_id, cid)
 
         initial_enqueued_children = frozenset(prepared.enqueued_children)
+        accounted_children = set(prepared.enqueued_children)
         seen_in_commit: Set[str] = set()
         for child_entry in prepared.child_entries:
             if lease.is_stale:
@@ -1061,10 +1115,8 @@ class CommitCoordinator:
             if (
                 max_children_limit > 0
                 and cid != lease.request_id
-                and cid not in prepared.enqueued_children
-                and cid not in deferred_child_ids
-                and len(prepared.enqueued_children | deferred_child_ids)
-                >= max_children_limit
+                and cid not in accounted_children
+                and len(accounted_children) >= max_children_limit
             ):
                 _abort_unstaged_deferred_if_lease_valid()
                 raise QueueLimitError(
@@ -1091,7 +1143,8 @@ class CommitCoordinator:
                 return CommitOutcome(status="stale")
             if pub_status == ChildPublishStatus.DEFERRED:
                 deferred_children.append(child_entry)
-                deferred_child_ids.add(cid)
+            if pub_status != ChildPublishStatus.SELF_SKIPPED:
+                accounted_children.add(cid)
 
         if lease.is_stale:
             self.context.record_stale()

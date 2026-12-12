@@ -576,7 +576,11 @@ class PartitionedQueueBackend(QueueBackend):
                 ):
                     reclaimed += 1
                 continue
-            st = shard.get_request_state(rid)
+            st, staged_epoch = shard.inspect_shard_state(rid)
+            if staged_epoch == epoch:
+                if self.coordinator.confirm_published(rid, expected_epoch=epoch):
+                    shard.activate_staged_publish(rid, publish_epoch=epoch)
+                continue
             if st in (QueueState.READY, QueueState.DELAYED, QueueState.LEASED):
                 self.coordinator.confirm_published(rid, expected_epoch=epoch)
             elif st in (QueueState.DEAD, QueueState.UNCERTAIN):
@@ -630,7 +634,7 @@ class PartitionedQueueBackend(QueueBackend):
             st, staged_ep = shard.inspect_shard_state(rid)
             if st in (QueueState.READY, QueueState.DELAYED, QueueState.LEASED):
                 continue
-            if st is None and staged_ep is not None and staged_ep == epoch:
+            if staged_ep is not None and staged_ep == epoch:
                 try:
                     act = shard.activate_staged_publish(rid, publish_epoch=epoch)
                 except QueueFullError:
@@ -670,6 +674,39 @@ class PartitionedQueueBackend(QueueBackend):
                 ):
                     reclaimed += 1
         return reclaimed
+
+    def has_unfinished_publications(self) -> bool:
+        """Coordinator inventory includes reservations not yet visible on shards."""
+        return self.coordinator.active_count() > 0
+
+    def recover_pending_publishes(self, *, limit: int = 64) -> None:
+        """Finish durable staged payloads using their existing admission, never steal epochs."""
+        for rid, route, _, state, epoch in self.coordinator.sample_active_routes(limit=limit):
+            shard = self._shard_for_route(route)
+            if shard is None:
+                continue
+            st, staged_epoch = shard.inspect_shard_state(rid)
+            if staged_epoch == epoch:
+                if not self.coordinator.confirm_published(rid, expected_epoch=epoch):
+                    continue
+                try:
+                    act = shard.activate_staged_publish(rid, publish_epoch=epoch)
+                except QueueFullError:
+                    continue
+                except QueueLimitError:
+                    self._release_published_and_abort_staged(rid, shard, publish_epoch=epoch)
+                    continue
+                if act == -3:
+                    self._release_published_and_abort_staged(rid, shard, publish_epoch=epoch)
+                elif act == 0:
+                    raise QueueConnectionError(f"Publish {rid!r} epoch={epoch} is unresolved")
+            elif state in ("R", "L") and st not in (QueueState.READY, QueueState.DELAYED, QueueState.LEASED):
+                # No staged payload yet: the live producer may still be writing it.
+                self.reconcile_coordinator_state(limit=limit)
+                info = self.coordinator.inspect_route(rid)
+                if info is not None and info[3] and info[2] == epoch:
+                    raise QueueConnectionError(f"Publish {rid!r} epoch={epoch} is still reserved")
+        self.reconcile_coordinator_state(limit=limit)
 
     def _admit_for_enqueue(
         self,
@@ -787,32 +824,18 @@ class PartitionedQueueBackend(QueueBackend):
                 # If the owning producer already wrote its staged entry for this exact epoch,
                 # respect the in-flight publish instead of stealing its epoch out from under it!
                 if staged_ep is not None and staged_ep == res.epoch:
-                    aged_staged = self._orphan_grace_seconds <= 0 or (
-                        res.admitted_at > 0
-                        and (self.coordinator.now() - res.admitted_at)
-                        >= self._orphan_grace_seconds
-                    )
-                    if not aged_staged:
-                        if require_confirmed_duplicate:
-                            raise QueueConnectionError(
-                                f"Staged publish in progress for request_id={request_id!r} "
-                                f"on route={res.route}; retry to confirm shard state"
-                            )
+                    assert existing_shard is not None
+                    # Resume the same immutable payload and epoch; do not replace the
+                    # live producer's reservation or admit a competing publication.
+                    if not self.coordinator.confirm_published(request_id, expected_epoch=res.epoch):
+                        continue
+                    act = existing_shard.activate_staged_publish(request_id, publish_epoch=res.epoch)
+                    if act == -3:
+                        self._release_published_and_abort_staged(request_id, existing_shard, publish_epoch=res.epoch)
+                        continue
+                    if act in (1, 2):
                         return "duplicate", 0
-                    if self.coordinator.evict_stale_route(
-                        request_id,
-                        min_age_seconds=self._orphan_grace_seconds,
-                        expected_epoch=res.epoch,
-                        allow_unconfirmed_evict=True,
-                    ):
-                        assert existing_shard is not None
-                        try:
-                            existing_shard.abort_staged_publish(
-                                request_id, publish_epoch=res.epoch
-                            )
-                        except Exception:
-                            pass
-                    continue
+                    raise QueueConnectionError(f"Staged publish {request_id!r} remains unresolved")
                 # Same-shard retry: atomically bump epoch in-place WITHOUT deleting route/active
                 # so no cross-band writer can slip in between eviction and re-admission!
                 if res.route == target_route:
@@ -860,6 +883,11 @@ class PartitionedQueueBackend(QueueBackend):
                 existing_shard = self._shard_for_route(res.route)
                 if existing_shard is not None:
                     st, staged_ep = existing_shard.inspect_shard_state(request_id)
+                    if staged_ep == res.epoch and st in (QueueState.DEAD, QueueState.UNCERTAIN):
+                        act = existing_shard.activate_staged_publish(request_id, publish_epoch=res.epoch)
+                        if act in (1, 2):
+                            return "duplicate", 0
+                        raise QueueConnectionError(f"Replay publish {request_id!r} remains unresolved")
                     if st is None:
                         if staged_ep is not None and staged_ep == res.epoch:
                             # Self-heal crash between confirm_published and activate_staged_publish
@@ -1134,8 +1162,10 @@ class PartitionedQueueBackend(QueueBackend):
             )
             return
         try:
-            st = shard.get_request_state(request_id)
+            st, staged_epoch = shard.inspect_shard_state(request_id)
         except Exception:
+            return
+        if staged_epoch is not None and staged_epoch == expected_epoch:
             return
         if st not in (QueueState.READY, QueueState.DELAYED, QueueState.LEASED):
             self.coordinator.release_active(
@@ -1402,6 +1432,8 @@ class PartitionedQueueBackend(QueueBackend):
         return False
 
     def ack(self, request_id: str, lease_token: str) -> bool:
+        info = self.coordinator.inspect_route(request_id)
+        epoch = info[2] if info is not None else 0
         for _, shard in self._ordered_shards_for(request_id):
             if shard.ack(request_id, lease_token):
                 self.coordinator.release_active(
@@ -1410,6 +1442,7 @@ class PartitionedQueueBackend(QueueBackend):
                     remove_route=True,
                     completed_ttl=self._tombstone_ttl(),
                     max_completed_tombstones=self._max_tombstones(),
+                    expected_epoch=epoch,
                 )
                 return True
         return False
@@ -1423,6 +1456,8 @@ class PartitionedQueueBackend(QueueBackend):
         error: str = "",
         force_dead: bool = False,
     ) -> int:
+        info = self.coordinator.inspect_route(request_id)
+        epoch = info[2] if info is not None else 0
         for _, shard in self._ordered_shards_for(request_id):
             code = shard.nack(
                 request_id,
@@ -1434,7 +1469,7 @@ class PartitionedQueueBackend(QueueBackend):
             if code != 0:
                 if code == 2:
                     self.coordinator.release_active(
-                        request_id, mark_completed=False, remove_route=False
+                        request_id, mark_completed=False, remove_route=False, expected_epoch=epoch
                     )
                 return code
         return 0
@@ -1469,23 +1504,11 @@ class PartitionedQueueBackend(QueueBackend):
                     req_n, dead_n, dead_ids = detailed_fn(
                         retry_delay_seconds=validated_delay, limit=remaining
                     )
-                if dead_ids:
-                    self.coordinator.release_many(dead_ids, remove_route=False)
+                # Generation-fenced coordinator reconciliation below releases dead slots.
             else:
                 req_n, dead_n = shard.reap_expired(
                     retry_delay_seconds=validated_delay, limit=remaining
                 )
-                if dead_n > 0:
-                    dead_entries = shard.get_dead_letters(
-                        limit=min(
-                            max(dead_n, 100),
-                            int(self.governance.max_reap_limit or 1000),
-                        )
-                    )
-                    if dead_entries:
-                        self.coordinator.release_many(
-                            [e.request_id for e in dead_entries], remove_route=False
-                        )
             total_requeued += req_n
             total_dead += dead_n
             remaining -= req_n + dead_n
@@ -2188,10 +2211,12 @@ class PartitionedQueueBackend(QueueBackend):
         lease_token: str,
         record: UncertaintyRecord,
     ) -> bool:
+        info = self.coordinator.inspect_route(request_id)
+        epoch = info[2] if info is not None else 0
         for _, shard in self._ordered_shards_for(request_id):
             if shard.record_uncertainty(request_id, lease_token, record):
                 self.coordinator.release_active(
-                    request_id, mark_completed=False, remove_route=False
+                    request_id, mark_completed=False, remove_route=False, expected_epoch=epoch
                 )
                 return True
         return False
@@ -2245,12 +2270,15 @@ class PartitionedQueueBackend(QueueBackend):
                 raise QueueFullError(
                     f"Partitioned queue active backlog reached global max_queue_size={self.governance.max_queue_size}"
                 )
+            staged = bool(getattr(shard, "_supports_staged_replay", False))
             try:
+                kwargs = {"_publish_epoch": replay_epoch, "_staged": True} if staged else {}
                 ok = shard.resolve_uncertainty(
                     request_id,
                     action=action,
                     reset_attempts=reset_attempts,
                     delay_seconds=validated_delay,
+                    **kwargs,
                 )
             except Exception as exc:
                 self._safe_release_failed_replay(
@@ -2262,9 +2290,12 @@ class PartitionedQueueBackend(QueueBackend):
                     request_id, shard, expected_epoch=replay_epoch
                 )
             else:
-                self.coordinator.confirm_published(
-                    request_id, expected_epoch=replay_epoch
-                )
+                confirmed = self.coordinator.confirm_published(request_id, expected_epoch=replay_epoch)
+                if staged:
+                    if not confirmed:
+                        shard.abort_staged_publish(request_id, publish_epoch=replay_epoch)
+                        return False
+                    return shard.activate_staged_publish(request_id, publish_epoch=replay_epoch) in (1, 2)
             return ok
 
         ok = shard.resolve_uncertainty(
@@ -2314,9 +2345,11 @@ class PartitionedQueueBackend(QueueBackend):
             raise QueueFullError(
                 f"Partitioned queue active backlog reached global max_queue_size={self.governance.max_queue_size}"
             )
+        staged = bool(getattr(shard, "_supports_staged_replay", False))
         try:
+            kwargs = {"_publish_epoch": replay_epoch, "_staged": True} if staged else {}
             ok = shard.replay_dead_letter(
-                request_id, reset_attempts=reset_attempts, delay_seconds=validated_delay
+                request_id, reset_attempts=reset_attempts, delay_seconds=validated_delay, **kwargs
             )
         except Exception as exc:
             self._safe_release_failed_replay(
@@ -2328,9 +2361,12 @@ class PartitionedQueueBackend(QueueBackend):
                 request_id, shard, expected_epoch=replay_epoch
             )
         else:
-            self.coordinator.confirm_published(
-                request_id, expected_epoch=replay_epoch
-            )
+            confirmed = self.coordinator.confirm_published(request_id, expected_epoch=replay_epoch)
+            if staged:
+                if not confirmed:
+                    shard.abort_staged_publish(request_id, publish_epoch=replay_epoch)
+                    return False
+                return shard.activate_staged_publish(request_id, publish_epoch=replay_epoch) in (1, 2)
         return ok
 
     def delete_dead_letter(self, request_id: str) -> bool:

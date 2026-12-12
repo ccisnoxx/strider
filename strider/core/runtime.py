@@ -183,6 +183,8 @@ class RunResult:
     failed_events: int = 0
     shutdown_incomplete: bool = False
     missing_evidence: Tuple[str, ...] = ()
+    source_succeeded: int = 0
+    source_failed: int = 0
 
     @property
     def is_complete(self) -> bool:
@@ -203,6 +205,8 @@ class RunResult:
             "failed_events": int(self.failed_events),
             "shutdown_incomplete": bool(self.shutdown_incomplete),
         }
+        if self.source_succeeded or self.source_failed:
+            out.update(source_succeeded=self.source_succeeded, source_failed=self.source_failed)
         if self.missing_evidence:
             out["missing_evidence"] = list(self.missing_evidence)
         return out
@@ -828,6 +832,7 @@ class RuntimeContext:
         on_task_finished: Optional[Callable[[str, str, Optional[str]], None]] = None,
         resolve_task_context: Optional[Callable[[str], Optional[Any]]] = None,
         on_task_state_event_staged: Optional[Callable[[str, str, int], Any]] = None,
+        on_task_state_intent: Optional[Callable[[RuntimeEvent], bool]] = None,
         on_task_state_event_committed: Optional[Callable[[str, str], None]] = None,
         on_task_state_event_rollback: Optional[Callable[[str, str], None]] = None,
     ):
@@ -1029,6 +1034,10 @@ class RuntimeContext:
         self._on_task_finished = on_task_finished
         self._resolve_task_context = resolve_task_context
         self._on_task_state_event_staged = on_task_state_event_staged
+        self._on_task_state_intent = on_task_state_intent
+        # TaskBatchRunner adds one final snapshot per drained cycle, not per claim.
+        self.source_succeeded = 0
+        self.source_failed = 0
         self._on_task_state_event_committed = on_task_state_event_committed
         self._on_task_state_event_rollback = on_task_state_event_rollback
         self.succeeded_count = 0
@@ -1596,7 +1605,7 @@ class RuntimeContext:
         entered_task_state: List[Tuple[str, str]] = []
         marked_for_rollback: List[Tuple[str, str]] = []
         try:
-            if callable(ts_cb):
+            if self._on_task_state_intent or ts_cb:
                 for ev in events:
                     if ev.event_type == "task_state":
                         pl = ev.payload or {}
@@ -1605,7 +1614,11 @@ class RuntimeContext:
                         if tid and disp_id:
                             if disp_id in pre_marked:
                                 continue
-                            newly_marked = ts_cb(tid, disp_id, int(pl.get("state", 1)))
+                            if self._on_task_state_intent:
+                                newly_marked = self._on_task_state_intent(ev)
+                            else:
+                                assert ts_cb is not None
+                                newly_marked = ts_cb(tid, disp_id, int(pl.get("state", 1)))
                             entered_task_state.append((tid, disp_id))
                             if newly_marked is not False:
                                 marked_for_rollback.append((tid, disp_id))
@@ -1765,10 +1778,37 @@ class RuntimeContext:
         log_error: bool = True,
     ) -> Tuple[bool, bool]:
         """Return (has_pending, outbox_query_failed)."""
+        # Remote dispatchers may finish events registered by this producer.
         with self._stats_lock:
-            if bool(self._pending_deferred_child_ids) or bool(
-                self._staging_deferred_child_counts
-            ):
+            pending = list(self._deferred_event_to_child.items())
+        for eid, cid in pending:
+            try:
+                rec = self.event_outbox.get_event(eid)
+            except Exception as exc:
+                if log_error:
+                    log.warning("Unable to reconcile deferred event %s: %s", eid, redact_exception(exc))
+                return True, True
+            queue_state = None
+            if rec is None:
+                try:
+                    queue_state = self.queue.get_request_state(cid)
+                except Exception as exc:
+                    if log_error:
+                        log.warning("Unable to verify deferred child %s: %s", cid, redact_exception(exc))
+                    return True, True
+            terminal_event = rec is not None and rec.status in (EventStatus.SUCCEEDED, EventStatus.DEAD)
+            if terminal_event or (rec is None and queue_state is not None):
+                with self._stats_lock:
+                    if self._deferred_event_to_child.get(eid) == cid:
+                        self._deferred_event_to_child.pop(eid, None)
+                        self._pending_deferred_child_ids.discard(cid)
+                        self._deferred_stage_seq += 1
+                if rec is not None and rec.status == EventStatus.DEAD:
+                    self.notify_task_finished(cid, "dead", rec.last_error or "Deferred child publish failed")
+                elif queue_state in (QueueState.DEAD, QueueState.UNCERTAIN):
+                    self.notify_task_finished(cid, "dead", "Deferred child reached failed queue state")
+        with self._stats_lock:
+            if self._pending_deferred_child_ids or self._staging_deferred_child_counts:
                 return True, False
         if include_outbox:
             has_type_fn = getattr(self.event_outbox, "has_active_event_type", None)
@@ -1784,6 +1824,10 @@ class RuntimeContext:
                     return True, True
         return False, False
 
+    def has_unfinished_publications(self) -> bool:
+        probe = getattr(self.queue, "has_unfinished_publications", None)
+        return bool(probe and probe())
+
     def has_pending_deferred_children(
         self,
         *,
@@ -1795,6 +1839,9 @@ class RuntimeContext:
             log_error=fail_closed,
         )
         if outbox_err:
+            with self._stats_lock:
+                if self._pending_deferred_child_ids or self._staging_deferred_child_counts:
+                    return True
             return bool(fail_closed)
         return pending
 
@@ -1813,7 +1860,8 @@ class RuntimeContext:
         try:
             rec = self.event_outbox.get_event(ev_id)
         except Exception:
-            return False
+            # A failed read is not evidence that a durable dependency vanished.
+            return True
         return rec is not None and rec.status in (
             EventStatus.PENDING,
             EventStatus.LEASED,
@@ -1825,10 +1873,7 @@ class RuntimeContext:
             return None
         idem_key = f"{self.run_id}:deferred_child:{cid}"
         ev_id = f"ev_def_{hashlib.sha256(idem_key.encode('utf-8')).hexdigest()[:24]}"
-        try:
-            rec = self.event_outbox.get_event(ev_id)
-        except Exception:
-            return None
+        rec = self.event_outbox.get_event(ev_id)
         return rec.status if rec is not None else None
 
     def _handle_deferred_child_publish(self, ev: RuntimeEvent) -> None:
@@ -1865,8 +1910,14 @@ class RuntimeContext:
         ):
             try:
                 q_state = self.queue.get_request_state(child_id)
-            except Exception:
-                q_state = None
+            except Exception as exc:
+                raise EventBackpressureRetryError(
+                    f"Unable to verify deferred child {child_id!r}: {exc}", delay_seconds=0.05
+                ) from exc
+            if q_state is None:
+                raise EventBackpressureRetryError(
+                    f"Deferred child {child_id!r} is not confirmed active", delay_seconds=0.05
+                )
             if q_state == QueueState.DEAD:
                 self.notify_task_finished(
                     child_id,
@@ -2516,8 +2567,11 @@ class ParserWorker(threading.Thread):
 class RuntimeExecutor:
     """Runs a RuntimeContext with owned ParserWorker + Reaper threads and clean shutdown."""
 
-    def __init__(self, context: RuntimeContext):
+    def __init__(
+        self, context: RuntimeContext, *, close_seed_parsers: Optional[Callable[[], None]] = None
+    ):
         self.context = context
+        self._close_seed_parsers = close_seed_parsers
         self._stop_event = threading.Event()
         self._state_lock = threading.Lock()
         self._workers: List[ParserWorker] = []
@@ -2539,6 +2593,7 @@ class RuntimeExecutor:
         self._reaper_thread_active = False
         self._deferred_close_armed = False
         self._finalized = False
+        self._finalizing = False
         self._result_finalized = False
         self._started_parsers: List[str] = []
         self._run_primary_parsers: Dict[str, Any] = {}
@@ -2649,6 +2704,8 @@ class RuntimeExecutor:
                 dead = int(getattr(q_stats, "dead", 0) or 0)
                 uncertain = int(getattr(q_stats, "uncertain", 0) or 0)
                 active_tasks = int(getattr(q_stats, "active", 0) or 0)
+                if not active_tasks and self.context.has_unfinished_publications():
+                    active_tasks = 1
                 queue_stats_ok = True
                 break
             except Exception as exc:
@@ -2704,6 +2761,8 @@ class RuntimeExecutor:
 
         succeeded = int(getattr(self.context, "succeeded_count", 0) or 0)
         shutdown_incomplete = bool(self.shutdown_incomplete)
+        source_succeeded = self.context.source_succeeded
+        source_failed = self.context.source_failed
 
         if execution_status == "failed":
             delivery_status = "failed"
@@ -2713,6 +2772,9 @@ class RuntimeExecutor:
             delivery_status = "incomplete"
         elif uncertain > 0:
             delivery_status = "uncertain"
+        elif source_failed:
+            # A successful parent request is not a successful source task.
+            delivery_status = "partial_failure" if source_succeeded else "failed"
         elif dead > 0 or failed_events > 0 or pending_events > 0:
             delivery_status = "partial_failure" if succeeded > 0 else "failed"
         elif missing_evidence:
@@ -2730,6 +2792,8 @@ class RuntimeExecutor:
             failed_events=failed_events,
             shutdown_incomplete=shutdown_incomplete,
             missing_evidence=missing_evidence,
+            source_succeeded=source_succeeded,
+            source_failed=source_failed,
         )
 
         if execution_status in ("failed", "stopped"):
@@ -2961,24 +3025,38 @@ class RuntimeExecutor:
         Order: drain event outbox -> close render downloaders -> end_callback/finish & close parsers -> close context.
         """
         with self._state_lock:
-            if self._finalized:
+            if self._finalized or self._finalizing:
                 return
-            self._finalized = True
+            self._finalizing = True
         dispatcher = self._event_dispatcher
-        self._event_dispatcher = None
-        self.context._on_events_staged = None
         if dispatcher is not None:
             try:
-                dispatcher.stop(
-                    drain_timeout=self.context.config.event_outbox_drain_timeout_seconds
-                )
+                if dispatcher.is_alive():
+                    dispatcher.stop(
+                        drain_timeout=self.context.config.event_outbox_drain_timeout_seconds
+                    )
             except Exception as exc:
                 log.warning("EventOutboxDispatcher stop error: %s", redact_exception(exc))
+            if dispatcher.is_alive():
+                self.shutdown_incomplete = True
+                self._capture_run_result(finalized=False, ignore_active_tasks=ignore_active_tasks)
+                with self._state_lock:
+                    self._finalizing = False
+                dispatcher.add_stopped_callback(
+                    lambda: self._finalize_run_resources(ignore_active_tasks=ignore_active_tasks)
+                )
+                return
+        self._event_dispatcher = None
+        self.context._on_events_staged = None
         try:
             self.context.close_render_downloaders()
         except Exception as exc:
             log.warning("close_render_downloaders error: %s", redact_exception(exc))
         try:
+            # Task seed parsers may share state with handlers, but must close
+            # before RunParser.finish tears down their run_state.
+            if self._close_seed_parsers is not None:
+                self._close_seed_parsers()
             self._finish_and_close_parsers()
         finally:
             try:
@@ -2991,6 +3069,8 @@ class RuntimeExecutor:
                 self.context.close()
             finally:
                 with self._state_lock:
+                    self._finalized = True
+                    self._finalizing = False
                     cbs = list(self._on_finalized_callbacks)
                     self._on_finalized_callbacks.clear()
                 for cb in cbs:
@@ -3339,6 +3419,12 @@ class RuntimeExecutor:
                 cfg.sanitized_dict(),
             )
             self.ensure_parsers_started()
+            recover = getattr(self.context.queue, "recover_pending_publishes", None)
+            if callable(recover):
+                try:
+                    recover()
+                except QueueConnectionError as exc:
+                    log.warning("Pending publish recovery will retry: %s", redact_exception(exc))
             min_idem_retention = max(
                 float(cfg.queue_governance.completed_tombstone_ttl_seconds or 0.0),
                 float(cfg.queue_governance.progress_ttl_seconds or 0.0),
@@ -3431,6 +3517,10 @@ class RuntimeExecutor:
                         self._event_dispatcher.wake()
                     try:
                         stats = self.context.queue.stats()
+                        recover = getattr(self.context.queue, "recover_pending_publishes", None)
+                        if stats.active == 0 and callable(recover):
+                            recover()
+                            stats = self.context.queue.stats()
                     except QueueConnectionError as exc:
                         log.warning(
                             "RuntimeExecutor stats transient error: %s",
@@ -3486,6 +3576,7 @@ class RuntimeExecutor:
                             continue
                         try:
                             recheck_stats = self.context.queue.stats()
+                            publications_pending = self.context.has_unfinished_publications()
                         except QueueConnectionError:
                             self._stop_event.wait(0.2)
                             continue
@@ -3506,6 +3597,7 @@ class RuntimeExecutor:
                             continue
                         if (
                             recheck_stats.active > 0
+                            or publications_pending
                             or recheck_pending
                             or self.context.deferred_stage_seq() != seq_before
                         ):

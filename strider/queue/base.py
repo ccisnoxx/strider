@@ -125,6 +125,8 @@ class TaskResult:
     children_replayable: bool = False
     post_commit_events: Tuple[Dict[str, Any], ...] = ()
     digest_version: int = 2
+    raw_item_digest: str = ""
+    item_dedup_decisions: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -139,6 +141,8 @@ class TaskResult:
             "children_replayable": bool(self.children_replayable),
             "post_commit_events": list(self.post_commit_events),
             "digest_version": int(self.digest_version),
+            "raw_item_digest": self.raw_item_digest,
+            "item_dedup_decisions": self.item_dedup_decisions,
         }
 
     @classmethod
@@ -164,6 +168,8 @@ class TaskResult:
             children_replayable=children_replayable,
             post_commit_events=tuple(data.get("post_commit_events") or ()),
             digest_version=digest_version,
+            raw_item_digest=str(data.get("raw_item_digest") or ""),
+            item_dedup_decisions=str(data.get("item_dedup_decisions") or ""),
         )
 
 
@@ -517,6 +523,7 @@ class QueueBackend(ABC):
     # Optional two-phase staged publish protocol used by PartitionedQueueBackend to
     # fence stale writers (publish_epoch) before making items claimable.
     _supports_staged_publish: bool = False
+    _supports_staged_replay: bool = False
 
     def activate_staged_publish(
         self,
@@ -1048,6 +1055,7 @@ class InMemoryLeaseQueue(QueueBackend):
         distributed=False,
     )
     _supports_staged_publish: bool = True
+    _supports_staged_replay: bool = True
 
     @property
     def capabilities(self) -> QueueCapabilities:
@@ -1321,7 +1329,17 @@ class InMemoryLeaseQueue(QueueBackend):
                     raise QueueLimitError(
                         f"Parent task {eff_parent_id!r} exceeded max_children_per_task={max_children}"
                     )
-            if request_id in self._payload or self._is_completed_locked(request_id, now):
+            is_replay = bool(staged.get("replay"))
+            uncertain_replay = staged.get("replay_source") == "uncertain"
+            if uncertain_replay:
+                uncertain = self._uncertain.get(request_id)
+                replay_time = uncertain.created_at if uncertain is not None else None
+            else:
+                replay_time = self._dead.get(request_id)
+            if is_replay and replay_time != staged["failed_at"]:
+                self._staged.pop(request_id, None)
+                return 0
+            if not is_replay and (request_id in self._payload or self._is_completed_locked(request_id, now)):
                 self._staged.pop(request_id, None)
                 if eff_parent_id is not None and eff_parent_id != "":
                     self._progress_children.setdefault(eff_parent_id, set()).add(
@@ -1338,12 +1356,19 @@ class InMemoryLeaseQueue(QueueBackend):
                         f"Queue backlog reached max_queue_size={max_q}"
                     )
             self._staged.pop(request_id, None)
+            if is_replay:
+                if uncertain_replay:
+                    self._uncertain.pop(request_id, None)
+                else:
+                    self._dead.pop(request_id, None)
+                    if staged["reset_attempts"]:
+                        self._clear_progress_locked(request_id)
             self._payload[request_id] = str(staged["payload"])
             self._meta[request_id] = {
                 "priority": int(staged["priority"]),
-                "attempts": 0,
+                "attempts": (int(staged["attempts"]) if is_replay and not staged["reset_attempts"] else 0),
                 "max_retries": int(staged["max_retries"]),
-                "last_error": None,
+                "last_error": (staged.get("last_error") if is_replay and not staged["reset_attempts"] else None),
                 "publish_epoch": int(publish_epoch),
             }
             available_at = float(staged["available_at"])
@@ -1382,6 +1407,8 @@ class InMemoryLeaseQueue(QueueBackend):
         self._validate_identifier(request_id, "request_id")
         now = self._clock()
         with self._lock:
+            staged = self._staged.get(request_id)
+            staged_epoch = int(staged["publish_epoch"]) if staged is not None else None
             if request_id in self._processing:
                 return QueueState.LEASED, None
             if request_id in self._ready:
@@ -1389,7 +1416,7 @@ class InMemoryLeaseQueue(QueueBackend):
             if request_id in self._delayed:
                 return QueueState.DELAYED, None
             if request_id in self._uncertain:
-                return QueueState.UNCERTAIN, None
+                return QueueState.UNCERTAIN, staged_epoch
             failed_at = self._dead.get(request_id)
             if failed_at is not None:
                 ttl = self.governance.dead_letter_ttl_seconds
@@ -1399,7 +1426,7 @@ class InMemoryLeaseQueue(QueueBackend):
                     self._meta.pop(request_id, None)
                     self._clear_progress_locked(request_id)
                 else:
-                    return QueueState.DEAD, None
+                    return QueueState.DEAD, staged_epoch
             if self._is_completed_locked(request_id, now):
                 return QueueState.SUCCEEDED, None
             staged = self._staged.get(request_id)
@@ -1904,6 +1931,8 @@ class InMemoryLeaseQueue(QueueBackend):
         *,
         reset_attempts: bool = True,
         delay_seconds: float = 0.0,
+        _publish_epoch: Optional[int] = None,
+        _staged: bool = False,
     ) -> bool:
         self._validate_identifier(request_id, "request_id")
         delay = self._validate_delay_seconds(delay_seconds)
@@ -1935,6 +1964,19 @@ class InMemoryLeaseQueue(QueueBackend):
                     raise QueueFullError(
                         f"Queue backlog reached max_queue_size={max_q}"
                     )
+            if _staged:
+                meta = self._meta[request_id]
+                previous = self._staged.get(request_id)
+                if previous is not None and int(previous["publish_epoch"]) >= int(_publish_epoch or 0):
+                    return False
+                self._staged[request_id] = {
+                    "payload": self._payload[request_id], "priority": meta["priority"],
+                    "available_at": now + delay, "max_retries": meta["max_retries"],
+                    "publish_epoch": int(_publish_epoch or 0), "staged_at": now,
+                    "replay": True, "failed_at": failed_at, "reset_attempts": reset_attempts,
+                    "attempts": meta["attempts"], "last_error": meta.get("last_error"),
+                }
+                return True
             self._dead.pop(request_id, None)
             meta = self._meta.setdefault(
                 request_id,
@@ -2063,6 +2105,8 @@ class InMemoryLeaseQueue(QueueBackend):
         action: str = "replay",
         reset_attempts: bool = True,
         delay_seconds: float = 0.0,
+        _publish_epoch: Optional[int] = None,
+        _staged: bool = False,
     ) -> bool:
         self._validate_identifier(request_id, "request_id")
         if action not in ("replay", "mark_completed"):
@@ -2097,6 +2141,21 @@ class InMemoryLeaseQueue(QueueBackend):
                     raise QueueFullError(
                         f"Queue backlog reached max_queue_size={max_q}"
                     )
+            if _staged:
+                meta = self._meta[request_id]
+                previous = self._staged.get(request_id)
+                if previous is not None and int(previous["publish_epoch"]) >= int(_publish_epoch or 0):
+                    return False
+                self._staged[request_id] = {
+                    "payload": self._payload[request_id], "priority": meta["priority"],
+                    "available_at": now + delay, "max_retries": meta["max_retries"],
+                    "publish_epoch": int(_publish_epoch or 0), "staged_at": now,
+                    "replay": True, "replay_source": "uncertain",
+                    "failed_at": self._uncertain[request_id].created_at,
+                    "reset_attempts": reset_attempts, "attempts": meta["attempts"],
+                    "last_error": meta.get("last_error"),
+                }
+                return True
             self._uncertain.pop(request_id, None)
             meta = self._meta.setdefault(
                 request_id,

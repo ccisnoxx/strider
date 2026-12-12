@@ -24,6 +24,7 @@ import uuid
 import warnings
 
 from strider.core.events import (
+    EventBackpressureRetryError,
     EventHandlerRegistry,
     EventOutboxStore,
     EventStatus,
@@ -82,7 +83,7 @@ from strider.network.item import Item
 from strider.network.request import Request
 from strider.pipelines import BasePipeline, DELIVERY_GUARANTEE_AT_LEAST_ONCE
 from strider.pipelines.receipt import SinkReceiptStore
-from strider.queue.base import QueueBackend, QueueState
+from strider.queue.base import QueueBackend, QueueConnectionError, QueueState
 from strider.utils.log import log
 from strider.utils.perfect_dict import PerfectDict
 from strider.utils.redact import QueueFieldEncryptor, redact_exception, redact_text
@@ -193,6 +194,18 @@ class BatchInfo:
     fail_count: int = 0
     batch_epoch: int = 0
     opening_stage: str = BatchOpeningStage.READY.value
+
+
+@dataclass(frozen=True)
+class _RoundAdvance:
+    """A single fenced transition from one immutable dispatch round to the next."""
+
+    store: TaskDispatchStore
+    dispatch: TaskDispatchRecord
+
+    def apply(self) -> None:
+        if not self.store.bump_requeue_epoch_for_dispatch(self.dispatch.dispatch_id):
+            raise RuntimeError("Cannot advance a missing task dispatch")
 
 
 class TaskSource(ABC):
@@ -420,6 +433,7 @@ class InMemoryTaskSource(TaskSource):
         )
         self._clock = clock
         self._current_batch_epoch: int = 0
+        self._sealed_epoch: Optional[int] = None
         self._order: List[str] = []
         self._tasks: Dict[str, Dict[str, Any]] = {}
         if initial_tasks:
@@ -459,7 +473,9 @@ class InMemoryTaskSource(TaskSource):
                 "lease_expires_at": None,
                 "attempt": 0,
                 "last_error": None,
-                "batch_epoch": self._current_batch_epoch,
+                "batch_epoch": self._current_batch_epoch + int(
+                    self._sealed_epoch == self._current_batch_epoch
+                ),
             }
         return tid
 
@@ -616,6 +632,7 @@ class InMemoryTaskSource(TaskSource):
         permanent: bool = False,
         allow_unguarded: bool = False,
         batch_epoch: Optional[int] = None,
+        _advance: Optional[_RoundAdvance] = None,
     ) -> bool:
         tid = str(task_id)
         if not lease_token:
@@ -638,6 +655,8 @@ class InMemoryTaskSource(TaskSource):
                     return False
             elif lease_token and entry["lease_token"] != lease_token:
                 return False
+            if _advance and not permanent and entry["attempt"] <= self._max_retries:
+                _advance.apply()
             entry["lease_token"] = ""
             entry["lease_expires_at"] = None
             if error:
@@ -712,6 +731,18 @@ class InMemoryTaskSource(TaskSource):
         return count
 
     def task_counts(self, *, batch_epoch: Optional[int] = None) -> Dict[str, int]:
+        with self._lock:
+            return self._counts_locked(batch_epoch)
+
+    def seal_batch(self, batch_epoch: int) -> Dict[str, int]:
+        """Fence add_task under the same lock as the last empty check."""
+        with self._lock:
+            counts = self._counts_locked(batch_epoch)
+            if self._current_batch_epoch == batch_epoch and not (counts["todo"] or counts["doing"]):
+                self._sealed_epoch = batch_epoch
+            return counts
+
+    def _counts_locked(self, batch_epoch: Optional[int]) -> Dict[str, int]:
         counts = {
             "total": 0,
             "done": 0,
@@ -720,22 +751,21 @@ class InMemoryTaskSource(TaskSource):
             "doing": 0,
             "todo": 0,
         }
-        with self._lock:
-            for entry in self._tasks.values():
-                if batch_epoch is not None and int(entry.get("batch_epoch", 0)) != int(batch_epoch):
-                    continue
-                counts["total"] += 1
-                st = entry["state"]
-                if st == 0:
-                    counts["todo"] += 1
-                elif st == 2:
-                    counts["doing"] += 1
-                elif st == 1:
-                    counts["succeeded"] += 1
-                    counts["done"] += 1
-                elif st == -1:
-                    counts["failed"] += 1
-                    counts["done"] += 1
+        for entry in self._tasks.values():
+            if batch_epoch is not None and int(entry.get("batch_epoch", 0)) != int(batch_epoch):
+                continue
+            counts["total"] += 1
+            st = entry["state"]
+            if st == 0:
+                counts["todo"] += 1
+            elif st == 2:
+                counts["doing"] += 1
+            elif st == 1:
+                counts["succeeded"] += 1
+                counts["done"] += 1
+            elif st == -1:
+                counts["failed"] += 1
+                counts["done"] += 1
         return counts
 
     def create_default_dispatch_store(self) -> Optional[Any]:
@@ -1375,6 +1405,7 @@ class MysqlTaskSource(TaskSource):
         permanent: bool = False,
         allow_unguarded: bool = False,
         batch_epoch: Optional[int] = None,
+        _advance: Optional[_RoundAdvance] = None,
     ) -> bool:
         self._ensure_schema_validated()
         use_epoch = batch_epoch is not None
@@ -1418,6 +1449,16 @@ class MysqlTaskSource(TaskSource):
         conn, cursor = self._db.get_connection()
         try:
             affected = cursor.execute(sql, params)
+            if affected and _advance:
+                cursor.execute(
+                    f"SELECT `{self._task_state}` FROM `{self._task_table}` WHERE `id` = %s",
+                    (task_id,),
+                )
+                if int(_fetch_one_drained(cursor)[0]) == 0:
+                    store = _advance.store
+                    assert isinstance(store, MysqlTaskDispatchStore)
+                    if not store.advance_round_on_cursor(cursor, _advance.dispatch.dispatch_id):
+                        raise RuntimeError("Cannot requeue a missing dispatch")
             conn.commit()
             return bool(affected)
         except Exception:
@@ -1578,14 +1619,6 @@ class MysqlTaskSource(TaskSource):
             self._db.close_connection(conn, own_cursor)
 
     def task_counts(self, *, batch_epoch: Optional[int] = None) -> Dict[str, int]:
-        counts = {
-            "total": 0,
-            "done": 0,
-            "succeeded": 0,
-            "failed": 0,
-            "doing": 0,
-            "todo": 0,
-        }
         if batch_epoch is not None:
             self.ensure_batch_epoch_ready()
             cond_sql = self._cond_and().replace("%", "%%")
@@ -1606,6 +1639,27 @@ class MysqlTaskSource(TaskSource):
                 f"{self._cond_where()} GROUP BY `{self._task_state}`"
             )
             rows = self._db.find(sql) or ()
+        return self._counts_from_rows(rows)
+
+    def locked_batch_counts(self, cursor: Any, batch_epoch: int) -> Dict[str, int]:
+        cond_sql = self._cond_and().replace("%", "%%")
+        cursor.execute(
+            f"SELECT `{self._task_state}`, COUNT(1) FROM `{self._task_table}` "
+            f"WHERE `batch_epoch` = %s{cond_sql} GROUP BY `{self._task_state}` FOR UPDATE",
+            (batch_epoch,),
+        )
+        return self._counts_from_rows(cursor.fetchall() or ())
+
+    @staticmethod
+    def _counts_from_rows(rows: Sequence[Any]) -> Dict[str, int]:
+        counts = {
+            "total": 0,
+            "done": 0,
+            "succeeded": 0,
+            "failed": 0,
+            "doing": 0,
+            "todo": 0,
+        }
         for state, cnt in rows:
             n = int(cnt or 0)
             counts["total"] += n
@@ -1643,6 +1697,8 @@ _REDIS_TASK_ADD_LUA = """
 local pending_key = KEYS[1]
 local payloads_key = KEYS[2]
 local seed_key = KEYS[3]
+local sealed = redis.call('GET', KEYS[4])
+local next_batch = sealed and sealed == redis.call('GET', KEYS[5])
 
 local score = tonumber(ARGV[1]) or 0
 local retain_seed = tonumber(ARGV[2]) or 0
@@ -1652,9 +1708,16 @@ local added = 0
 for _, item in ipairs(entries) do
     local tid = item[1]
     local payload = item[2]
-    redis.call('HSET', payloads_key, tid, payload)
-    added = added + tonumber(redis.call('ZADD', pending_key, score, tid))
-    if retain_seed == 1 then
+    if next_batch then
+        if retain_seed ~= 1 then
+            return redis.error_reply('Task batch is sealed; next-batch staging requires retain_seed')
+        end
+        added = added + tonumber(redis.call('HSET', seed_key, tid, cjson.encode({payload = payload, score = score})))
+    else
+        redis.call('HSET', payloads_key, tid, payload)
+        added = added + tonumber(redis.call('ZADD', pending_key, score, tid))
+    end
+    if not next_batch and retain_seed == 1 then
         redis.call('HSET', seed_key, tid, cjson.encode({payload = payload, score = score}))
     end
 end
@@ -1945,6 +2008,12 @@ if permanent == 1 or (max_attempts > 0 and attempt >= max_attempts) then
     return 2
 end
 
+if KEYS[8] then
+    local previous = tonumber(redis.call('HGET', KEYS[8], ARGV[8])) or 0
+    if previous < tonumber(ARGV[9]) then
+        redis.call('HSET', KEYS[8], ARGV[8], ARGV[9])
+    end
+end
 redis.call('ZADD', pending_key, score, tid)
 return 1
 """
@@ -2079,6 +2148,7 @@ class RedisTaskSource(TaskSource):
         self._attempt_key = f"{slot_prefix}:{self._task_key}:attempt"
         self._seed_key = f"{slot_prefix}:{self._task_key}:seed"
         self._epoch_key = f"{slot_prefix}:{self._task_key}:batch_epoch"
+        self._sealed_key = f"{slot_prefix}:{self._task_key}:sealed_epoch"
 
         self._lease_seconds = max(0.05, float(lease_seconds))
         self._max_attempts = max(1, int(max_attempts))
@@ -2182,7 +2252,8 @@ class RedisTaskSource(TaskSource):
         for start in range(0, len(entries), chunk_size):
             batch = [[tid, payload] for tid, payload in entries[start : start + chunk_size]]
             res = self._script_add(
-                keys=[self._zset_key, self._payloads_key, self._seed_key],
+                keys=[self._zset_key, self._payloads_key, self._seed_key,
+                      self._sealed_key, self._epoch_key],
                 args=[
                     score_val,
                     1 if self._retain_seed else 0,
@@ -2349,6 +2420,7 @@ class RedisTaskSource(TaskSource):
         permanent: bool = False,
         allow_unguarded: bool = False,
         batch_epoch: Optional[int] = None,
+        _advance: Optional[_RoundAdvance] = None,
     ) -> bool:
         if not lease_token:
             if not allow_unguarded:
@@ -2361,6 +2433,12 @@ class RedisTaskSource(TaskSource):
             )
         cleaned_err = redact_text(error, max_len=MAX_ERROR_MESSAGE_LENGTH) if error else ""
         expected_epoch_arg = int(batch_epoch) if batch_epoch is not None else -1
+        round_keys, round_args = [], []
+        if _advance:
+            assert isinstance(_advance.store, RedisTaskDispatchStore)
+            key, scope, target = _advance.store.requeue_target(_advance.dispatch)
+            round_keys = [key]
+            round_args = [scope, target]
         res = self._script_nack(
             keys=[
                 self._zset_key,
@@ -2370,6 +2448,7 @@ class RedisTaskSource(TaskSource):
                 self._payloads_key,
                 self._attempt_key,
                 self._epoch_key,
+                *round_keys,
             ],
             args=[
                 str(task_id),
@@ -2379,6 +2458,7 @@ class RedisTaskSource(TaskSource):
                 self._max_attempts,
                 1 if allow_unguarded else 0,
                 expected_epoch_arg,
+                *round_args,
             ],
         )
         return int(res or 0) in (1, 2)
@@ -2426,6 +2506,24 @@ class RedisTaskSource(TaskSource):
         val = int(res or 0)
         return 0 if val < 0 else val
 
+    def seal_batch(self, batch_epoch: int) -> Dict[str, int]:
+        # One Lua operation orders new task admission against the final inventory.
+        vals = self._redis.eval(
+            """
+            if redis.call('GET', KEYS[1]) ~= ARGV[1] then return {0, 0, 0, 0, 0} end
+            local todo = redis.call('ZCARD', KEYS[3])
+            local doing = redis.call('ZCARD', KEYS[4])
+            local total = redis.call('HLEN', KEYS[7])
+            if todo == 0 and doing == 0 then
+                redis.call('SET', KEYS[2], ARGV[1])
+            end
+            return {todo, doing, redis.call('ZCARD', KEYS[5]), redis.call('HLEN', KEYS[6]), total}
+            """,
+            7, self._epoch_key, self._sealed_key, self._zset_key, self._leased_key,
+            self._done_key, self._dead_key, self._payloads_key, batch_epoch,
+        )
+        return self._counts_from_values(vals)
+
     def task_counts(self, *, batch_epoch: Optional[int] = None) -> Dict[str, int]:
         if batch_epoch is not None and self.current_batch_epoch() != int(batch_epoch):
             return {
@@ -2442,8 +2540,11 @@ class RedisTaskSource(TaskSource):
         pipe.zcard(self._done_key)
         pipe.hlen(self._dead_key)
         if self._retain_seed:
-            pipe.hlen(self._seed_key)
-        vals = pipe.execute()
+            # Sealed batches may already have seeds waiting for the next epoch.
+            pipe.hlen(self._payloads_key)
+        return self._counts_from_values(pipe.execute())
+
+    def _counts_from_values(self, vals: Sequence[Any]) -> Dict[str, int]:
         todo = int(vals[0] or 0)
         doing = int(vals[1] or 0)
         succeeded = int(vals[2] or 0)
@@ -3312,31 +3413,8 @@ class MysqlBatchCoordinator(BatchCoordinator):
         self._ensure_table()
         conn, cursor = self._db.get_connection()
         try:
-            finished_sql = ", `finished_at` = NOW(6)" if self._has_finished_at_col else ""
-            where_clauses: List[str] = ["`id` = %s", "`is_done` = 0"]
-            params: List[Any] = [
-                int(total_count),
-                int(done_count),
-                int(fail_count),
-                int(batch_id),
-            ]
-            if self._use_batch_name_col:
-                where_clauses.append("`batch_name` = %s")
-                params.append(self.batch_name)
-            if expected_batch_epoch is not None and self._has_batch_epoch_col:
-                where_clauses.append(
-                    "(COALESCE(`batch_epoch`, 0) = %s "
-                    "OR (COALESCE(`batch_epoch`, 0) = 0 AND `id` = %s))"
-                )
-                params.extend([int(expected_batch_epoch), int(expected_batch_epoch)])
-            if self._has_opening_stage_col:
-                where_clauses.append("(`opening_stage` IS NULL OR `opening_stage` = %s)")
-                params.append(BatchOpeningStage.READY.value)
-            affected = cursor.execute(
-                f"UPDATE `{self._table}` "
-                f"SET `total_count` = %s, `done_count` = %s, `fail_count` = %s, `is_done` = 1{finished_sql} "
-                f"WHERE {' AND '.join(where_clauses)}",
-                tuple(params),
+            affected = self._close_on_cursor(
+                cursor, batch_id, total_count, done_count, fail_count, expected_batch_epoch
             )
             conn.commit()
             return bool(affected)
@@ -3348,6 +3426,70 @@ class MysqlBatchCoordinator(BatchCoordinator):
             raise
         finally:
             self._db.close_connection(conn, cursor)
+
+    def _open_batch_predicate(
+        self, batch_id: str, expected_batch_epoch: Optional[int],
+    ) -> Tuple[str, List[Any]]:
+        where_clauses: List[str] = ["`id` = %s", "`is_done` = 0"]
+        params: List[Any] = [int(batch_id)]
+        if self._use_batch_name_col:
+            where_clauses.append("`batch_name` = %s")
+            params.append(self.batch_name)
+        if expected_batch_epoch is not None and self._has_batch_epoch_col:
+            where_clauses.append(
+                "(COALESCE(`batch_epoch`, 0) = %s "
+                "OR (COALESCE(`batch_epoch`, 0) = 0 AND `id` = %s))"
+            )
+            params.extend([int(expected_batch_epoch), int(expected_batch_epoch)])
+        if self._has_opening_stage_col:
+            where_clauses.append("(`opening_stage` IS NULL OR `opening_stage` = %s)")
+            params.append(BatchOpeningStage.READY.value)
+        return " AND ".join(where_clauses), params
+
+    def _lock_open_batch(self, cursor: Any, batch_id: str, epoch: int) -> bool:
+        predicate, params = self._open_batch_predicate(batch_id, epoch)
+        cursor.execute(
+            f"SELECT `id` FROM `{self._table}` WHERE {predicate} FOR UPDATE",
+            tuple(params),
+        )
+        return _fetch_one_drained(cursor) is not None
+
+    @contextmanager
+    def batch_input(self, batch: BatchInfo, *, task_source: MysqlTaskSource):
+        """Append to an open epoch with the same admission lock used by the closer.
+
+        Use the yielded cursor for writes to the co-located task table, specifying
+        batch.batch_epoch. The context owns the transaction and rejects late input.
+        """
+        if not self.shares_database(task_source):
+            raise ValueError("Atomic batch input requires a co-located MysqlTaskSource")
+        self._ensure_table()
+        task_source.ensure_batch_epoch_ready()
+        conn, cursor = self._db.get_connection()
+        try:
+            if not self._lock_open_batch(cursor, batch.batch_id, batch.batch_epoch):
+                raise RuntimeError("Batch is closed, not ready or superseded")
+            yield cursor
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        finally:
+            self._db.close_connection(conn, cursor)
+
+    def _close_on_cursor(
+        self, cursor: Any, batch_id: str, total_count: int, done_count: int,
+        fail_count: int, expected_batch_epoch: Optional[int],
+    ) -> bool:
+        finished_sql = ", `finished_at` = NOW(6)" if self._has_finished_at_col else ""
+        predicate, params = self._open_batch_predicate(batch_id, expected_batch_epoch)
+        affected = cursor.execute(
+            f"UPDATE `{self._table}` "
+            f"SET `total_count` = %s, `done_count` = %s, `fail_count` = %s, `is_done` = 1{finished_sql} "
+            f"WHERE {predicate}",
+            (int(total_count), int(done_count), int(fail_count), *params),
+        )
+        return bool(affected)
 
     def next_batch_at(self, *, now: Optional[float] = None) -> Optional[float]:
         self._ensure_table()
@@ -3544,7 +3686,7 @@ class TaskBatchRunner:
             on_child_enqueued=self._on_child_enqueued,
             on_task_finished=self._on_request_finished,
             resolve_task_context=self._resolve_task_context,
-            on_task_state_event_staged=self._on_task_state_event_staged,
+            on_task_state_intent=self._stage_task_intent,
             on_task_state_event_committed=self._on_task_state_event_committed,
             on_task_state_event_rollback=self._on_task_state_event_rollback,
         )
@@ -3555,7 +3697,12 @@ class TaskBatchRunner:
         self._owner_id = validate_bounded_identifier(
             f"{self.context.run_id}:runner", "claim_owner", MAX_CLAIM_OWNER_LENGTH
         )
-        self.executor = RuntimeExecutor(self.context)
+        self._supports_intent = _supports_kwarg(
+            self.dispatch_store.mark_explicit_updated, "state_intent"
+        )
+        self._legacy_intents_checked = False
+        self._atomic_requeue = self._can_advance_during_nack()
+        self.executor = RuntimeExecutor(self.context, close_seed_parsers=self._close_seed_parsers)
         self._user_stop_requested = False
         self._early_result: Optional[RunResult] = None
         self.completed_batches: List[BatchInfo] = []
@@ -3714,7 +3861,14 @@ class TaskBatchRunner:
                         or cur_epoch == task_epoch
                     )
                 )
-                should_mark_settled = not still_holding_lease
+                should_mark_settled = not still_holding_lease and (
+                    cur_state in (1, -1)
+                    or (task_epoch is not None and cur_epoch is not None and cur_epoch != task_epoch)
+                )
+                if cur_state == 0 and decision.dispatch_id:
+                    prior = self.dispatch_store.get_dispatch(decision.dispatch_id)
+                    # A completed requeue releases the lease before its receipt can be written.
+                    should_mark_settled = prior is not None and not prior.state_intent
         elif decision.action == "nack_dead":
             ok = bool(
                 self.task_source.nack_task(
@@ -3835,7 +3989,9 @@ class TaskBatchRunner:
         if decision.action != "none":
             self._apply_completion_decision(decision)
 
-    def _mark_explicit_task(self, task_id: str, *, dispatch_id: str = "") -> bool:
+    def _mark_explicit_task(
+        self, task_id: str, *, dispatch_id: str = "", state_intent: str = ""
+    ) -> bool:
         tid = str(task_id)
         with self._track_lock:
             canonical = self._task_id_aliases.get(tid, tid)
@@ -3848,6 +4004,7 @@ class TaskBatchRunner:
                 canonical,
                 batch_explicit=False,
                 dispatch_id=dispatch_id,
+                **({"state_intent": state_intent} if state_intent and self._supports_intent else {}),
             )
         )
 
@@ -3872,8 +4029,15 @@ class TaskBatchRunner:
                 ):
                     self._explicit_dispatch_locks.pop(dispatch_id, None)
 
+    def _stage_task_intent(self, event: RuntimeEvent) -> bool:
+        payload = event.payload
+        return self._on_task_state_event_staged(
+            str(payload["task_id"]), str(payload["dispatch_id"]), int(payload.get("state", 1)),
+            state_intent=safe_dumps(event.to_dict()),
+        )
+
     def _on_task_state_event_staged(
-        self, task_id: str, dispatch_id: str, state: int
+        self, task_id: str, dispatch_id: str, state: int, *, state_intent: str = ""
     ) -> bool:
         """
         Synchronously mark a dispatch as explicitly managed BEFORE caller ACKs/finalizes
@@ -3882,7 +4046,7 @@ class TaskBatchRunner:
         if dispatch_id:
             with self._explicit_dispatch_guard(dispatch_id):
                 newly_marked = self._mark_explicit_task(
-                    task_id, dispatch_id=dispatch_id
+                    task_id, dispatch_id=dispatch_id, state_intent=state_intent
                 )
                 with self._track_lock:
                     self._explicit_staging_refs[dispatch_id] = (
@@ -3895,7 +4059,9 @@ class TaskBatchRunner:
                         self._explicit_newly_marked_dispatches.add(dispatch_id)
         else:
             newly_marked = self._mark_explicit_task(task_id, dispatch_id=dispatch_id)
-        if int(state) == 0:
+        # Durable events advance only at delivery. Failed staging must not start a
+        # new business round. Keep the direct marker callback's legacy contract.
+        if int(state) == 0 and not state_intent:
             try:
                 self._bump_requeue_epoch(task_id, dispatch_id=dispatch_id)
             except Exception:
@@ -3977,6 +4143,48 @@ class TaskBatchRunner:
             self.context.run_id, batch_str, stable_key
         )
 
+    @staticmethod
+    def _owns_intent(dispatch: TaskDispatchRecord, event: RuntimeEvent) -> bool:
+        if not dispatch.state_intent:
+            return False
+        original = RuntimeEvent.from_dict(safe_loads(dispatch.state_intent))
+        return (
+            original.event_id == event.event_id
+            and original.run_id == event.run_id == dispatch.run_id
+            and original.request_id == event.request_id
+            and original.handler_name == event.handler_name
+            and original.event_type == event.event_type
+            and original.payload == event.payload
+        )
+
+    def _intent_successor(self, event: RuntimeEvent, token: str) -> Optional[TaskDispatchRecord]:
+        store, run_id = self.dispatch_store, self.context.run_id
+        owner = store.get_node_owner(run_id, event.request_id)
+        if owner:
+            disp = store.get_dispatch(owner[0])
+            if disp and disp.claim_token == token and self._owns_intent(disp, event):
+                return disp
+        # Seed events have no request-tree node. This path is only used after a lost lease.
+        for disp in store.list_unsettled_dispatches(run_id) + store.list_active_dispatches(run_id):
+            if disp.claim_token == token and self._owns_intent(disp, event):
+                return disp
+        return None
+
+    def _can_advance_during_nack(self) -> bool:
+        source, store = self.task_source, self.dispatch_store
+        if not _supports_kwarg(source.nack_task, "_advance"):
+            return False
+        if isinstance(source, MysqlTaskSource):
+            return (
+                source._use_leased_sql and isinstance(store, MysqlTaskDispatchStore)
+                and store.uses_connection_pool(source.db)
+            )
+        if isinstance(source, RedisTaskSource):
+            return isinstance(store, RedisTaskDispatchStore) and store.shares_slot(
+                source._redis, source._slot_prefix
+            )
+        return isinstance(source, InMemoryTaskSource)
+
     def _handle_task_state_event(self, event: RuntimeEvent) -> None:
         """Built-in durable Event Outbox handler for `TaskStateEvent` transitions."""
         payload = event.payload or {}
@@ -4015,14 +4223,58 @@ class TaskBatchRunner:
                 )
             use_unguarded = True
 
+        advance_kwargs: Dict[str, Any] = {}
         if dispatch_id:
-            self._mark_explicit_task(canonical_tid, dispatch_id=dispatch_id)
-            if state == 0:
-                self._bump_requeue_epoch(canonical_tid, dispatch_id=dispatch_id)
+            disp = self.dispatch_store.get_dispatch(dispatch_id)
+            if (disp and disp.source_settled and disp.status != TaskDispatchStatus.ABORTED
+                    and self._owns_intent(disp, event)):
+                return
+            if (state == 0 and self._atomic_requeue and disp and self._owns_intent(disp, event)
+                    and self.dispatch_store.get_requeue_epoch(
+                        disp.run_id, disp.batch_id, disp.task_stable_key
+                    ) > disp.requeue_epoch):
+                # An atomic NACK committed but its response was lost. A later
+                # round may already hold the lease or have completed the task.
+                if disp.status != TaskDispatchStatus.ABORTED:
+                    self.dispatch_store.mark_source_settled(dispatch_id)
+                return
+            observed = self.task_source.get_task_lease_state(canonical_tid)
+            if observed is not None:
+                actual, token, epoch = observed
+                if task_epoch is not None and epoch is not None and task_epoch != epoch:
+                    raise RuntimeError("TaskStateEvent belongs to another batch epoch")
+                if actual == 2 and token != lease_token:
+                    # Only a dispatch which atomically inherited this exact event
+                    # can supply a replacement token. Never substitute by task ID alone.
+                    successor = self._intent_successor(event, token)
+                    if successor is None:
+                        if disp and self._owns_intent(disp, event):
+                            raise EventBackpressureRetryError("Waiting for task lease handoff")
+                        raise RuntimeError("Unrelated task lease cannot adopt this event")
+                    disp = successor
+                    dispatch_id, lease_token = disp.dispatch_id, disp.claim_token
+                elif actual != 2:
+                    if disp and self._owns_intent(disp, event) and (
+                        (state != 0 and actual == state) or (state == 0 and actual == -1)
+                    ):
+                        # The source committed, but the reply or Outbox ACK was lost.
+                        self.dispatch_store.mark_source_settled(dispatch_id)
+                        return
+                    if actual == 0 and disp and self._owns_intent(disp, event):
+                        raise EventBackpressureRetryError("Waiting for task reclaim")
+                    raise RuntimeError("TaskStateEvent conflicts with the current source state")
+            if disp is None or disp.run_id != self.context.run_id or disp.task_id != canonical_tid:
+                raise RuntimeError("TaskStateEvent has no matching dispatch")
+            if disp.claim_token != lease_token or (disp.state_intent and not self._owns_intent(disp, event)):
+                raise RuntimeError("TaskStateEvent does not own the current dispatch")
+            if disp.state_intent and disp.status.is_active and state in (0, 1):
+                raise EventBackpressureRetryError("Waiting for the request tree to drain")
+            if not disp.explicit_updated:
+                self._mark_explicit_task(canonical_tid, dispatch_id=dispatch_id)
+            if state == 0 and self._atomic_requeue:
+                advance_kwargs["_advance"] = _RoundAdvance(self.dispatch_store, disp)
             if task_epoch is None:
-                disp_for_epoch = self.dispatch_store.get_dispatch(dispatch_id)
-                if disp_for_epoch is not None and disp_for_epoch.batch_epoch is not None:
-                    task_epoch = disp_for_epoch.batch_epoch
+                task_epoch = disp.batch_epoch
 
         if task_epoch is None:
             task_epoch = self._resolve_task_epoch(canonical_tid)
@@ -4057,6 +4309,7 @@ class TaskBatchRunner:
                         error=reason,
                         permanent=(state == -1),
                         allow_unguarded=use_unguarded,
+                        **advance_kwargs,
                     ),
                 )
             )
@@ -4075,6 +4328,10 @@ class TaskBatchRunner:
                 "(stale lease_token or task already settled in a different state)"
             )
         if dispatch_id:
+            if state == 0 and not self._atomic_requeue:
+                # A custom source cannot share the transaction. Never advance
+                # before it has even accepted the NACK.
+                self._bump_requeue_epoch(canonical_tid, dispatch_id=dispatch_id)
             self.dispatch_store.mark_source_settled(dispatch_id)
         else:
             self._mark_explicit_task(canonical_tid)
@@ -4245,7 +4502,8 @@ class TaskBatchRunner:
             # 1. Commit durable seed Item events with deterministic claim-independent seed_req_id
             if (dispatch.item_events or raw_custom_items) and not dispatch.seed_items_committed:
                 seed_req_id = compute_deterministic_seed_request_id(
-                    dispatch.run_id, dispatch.batch_id, dispatch.task_stable_key
+                    dispatch.run_id, dispatch.batch_id, dispatch.task_stable_key,
+                    requeue_epoch=dispatch.requeue_epoch,
                 )
                 if raw_custom_items:
                     ok = self._commit_seed_items(
@@ -4387,22 +4645,24 @@ class TaskBatchRunner:
                 if ev_obj.event_id not in seen_eids:
                     seen_eids.add(ev_obj.event_id)
                     merged_events.append(ev_obj)
+            if dispatch.state_intent:
+                # Recovery must re-stage the original ID, not the new claim's
+                # newly generated event. The Outbox owns delivery and retries.
+                intent = RuntimeEvent.from_dict(safe_loads(dispatch.state_intent))
+                if intent.payload.get("dispatch_id") != dispatch.dispatch_id:
+                    merged_events = [
+                        ev for ev in merged_events
+                        if ev.event_type != "task_state"
+                        or str(ev.payload.get("task_id")) != dispatch.task_id
+                    ]
+                    merged_events.append(intent)
             if merged_events:
-                if dispatch.explicit_updated:
-                    for ev_obj in merged_events:
-                        if (
-                            ev_obj.event_type == "task_state"
-                            and int((ev_obj.payload or {}).get("state", 1)) == 0
-                            and str((ev_obj.payload or {}).get("dispatch_id") or "")
-                            == dispatch.dispatch_id
-                        ):
-                            self._bump_requeue_epoch(
-                                dispatch.task_id, dispatch_id=dispatch.dispatch_id
-                            )
                 self.context.stage_runtime_events(
                     merged_events,
                     pre_marked_dispatch_ids=(
-                        (dispatch.dispatch_id,) if dispatch.explicit_updated else ()
+                        (dispatch.dispatch_id, str(intent.payload.get("dispatch_id") or ""))
+                        if dispatch.state_intent else
+                        ((dispatch.dispatch_id,) if dispatch.explicit_updated else ())
                     ),
                 )
 
@@ -4451,11 +4711,6 @@ class TaskBatchRunner:
                 dispatch.task_id,
                 redacted,
             )
-            self.dispatch_store.mark_dispatch_failed(
-                dispatch.dispatch_id,
-                claim_token=dispatch.claim_token,
-                error=redacted,
-            )
             with self._track_lock:
                 self._clear_local_tracking_locked(dispatch.task_id)
             is_conflict = isinstance(exc, TaskDispatchDuplicateConflictError)
@@ -4490,6 +4745,16 @@ class TaskBatchRunner:
             )
             if permanent:
                 self._dispatch_failures.pop(fail_key, None)
+                self.dispatch_store.mark_dispatch_failed(
+                    dispatch.dispatch_id, claim_token=dispatch.claim_token, error=redacted
+                )
+            else:
+                # Relinquish publishing authority only. Already delivered roots
+                # can still finish or add descendants before the next claim.
+                self.dispatch_store.abort_dispatch(
+                    dispatch.dispatch_id, claim_token=dispatch.claim_token, reason=redacted,
+                    abort_pending_nodes=False,
+                )
             nacked = self.task_source.nack_task(
                 dispatch.task_id,
                 **self._ts_kwargs_with_epoch(
@@ -4699,18 +4964,12 @@ class TaskBatchRunner:
                     }
                 )
 
-            has_seed_explicit_state = any(
-                ev.event_type == "task_state"
-                and (
-                    str((ev.payload or {}).get("dispatch_id") or "") == dispatch_id
-                    or str((ev.payload or {}).get("task_id") or "")
-                    in {
-                        record.task_id,
-                        *([user_id_str] if user_id_str is not None else []),
-                    }
-                )
-                for ev in spawned_events
-            )
+            seed_intent = next((
+                ev for ev in spawned_events
+                if ev.event_type == "task_state"
+                and str(ev.payload.get("dispatch_id") or "") == dispatch_id
+                and str(ev.payload.get("task_id")) == record.task_id
+            ), None)
 
             dispatch_rec = TaskDispatchRecord(
                 dispatch_id=dispatch_id,
@@ -4723,7 +4982,8 @@ class TaskBatchRunner:
                 request_events=tuple(request_events),
                 item_events=tuple(item_events),
                 event_events=tuple(ev.to_dict() for ev in spawned_events),
-                explicit_updated=has_seed_explicit_state,
+                explicit_updated=seed_intent is not None,
+                state_intent=safe_dumps(seed_intent.to_dict()) if seed_intent else "",
                 created_at=float(self._clock()),
                 updated_at=float(self._clock()),
                 user_task_id=user_id_str,
@@ -4785,6 +5045,177 @@ class TaskBatchRunner:
             post_events=spawned_events,
         )
 
+    def _verify_legacy_intent(
+        self, disp: TaskDispatchRecord, event: RuntimeEvent
+    ) -> None:
+        """Prove the original attempt owned this event before rebinding its lease."""
+        payload = event.payload
+        key = f"Legacy task state dispatch {disp.dispatch_id!r}"
+        if (
+            not disp.explicit_updated
+            or not event.event_id
+            or event.run_id != disp.run_id
+            or event.event_type != "task_state"
+            or payload.get("dispatch_id") != disp.dispatch_id
+            or event.handler_name != TASK_STATE_EVENT_HANDLER
+            or self.context.event_handlers.get(event.handler_name)
+            != self._handle_task_state_event
+            or payload.get("task_id") != disp.task_id
+            or not disp.claim_token
+            or payload.get("lease_token") != disp.claim_token
+            or payload.get("batch_epoch") != disp.batch_epoch
+            or bool(disp.batch_id) != (self.batch_coordinator is not None)
+            or type(payload.get("state")) is not int
+            or payload["state"] not in (-1, 0, 1)
+        ):
+            raise MigrationError(
+                f"{key}: event does not match the original task and lease"
+            )
+        if isinstance(
+            self.task_source, MysqlTaskSource
+        ) and disp.task_stable_key != make_bounded_stable_key(
+            "mysql", self.task_source.task_table, disp.task_id
+        ):
+            raise MigrationError(f"{key}: mismatched task table")
+        if disp.source_settled and payload["state"] != -1:
+            raise MigrationError(
+                f"{key}: cannot reopen a settled dispatch for success or requeue"
+            )
+
+        seed = [
+            e
+            for e in disp.event_events
+            if e.get("event_type") == "task_state"
+            and e["payload"].get("dispatch_id") == disp.dispatch_id
+        ]
+        if seed:
+            if seed != [event.to_dict()]:
+                raise MigrationError(f"{key}: conflicting seed event")
+        else:
+            owner = self.dispatch_store.get_node_owner(disp.run_id, event.request_id)
+            if (
+                not owner
+                or owner[:2] != (disp.dispatch_id, disp.task_id)
+                or owner[2] == TreeNodeStatus.ABORTED.value
+            ):
+                raise MigrationError(f"{key}: event has no matching request-tree owner")
+
+        record = self.context.event_outbox.get_event(event.event_id)
+        if (
+            not record
+            or record.event != event
+            or record.status not in (EventStatus.PENDING, EventStatus.LEASED)
+        ):
+            raise MigrationError(
+                f"{key}: original Outbox event is not active or has changed"
+            )
+        # 7ec3043 could advance a requeue during staging, before the NACK.
+        # A newer epoch alone is not proof of delivery across this boundary.
+        if (
+            self.dispatch_store.get_requeue_epoch(
+                disp.run_id, disp.batch_id, disp.task_stable_key
+            )
+            != disp.requeue_epoch
+        ):
+            raise MigrationError(f"{key}: cannot confirm the original requeue round")
+        source = self.task_source.get_task_lease_state(disp.task_id)
+        if source is None:
+            raise MigrationError(f"{key}: cannot verify source state")
+        state, token, epoch = source
+        if (
+            (epoch or 0) != (disp.batch_epoch or 0)
+            or (state == 2 and token != disp.claim_token)
+            or state not in (0, 2, payload["state"])
+        ):
+            raise MigrationError(f"{key}: conflicting source state, lease or batch")
+
+    def _prepare_legacy_intents(self) -> None:
+        """Cold cutover only: never start consumers or reclaim a task on ambiguous evidence."""
+        if self._legacy_intents_checked:
+            return
+        store, run_id = self.dispatch_store, self.context.run_id
+        pending = {d.dispatch_id: d for d in store.list_legacy_intents(run_id)}
+        events: Dict[str, RuntimeEvent] = {}
+        by_task: Dict[str, str] = {}
+        for event in self.context.event_outbox.iter_active_task_states():
+            did = event.payload.get("dispatch_id")
+            if not did and self._allow_unguarded_task_state_update:
+                continue
+            if not did or event.run_id != run_id:
+                raise MigrationError(
+                    "Active task state event has no dispatch in this run"
+                )
+            if did not in pending:
+                # 7ec3043 marked a lost publisher ABORTED/settled even when
+                # the original TaskStateEvent had not been delivered yet.
+                disp = store.get_dispatch(did)
+                if disp is None:
+                    # A newer claim can survive normal GC of its predecessor.
+                    source = self.task_source.get_task_lease_state(
+                        event.payload["task_id"]
+                    )
+                    if source and self._intent_successor(event, source[1]):
+                        continue
+                    raise MigrationError(
+                        f"Active task state event lost dispatch {did!r}"
+                    )
+                if disp.state_intent:
+                    if self._owns_intent(disp, event):
+                        continue
+                    raise MigrationError(
+                        f"Conflicting task state event for dispatch {did!r}"
+                    )
+                if disp.source_settled and disp.status not in (
+                    TaskDispatchStatus.ABORTED,
+                    TaskDispatchStatus.FAILED,
+                ):
+                    raise MigrationError(
+                        f"Active task state event for settled dispatch {did!r}"
+                    )
+                pending[did] = disp
+            # SCAN can repeat an ID. Never choose between different events.
+            task_id = event.payload["task_id"]
+            if by_task.setdefault(task_id, did) != did:
+                raise MigrationError(
+                    "Multiple legacy dispatches have active state events for one task"
+                )
+            if events.setdefault(did, event) != event:
+                raise MigrationError(
+                    f"Legacy task state dispatch {did!r}: ambiguous Outbox events"
+                )
+
+        for did, disp in pending.items():
+            if disp.source_settled and did not in events:
+                # Old aborts with a live task remain ambiguous even if this is
+                # the wrong (empty) Outbox. Ignore only finished or superseded work.
+                source = self.task_source.get_task_lease_state(disp.task_id)
+                if source and (
+                    source[0] in (-1, 1) or (source[2] or 0) > (disp.batch_epoch or 0)
+                ):
+                    continue
+            if disp.run_id != run_id:
+                raise MigrationError(
+                    f"Unsettled task state dispatch {did!r} belongs to "
+                    f"run {disp.run_id!r}; resume the original run before claiming tasks"
+                )
+            if did not in events:
+                raise MigrationError(
+                    f"Legacy task state dispatch {did!r}: missing Outbox event"
+                )
+            self._verify_legacy_intent(disp, events[did])
+
+        # No Redis I/O under a database lock. Validate the full set before
+        # writing; a concurrent starter may have installed the same intent.
+        for did, event in events.items():
+            intent = safe_dumps(event.to_dict())
+            if not store.restore_state_intent(pending[did], intent):
+                current = store.get_dispatch(did)
+                if not current or current.state_intent != intent:
+                    raise MigrationError(
+                        f"Legacy task state dispatch {did!r} changed during recovery"
+                    )
+        self._legacy_intents_checked = True
+
     def recover_unfinished_dispatches(self) -> int:
         """
         1. Settle any terminal COMPLETED / FAILED dispatches whose TaskSource ACK/NACK
@@ -4792,6 +5223,7 @@ class TaskBatchRunner:
         2. Resume any STAGED / PUBLISHING dispatches whose TaskSource lease is still valid;
            abort dispatches whose lease has already expired.
         """
+        self._prepare_legacy_intents()
         recovered = 0
         for disp in self.dispatch_store.list_unsettled_dispatches(self.context.run_id):
             if (
@@ -4807,6 +5239,22 @@ class TaskBatchRunner:
                     self.dispatch_store.mark_source_settled(disp.dispatch_id)
                     recovered += 1
                     continue
+            if disp.state_intent:
+                intent = RuntimeEvent.from_dict(safe_loads(disp.state_intent))
+                record = self.context.event_outbox.get_event(intent.event_id)
+                if record and record.status == EventStatus.DEAD:
+                    # Exhausted event delivery is terminal evidence, never auto-ACK.
+                    # Keep the dead event for inspection and fence the fallback NACK.
+                    if self.task_source.nack_task(
+                        disp.task_id,
+                        **self._ts_kwargs_with_epoch(
+                            "nack_task", disp.batch_epoch, lease_token=disp.claim_token,
+                            permanent=True, error=record.last_error or "TaskStateEvent dead-lettered",
+                        ),
+                    ):
+                        self.dispatch_store.mark_source_settled(disp.dispatch_id)
+                        recovered += 1
+                        continue
             action = (
                 "nack_dead"
                 if disp.status == TaskDispatchStatus.FAILED
@@ -4889,6 +5337,15 @@ class TaskBatchRunner:
         Finalize any persisted PENDING request-tree nodes that left active Queue V2 without
         firing `on_task_finished` (e.g. expired leases moved directly to DEAD by `reap_expired`).
         """
+        recover = getattr(self.context.queue, "recover_pending_publishes", None)
+        if callable(recover):
+            try:
+                recover()
+                if self.context.has_unfinished_publications():
+                    return 0
+            except QueueConnectionError as exc:
+                log.warning("Queue recovery will retry: %s", redact_exception(exc))
+                return 0
         pending_nodes = self.dispatch_store.list_pending_nodes(self.context.run_id)
         if not pending_nodes:
             return 0
@@ -4940,7 +5397,11 @@ class TaskBatchRunner:
                 def_status_fn = getattr(
                     self.context, "get_deferred_child_event_status", None
                 )
-                def_status = def_status_fn(req_id) if callable(def_status_fn) else None
+                try:
+                    def_status = def_status_fn(req_id) if callable(def_status_fn) else None
+                except Exception:
+                    # Unknown durable intent must retain the child dependency.
+                    continue
                 if def_status in (EventStatus.PENDING, EventStatus.LEASED):
                     continue
                 if def_status == EventStatus.DEAD:
@@ -4948,6 +5409,16 @@ class TaskBatchRunner:
                         req_id, "dead", "Deferred child publish event dead-lettered"
                     )
                     resolved += 1
+                    continue
+                if def_status == EventStatus.SUCCEEDED:
+                    # An Outbox ACK proves that this was not a disposable
+                    # pre-enqueue reservation. Check for a racing publish once
+                    # more before reporting the missing delivery evidence.
+                    if q.get_request_state(req_id) is None:
+                        self._on_request_finished(
+                            req_id, "dead", "Published child has no queue or terminal record"
+                        )
+                        resolved += 1
                     continue
                 parent_id = self.dispatch_store.get_node_parent(
                     self.context.run_id, req_id
@@ -5050,6 +5521,12 @@ class TaskBatchRunner:
                                     if self._task_tokens.get(disp.task_id) == disp.claim_token:
                                         self._clear_local_tracking_locked(disp.task_id)
                         elif not disp.source_settled:
+                            # A lost lease is not evidence that the Outbox has applied
+                            # the intent. Keep it available for adoption and replay.
+                            if not is_superseded_epoch:
+                                current = self.dispatch_store.get_dispatch(disp.dispatch_id)
+                                if current is None or current.state_intent:
+                                    continue
                             if is_superseded_epoch or self._can_settle_after_rejected_update(
                                 disp.task_id,
                                 claim_token=disp.claim_token,
@@ -5154,7 +5631,9 @@ class TaskBatchRunner:
                 )
 
             if attempted_claim and not claimed:
-                has_deferred = self.context.has_pending_deferred_children()
+                has_deferred = self.context.has_pending_deferred_children(
+                    include_outbox=True, fail_closed=True
+                )
                 if has_deferred:
                     self.context.wake_event_outbox()
                 stats_after = self.context.queue.stats()
@@ -5164,6 +5643,11 @@ class TaskBatchRunner:
                     and self._workers_all_idle()
                 ):
                     self._reconcile_orphaned_tracked_requests()
+                    # A recovery pass is bounded; other pages may still hold
+                    # staged inputs even when the physical shards look empty.
+                    if self.context.has_unfinished_publications():
+                        self._stop_event.wait(self._check_task_interval)
+                        continue
                 try:
                     active_dispatches = self.dispatch_store.count_active_dispatches(
                         self.context.run_id, batch_epoch=batch_epoch
@@ -5175,7 +5659,9 @@ class TaskBatchRunner:
                 if (
                     stats_after.active == 0
                     and not has_deferred
-                    and not self.context.has_pending_deferred_children()
+                    and not self.context.has_pending_deferred_children(
+                        include_outbox=True, fail_closed=True
+                    )
                     and active_dispatches == 0
                     and self._workers_all_idle()
                 ):
@@ -5194,46 +5680,73 @@ class TaskBatchRunner:
                         and int(tc_check.get("doing", 0)) == 0
                     ):
                         if batch is not None:
-                            break
-                        if not self.config.keep_alive:
+                            if self._finish_batch(batch, batch_epoch):
+                                break
+                        elif not self.config.keep_alive:
+                            self._record_cycle_result(tc_check)
                             break
 
             self._stop_event.wait(self._check_task_interval)
 
-        if batch is not None and self.batch_coordinator is not None and not self._stop_event.is_set():
-            tc = self.task_source.task_counts(
-                **self._ts_kwargs_with_epoch("task_counts", batch_epoch)
-            )
-            close_kwargs: Dict[str, Any] = {
-                "total_count": tc.get("total", 0),
-                "done_count": tc.get("done", 0),
-                "fail_count": tc.get("failed", 0),
-            }
-            if batch_epoch is not None and _supports_kwarg(
-                self.batch_coordinator.close_batch, "expected_batch_epoch"
-            ):
-                close_kwargs["expected_batch_epoch"] = batch_epoch
-            closed = self.batch_coordinator.close_batch(
-                batch.batch_id,
-                **close_kwargs,
-            )
-            if closed:
-                self.completed_batches.append(
-                    BatchInfo(
-                        batch_id=batch.batch_id,
-                        batch_date=batch.batch_date,
-                        started_at=batch.started_at,
-                        interval_seconds=batch.interval_seconds,
-                        is_done=True,
-                        is_new=False,
-                        total_count=tc.get("total", 0),
-                        done_count=tc.get("done", 0),
-                        fail_count=tc.get("failed", 0),
-                        batch_epoch=batch.batch_epoch,
-                        opening_stage=batch.opening_stage,
-                    )
-                )
-                self.batches_run += 1
+    def _record_cycle_result(self, counts: Dict[str, int]) -> None:
+        failed = int(counts.get("failed", 0))
+        self.context.source_failed += failed
+        # Older custom sources may exclude failures from "done".
+        succeeded = counts.get("succeeded", max(0, int(counts.get("done", 0)) - failed))
+        self.context.source_succeeded += int(succeeded)
+
+    @contextmanager
+    def _closing_snapshot(self, batch: BatchInfo, epoch: Optional[int]):
+        source = self.task_source
+        if epoch is not None and isinstance(source, MysqlTaskSource):
+            source.ensure_batch_epoch_ready()
+            conn, cursor = source.db.get_connection()
+            try:
+                coordinator = self.batch_coordinator
+                if isinstance(coordinator, MysqlBatchCoordinator) and coordinator.shares_database(source):
+                    # All writers acquire the batch record before touching task rows.
+                    coordinator._lock_open_batch(cursor, batch.batch_id, epoch)
+                    yield source.locked_batch_counts(cursor, epoch), cursor
+                else:
+                    yield source.locked_batch_counts(cursor, epoch), None
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
+            finally:
+                source.db.close_connection(conn, cursor)
+        elif epoch is not None and hasattr(source, "seal_batch"):
+            yield source.seal_batch(epoch), None
+        else:
+            yield source.task_counts(**self._ts_kwargs_with_epoch("task_counts", epoch)), None
+
+    def _finish_batch(self, batch: BatchInfo, epoch: Optional[int]) -> bool:
+        """False means the input changed: drain it before trying to close again."""
+        coordinator = self.batch_coordinator
+        assert coordinator is not None
+        if self._stop_event.is_set():
+            return True
+        with self._closing_snapshot(batch, epoch) as (counts, cursor):
+            if counts.get("todo", 0) or counts.get("doing", 0):
+                return False
+            kwargs = dict(total_count=counts.get("total", 0), done_count=counts.get("done", 0),
+                          fail_count=counts.get("failed", 0))
+            if cursor is not None:
+                assert isinstance(coordinator, MysqlBatchCoordinator)
+                closed = coordinator._close_on_cursor(cursor, batch.batch_id, **kwargs, expected_batch_epoch=epoch)
+            else:
+                if epoch is not None and _supports_kwarg(coordinator.close_batch, "expected_batch_epoch"):
+                    kwargs["expected_batch_epoch"] = epoch
+                closed = coordinator.close_batch(batch.batch_id, **kwargs)
+        if closed:
+            self.completed_batches.append(replace(
+                batch, is_done=True, is_new=False,
+                total_count=counts.get("total", 0), done_count=counts.get("done", 0),
+                fail_count=counts.get("failed", 0),
+            ))
+            self.batches_run += 1
+        self._record_cycle_result(counts)
+        return True
 
     def _close_owned_dispatch_store(self) -> None:
         if self._owns_dispatch_store:
@@ -5246,6 +5759,8 @@ class TaskBatchRunner:
         initial_batch: Optional[BatchInfo] = None
         initial_reset_done = False
         try:
+            # Must precede add_task hooks, batch reset, Outbox delivery and all claims.
+            self._prepare_legacy_intents()
             self._bind_parsers_v2_state(None)
             # Invoke shared-parser add_task hooks before opening the initial batch
             # (preserves legacy contract where add_task() populates task_source first).
@@ -5368,9 +5883,6 @@ class TaskBatchRunner:
         finally:
             self._stop_event.set()
             try:
-                # P1-5: Close seed parsers BEFORE executor stops/runs RunParser.finish(run_state)
-                # so seed parser close() still sees live run_state while no further dispatches occur.
-                self._close_seed_parsers()
                 # Keep _task_renewer_thread alive while executor gracefully drains in-flight requests!
                 if handle is not None:
                     join_timeout = max(5.0, self.config.grace_period_seconds + 2.0)
@@ -5403,16 +5915,8 @@ class TaskBatchRunner:
                         if t is not None and t.is_alive():
                             t.join(timeout=2.0)
                 finally:
-                    if handle is None or not handle.is_alive():
-                        self._close_owned_dispatch_store()
-                    else:
-                        log.error(
-                            "TaskBatchRunner shutdown grace period expired with live executor thread; "
-                            "deferring dispatch_store.close() until executor finalization completes"
-                        )
-                        self.executor.add_finalized_callback(
-                            self._close_owned_dispatch_store
-                        )
+                    # A joined executor can still have an in-flight Outbox callback.
+                    self.executor.add_finalized_callback(self._close_owned_dispatch_store)
 
         if self.executor.error is not None:
             raise self.executor.error

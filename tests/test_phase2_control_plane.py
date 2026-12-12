@@ -797,6 +797,7 @@ def test_p2_remote_dead_host_and_remote_terminal_receipt_reconciliation(local_re
         owner_lease_expires_at=now - 5.0,
         worker_heartbeat_at=now - 5.0,
         owner_epoch=1,
+        activation_token="remote-stop-token",
     )
     store.save(rec_dead_run)
     store.save(rec_dead_stop)
@@ -809,15 +810,28 @@ def test_p2_remote_dead_host_and_remote_terminal_receipt_reconciliation(local_re
         host_id="host_local_survivor",
         remote_dead_grace_seconds=0.5,
     )
-    assert sup_host2.reconcile_runs() == 3
+    assert sup_host2.reconcile_runs() == 2
 
     assert store.get("run_remote_receipt").status == RunStatus.SUCCEEDED
     assert store.get("run_remote_receipt").exit_code == 0
     assert store.get("run_remote_live_hb").status == RunStatus.RUNNING  # untouched!
     assert store.get("run_remote_vanished_run").status == RunStatus.FAILED
     assert "Remote host" in (store.get("run_remote_vanished_run").error or "")
+    # A timeout proves loss of contact, not that a requested stop has completed.
+    assert store.get("run_remote_vanished_stop").status == RunStatus.STOPPING
+    assert store.count_active_runs() == 2
+    # A later epoch-matched worker receipt supplies the missing exit evidence.
+    _, recorded = store.record_worker_terminal(
+        "run_remote_vanished_stop",
+        activation_token="remote-stop-token",
+        owner_epoch=1,
+        status=RunStatus.STOPPED,
+        exit_code=143,
+    )
+    assert recorded
+    assert sup_host2.reconcile_runs() == 1
     assert store.get("run_remote_vanished_stop").status == RunStatus.STOPPED
-    # Active quota recovered cleanly from 4 -> 1!
+    assert store.get("run_remote_vanished_stop").exit_code == 143
     assert store.count_active_runs() == 1
 
 
