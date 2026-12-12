@@ -67,6 +67,7 @@ _FINGERPRINT_POLICY_FIELDS = frozenset(
         "include_headers",
         "include_cookies",
         "include_identity",
+        "version",
     }
 )
 
@@ -1511,6 +1512,7 @@ def serialize_request_v2(
             "include_headers": [str(h) for h in (fp_policy.include_headers or ())],
             "include_cookies": bool(fp_policy.include_cookies),
             "include_identity": [str(f) for f in (fp_policy.include_identity or ())],
+            "version": str(getattr(fp_policy, "version", "v2") or "v2"),
         }
 
     payload = {
@@ -1783,12 +1785,23 @@ def deserialize_request_v2(
             raise DeserializationError(
                 "fingerprint_policy.include_identity must be a list of strings"
             )
+        raw_fp_version = raw_fp_policy.get("version", "v1")
+        if not isinstance(raw_fp_version, str) or not raw_fp_version.strip():
+            raise DeserializationError(
+                "fingerprint_policy.version must be a non-empty string"
+            )
+        norm_fp_version = raw_fp_version.strip()
+        if norm_fp_version not in ("v1", "v2"):
+            raise DeserializationError(
+                f"Unsupported fingerprint_policy.version: {raw_fp_version!r}"
+            )
         req_kwargs["fingerprint_policy"] = FingerprintPolicy(
             include_method=_strict_bool(raw_fp_policy, "include_method", True),
             include_body=_strict_bool(raw_fp_policy, "include_body", True),
             include_headers=tuple(raw_inc_headers),
             include_cookies=_strict_bool(raw_fp_policy, "include_cookies", False),
             include_identity=tuple(raw_inc_identity),
+            version=norm_fp_version,
         )
 
     raw_headers = _decrypt_sensitive(data.get("headers"), "headers")

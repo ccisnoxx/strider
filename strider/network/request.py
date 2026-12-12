@@ -8,13 +8,16 @@ Created on 2018-07-25 11:49:08
 @email:  boris_liu@foxmail.com
 """
 
+from collections.abc import Mapping
 import copy
 from dataclasses import dataclass
+import hashlib
+import json
 import os
 import re
 import threading
 import time
-from typing import Optional, Tuple
+from typing import Any, List, Optional, Tuple
 
 import strider.setting as setting
 import strider.utils.tools as tools
@@ -38,6 +41,23 @@ from strider.utils.log import log
 from strider.utils.redact import redact_mapping, redact_url
 
 
+_VALID_FINGERPRINT_VERSIONS = frozenset({"v1", "v2"})
+
+
+def _normalize_fp_version(version: Any) -> str:
+    if not isinstance(version, str):
+        raise ValueError(
+            f"FingerprintPolicy.version must be a string, got {type(version).__name__}"
+        )
+    cleaned = version.strip()
+    if cleaned not in _VALID_FINGERPRINT_VERSIONS:
+        raise ValueError(
+            f"Unsupported FingerprintPolicy.version {version!r}; "
+            f"expected one of {sorted(_VALID_FINGERPRINT_VERSIONS)}"
+        )
+    return cleaned
+
+
 @dataclass(frozen=True)
 class FingerprintPolicy:
     """Configurable request deduplication fingerprint policy."""
@@ -52,6 +72,55 @@ class FingerprintPolicy:
         "session_scope",
         "client_profile",
     )
+    version: str = "v2"
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "version", _normalize_fp_version(self.version))
+
+
+def _canonicalize_fp_recursive(val: Any) -> str:
+    """Produce a deterministic, type-preserving canonical string for fingerprint hashing."""
+    if val is None:
+        return "null"
+    if isinstance(val, bool):
+        return "bool:true" if val else "bool:false"
+    if isinstance(val, int):
+        return f"int:{val}"
+    if isinstance(val, float):
+        return f"float:{repr(val)}"
+    if isinstance(val, str):
+        return f"str:{json.dumps(val, ensure_ascii=False)}"
+    if isinstance(val, (bytes, bytearray, memoryview)):
+        digest = hashlib.sha256(bytes(val)).hexdigest()
+        return f"bytes:{digest}"
+    if isinstance(val, Mapping):
+        items = sorted(
+            ((_canonicalize_fp_recursive(k), _canonicalize_fp_recursive(v)) for k, v in val.items()),
+            key=lambda kv: kv[0],
+        )
+        return "map:{" + ",".join(f"{k}:{v}" for k, v in items) + "}"
+    if isinstance(val, (list, tuple)):
+        return "seq:[" + ",".join(_canonicalize_fp_recursive(x) for x in val) + "]"
+    if isinstance(val, (set, frozenset)):
+        return "set:{" + ",".join(sorted(_canonicalize_fp_recursive(x) for x in val)) + "}"
+    return f"obj:{type(val).__qualname__}:{repr(val)}"
+
+
+def _canonicalize_fp_value(val: Any, *, kind: str = "generic") -> str:
+    """Canonicalize a request body/parameter component according to wire semantics."""
+    if kind == "json":
+        try:
+            dumped = json.dumps(
+                val,
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+                allow_nan=False,
+            )
+            return f"json:{dumped}"
+        except (TypeError, ValueError):
+            return f"json_fallback:{_canonicalize_fp_recursive(val)}"
+    return _canonicalize_fp_recursive(val)
 
 
 class Request:
@@ -621,9 +690,61 @@ class Request:
             or self.__dict__.get("fingerprint_policy")
             or self.__class__.default_fingerprint_policy
         )
+        fp_version = _normalize_fp_version(getattr(active_policy, "version", "v2"))
         url = self.__dict__.get("url", "")
         url = tools.canonicalize_url(url)
-        args = [url]
+        args: List[Any]
+
+        if fp_version == "v1":
+            args = [url]
+            if active_policy.include_method:
+                method = self.__dict__.get("method")
+                if not method:
+                    method = (
+                        "POST"
+                        if any(
+                            k in self.requests_kwargs
+                            for k in ("data", "json", "files", "multipart")
+                        )
+                        else "GET"
+                    )
+                args.append(("method", str(method).upper()))
+
+            if self.requests_kwargs.get("params"):
+                args.append(("params", self.requests_kwargs.get("params")))
+
+            if active_policy.include_body:
+                for arg in ("data", "files", "multipart", "auth", "cert", "json"):
+                    if self.requests_kwargs.get(arg):
+                        args.append((arg, self.requests_kwargs.get(arg)))
+
+            if active_policy.include_headers:
+                headers = self.get_headers() or {}
+                lower_map = {str(k).lower(): v for k, v in headers.items()}
+                selected_headers = []
+                for h_name in sorted(h.lower() for h in active_policy.include_headers):
+                    if h_name in lower_map and lower_map[h_name] is not None:
+                        selected_headers.append((h_name, lower_map[h_name]))
+                if selected_headers:
+                    args.append(("headers", selected_headers))
+
+            if active_policy.include_cookies:
+                cookies = self.get_cookies()
+                if cookies:
+                    args.append(("cookies", sorted(cookies.items())))
+
+            if active_policy.include_identity:
+                identity_vals = []
+                for attr in sorted(active_policy.include_identity):
+                    val = self.__dict__.get(attr)
+                    if val is not None:
+                        identity_vals.append((attr, val))
+                if identity_vals:
+                    args.append(("identity", identity_vals))
+
+            return tools.get_md5(*args)
+
+        args = [("fp_version", fp_version), url]
 
         if active_policy.include_method:
             method = self.__dict__.get("method")
@@ -631,20 +752,29 @@ class Request:
                 method = (
                     "POST"
                     if any(
-                        k in self.requests_kwargs
+                        self.requests_kwargs.get(k) is not None
                         for k in ("data", "json", "files", "multipart")
                     )
                     else "GET"
                 )
             args.append(("method", str(method).upper()))
 
-        if self.requests_kwargs.get("params"):
-            args.append(("params", self.requests_kwargs.get("params")))
+        params_val = self.requests_kwargs.get("params")
+        if params_val is not None and params_val not in ({}, [], (), ""):
+            args.append(("params", _canonicalize_fp_value(params_val, kind="params")))
 
         if active_policy.include_body:
             for arg in ("data", "files", "multipart", "auth", "cert", "json"):
-                if self.requests_kwargs.get(arg):
-                    args.append((arg, self.requests_kwargs.get(arg)))
+                if arg in self.requests_kwargs and self.requests_kwargs[arg] is not None:
+                    args.append(
+                        (
+                            arg,
+                            _canonicalize_fp_value(
+                                self.requests_kwargs[arg],
+                                kind="json" if arg == "json" else "generic",
+                            ),
+                        )
+                    )
 
         if active_policy.include_headers:
             headers = self.get_headers() or {}
@@ -652,21 +782,31 @@ class Request:
             selected_headers = []
             for h_name in sorted(h.lower() for h in active_policy.include_headers):
                 if h_name in lower_map and lower_map[h_name] is not None:
-                    selected_headers.append((h_name, lower_map[h_name]))
+                    selected_headers.append(
+                        (h_name, _canonicalize_fp_value(lower_map[h_name]))
+                    )
             if selected_headers:
                 args.append(("headers", selected_headers))
 
         if active_policy.include_cookies:
             cookies = self.get_cookies()
             if cookies:
-                args.append(("cookies", sorted(cookies.items())))
+                args.append(
+                    (
+                        "cookies",
+                        sorted(
+                            (str(k), _canonicalize_fp_value(v))
+                            for k, v in cookies.items()
+                        ),
+                    )
+                )
 
         if active_policy.include_identity:
             identity_vals = []
             for attr in sorted(active_policy.include_identity):
                 val = self.__dict__.get(attr)
                 if val is not None:
-                    identity_vals.append((attr, val))
+                    identity_vals.append((attr, _canonicalize_fp_value(val)))
             if identity_vals:
                 args.append(("identity", identity_vals))
 
