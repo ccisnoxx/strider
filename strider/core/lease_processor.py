@@ -16,7 +16,7 @@ consistency, sink uncertainty, and legacy hook contracts:
 """
 
 from contextlib import nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 import hashlib
 import inspect
@@ -215,7 +215,7 @@ class LeaseRequestLoader:
                     redact_exception(nack_exc),
                 )
             self.context.record_failure()
-            self.context.notify_task_finished(lease.request_id, "dead", redacted_err)
+            self.context.notify_task_finished(lease.request_id, "dead", redacted_err, lease_token=lease.lease_token)
             return None
 
         # Enforce strict Run ownership on every claimed task so different Runs never
@@ -243,7 +243,7 @@ class LeaseRequestLoader:
                         redact_exception(nack_exc),
                     )
                 self.context.record_failure()
-                self.context.notify_task_finished(lease.request_id, "dead", err_msg)
+                self.context.notify_task_finished(lease.request_id, "dead", err_msg, lease_token=lease.lease_token)
                 return None
 
         parser_name = request.parser_name
@@ -261,7 +261,8 @@ class LeaseRequestLoader:
                 )
                 self.context.record_failure()
                 self.context.notify_task_finished(
-                    lease.request_id, "dead", "Missing parser_name"
+                    lease.request_id, "dead", "Missing parser_name",
+                    lease_token=lease.lease_token,
                 )
                 return None
 
@@ -352,6 +353,7 @@ class TaskResultManager:
         has_custom_pipelines: bool,
         callbacks: List[Callable],
         dedup_plan: ItemDedupPlan,
+        sink_batch_size: int,
     ) -> str:
         cfg = self.context.config
         queue = self.context.queue
@@ -365,6 +367,7 @@ class TaskResultManager:
                 result_id=f"res_{result_digest}",
                 request_id=lease.request_id,
                 payload_digest=result_digest,
+                digest_version=3,
                 children=tuple(child_entries),
                 item_events=tuple(item_events),
                 replayable=True,
@@ -374,6 +377,7 @@ class TaskResultManager:
                 post_commit_events=tuple(post_commit_event_dicts),
                 raw_item_digest=dedup_plan.raw_digest,
                 item_dedup_decisions=dedup_plan.decisions,
+                sink_batch_size=sink_batch_size,
             )
             try:
                 candidate = safe_dumps(full_tr.to_dict(), allow_bytes_envelope=True)
@@ -393,6 +397,7 @@ class TaskResultManager:
                 result_id=f"res_{result_digest}",
                 request_id=lease.request_id,
                 payload_digest=result_digest,
+                digest_version=3,
                 children=tuple(child_entries),
                 item_events=(),
                 replayable=False,
@@ -402,6 +407,7 @@ class TaskResultManager:
                 post_commit_events=tuple(post_commit_event_dicts),
                 raw_item_digest=dedup_plan.raw_digest,
                 item_dedup_decisions=dedup_plan.decisions,
+                sink_batch_size=sink_batch_size,
             )
             try:
                 candidate = safe_dumps(
@@ -417,6 +423,7 @@ class TaskResultManager:
                 result_id=f"res_{result_digest}",
                 request_id=lease.request_id,
                 payload_digest=result_digest,
+                digest_version=3,
                 children=(),
                 item_events=(),
                 replayable=False,
@@ -426,9 +433,34 @@ class TaskResultManager:
                 post_commit_events=(),
                 raw_item_digest=dedup_plan.raw_digest,
                 item_dedup_decisions=dedup_plan.decisions,
+                sink_batch_size=sink_batch_size,
             )
             tr_json = safe_dumps(digest_only_tr.to_dict())
         return tr_json
+
+    def _persist_legacy_sink_layout(self, lease: Lease, result: TaskResult, batch_size: int) -> bool:
+        """Record the original-size recovery of an older snapshot before writing sinks."""
+        result = replace(result, sink_batch_size=batch_size)
+        children_only = replace(result, item_events=(), replayable=False)
+        digest_only = replace(
+            children_only, children=(), children_replayable=False, post_commit_events=()
+        )
+        limit = self.context.queue.governance.max_progress_bytes
+        for candidate in (result, children_only, digest_only):
+            try:
+                raw = safe_dumps(candidate.to_dict(), allow_bytes_envelope=True)
+            except SerializationError:
+                continue
+            if not limit or len(raw.encode("utf-8")) <= limit:
+                status, _ = self.context.queue.save_task_result(
+                    lease.request_id, raw, lease_token=lease.lease_token, overwrite=True
+                )
+                if status == "stale":
+                    lease.is_stale = True
+                    self.context.record_stale()
+                    return False
+                return True
+        raise SerializationError("TaskResult sink layout exceeds max_progress_bytes")
 
     def restore_or_execute(
         self,
@@ -482,6 +514,7 @@ class TaskResultManager:
         result_digest: str = ""
         children_digest: str = ""
         force_overwrite_result = False
+        sink_batch_size = max(1, int(cfg.pipeline.batch_max_size or 1))
 
         if existing_task_result is not None:
             tr_ok, tr_reason = self._is_compatible_with_sinks(existing_task_result)
@@ -496,6 +529,8 @@ class TaskResultManager:
                     return PreparedLeaseOutput(status="stale")
                 existing_task_result = None
                 force_overwrite_result = True
+            elif existing_task_result.sink_batch_size:
+                sink_batch_size = existing_task_result.sink_batch_size
 
         if (
             existing_task_result is not None
@@ -538,7 +573,7 @@ class TaskResultManager:
                         return PreparedLeaseOutput(status="stale")
                 if queue.ack(lease.request_id, lease.lease_token):
                     self.context.record_success()
-                    self.context.notify_task_finished(lease.request_id, "succeeded")
+                    self.context.notify_task_finished(lease.request_id, "succeeded", lease_token=lease.lease_token)
                 else:
                     lease.is_stale = True
                     self.context.record_stale()
@@ -670,6 +705,34 @@ class TaskResultManager:
                 for ev_idx, ev in enumerate(runtime_events)
             ]
             post_commit_event_dicts = [ev.to_dict() for ev in bound_events]
+            legacy_event_digest = False
+            if existing_task_result is not None and existing_task_result.post_commit_events:
+                previous_events = list(existing_task_result.post_commit_events)
+                same_intents = len(previous_events) == len(post_commit_event_dicts)
+                for previous, current, raw in zip(previous_events, post_commit_event_dicts, runtime_events):
+                    previous, current = dict(previous), dict(current)
+                    for event in (previous, current):
+                        event.pop("created_at", None)
+                        if event.get("event_type") == "task_state":
+                            event["payload"] = {
+                                k: v for k, v in event["payload"].items()
+                                if k not in ("lease_token", "dispatch_id")
+                            }
+                        # v2 automatic IDs lacked the business-round scope;
+                        # task-state IDs also included delivery credentials.
+                        # Explicit IDs/keys must still match caller output.
+                        if existing_task_result.digest_version < 3:
+                            if not raw.event_id:
+                                event.pop("event_id", None)
+                            if not raw.idempotency_key:
+                                event.pop("idempotency_key", None)
+                    same_intents = same_intents and previous == current
+                if same_intents:
+                    # Keep first-persisted event authority and identity. The
+                    # dispatch store validates any same-round lease adoption.
+                    post_commit_event_dicts = previous_events
+                    bound_events = [RuntimeEvent.from_dict(ev) for ev in previous_events]
+                    legacy_event_digest = existing_task_result.digest_version < 3
             children_digest = _compute_children_digest(
                 child_entries,
                 child_payload_digests=child_payload_digests,
@@ -679,6 +742,7 @@ class TaskResultManager:
                 item_events,
                 child_payload_digests=child_payload_digests,
                 post_commit_events=post_commit_event_dicts or None,
+                include_task_credentials=legacy_event_digest,
             )
 
             # D12 L2 children lock: if a prior non-replayable attempt persisted its
@@ -757,6 +821,7 @@ class TaskResultManager:
                     has_custom_pipelines=has_custom_pipelines,
                     callbacks=callbacks,
                     dedup_plan=dedup_plan,
+                    sink_batch_size=sink_batch_size,
                 )
                 save_status, stored_raw = queue.save_task_result(
                     lease.request_id,
@@ -784,6 +849,8 @@ class TaskResultManager:
                         )
                     )
                     stored_ok, stored_reason = self._is_compatible_with_sinks(stored_tr)
+                    if stored_ok and stored_tr.sink_batch_size:
+                        sink_batch_size = stored_tr.sink_batch_size
                     if not stored_ok:
                         if not self._try_reset_or_conflict(
                             lease,
@@ -842,6 +909,14 @@ class TaskResultManager:
         if lease.is_stale:
             self.context.record_stale()
             return PreparedLeaseOutput(status="stale")
+
+        if (buckets and existing_task_result is not None
+                and not existing_task_result.sink_batch_size and not force_overwrite_result
+                and existing_task_result.payload_digest == result_digest):
+            if not self._persist_legacy_sink_layout(lease, existing_task_result, sink_batch_size):
+                return PreparedLeaseOutput(status="stale")
+        for bucket in buckets:
+            bucket["_sink_batch_size"] = sink_batch_size
 
         return PreparedLeaseOutput(
             status="ready",
@@ -1255,7 +1330,7 @@ class CommitCoordinator:
                     details={"callback": cb_name},
                 )
         self.context.record_success()
-        self.context.notify_task_finished(lease.request_id, "succeeded")
+        self.context.notify_task_finished(lease.request_id, "succeeded", lease_token=lease.lease_token)
         return CommitOutcome(status="acked")
 
 
@@ -1349,7 +1424,8 @@ class LeaseFailureHandler:
                 )
             if nack_code == 2:
                 self.context.notify_task_finished(
-                    lease.request_id, "dead", redacted_u
+                    lease.request_id, "dead", redacted_u,
+                    lease_token=lease.lease_token,
                 )
             if nack_code == 0 and not nack_conn_failed:
                 self.context.record_stale()
@@ -1403,6 +1479,7 @@ class LeaseFailureHandler:
                 lease.request_id,
                 "uncertain",
                 f"sink_commit_uncertainty: {redacted_u}",
+                lease_token=lease.lease_token,
             )
         elif park_error is not None:
             log.error(
@@ -1533,7 +1610,8 @@ class LeaseFailureHandler:
                     task_ctx=task_ctx,
                 )
             self.context.notify_task_finished(
-                lease.request_id, "dead", redacted_exc
+                lease.request_id, "dead", redacted_exc,
+                lease_token=lease.lease_token,
             )
 
         if nack_code == 0 and not nack_conn_failed:

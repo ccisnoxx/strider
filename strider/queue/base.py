@@ -3,7 +3,7 @@
 
 from abc import ABC, abstractmethod
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from enum import Enum
 import math
 import threading
@@ -127,6 +127,7 @@ class TaskResult:
     digest_version: int = 2
     raw_item_digest: str = ""
     item_dedup_decisions: str = ""
+    sink_batch_size: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -143,6 +144,7 @@ class TaskResult:
             "digest_version": int(self.digest_version),
             "raw_item_digest": self.raw_item_digest,
             "item_dedup_decisions": self.item_dedup_decisions,
+            "sink_batch_size": int(self.sink_batch_size),
         }
 
     @classmethod
@@ -170,6 +172,7 @@ class TaskResult:
             digest_version=digest_version,
             raw_item_digest=str(data.get("raw_item_digest") or ""),
             item_dedup_decisions=str(data.get("item_dedup_decisions") or ""),
+            sink_batch_size=int(data.get("sink_batch_size") or 0),
         )
 
 
@@ -180,6 +183,22 @@ class QueueState(str, Enum):
     SUCCEEDED = "succeeded"
     DEAD = "dead"
     UNCERTAIN = "uncertain"
+
+
+@dataclass(frozen=True)
+class QueueDeliveryReceipt:
+    """Failure identity survives payload TTL until both dependent readers confirm it.
+
+    Reader flags are not part of the identity: either reader may consume its own
+    reference while another is completing a compare-and-delete of the same failure.
+    """
+
+    state: QueueState
+    publish_epoch: int
+    lease_token: str
+    failed_at: float
+    tree_pending: bool = field(default=True, compare=False)
+    coordinator_pending: bool = field(default=False, compare=False)
 
 
 @dataclass
@@ -550,6 +569,27 @@ class QueueBackend(ABC):
             return st, None
         return None, self.get_staged_publish_epoch(request_id)
 
+    def get_delivery_receipt(self, request_id: str) -> Optional[QueueDeliveryReceipt]:
+        return None
+
+    def release_delivery_receipt(
+        self, request_id: str, receipt: QueueDeliveryReceipt
+    ) -> bool:
+        """Consume exactly the failure observed by the dependent request tree."""
+        return False
+
+    def release_coordinator_failure(
+        self, request_id: str, receipt: QueueDeliveryReceipt
+    ) -> bool:
+        return False
+
+    def get_acknowledged_epoch(self, request_id: str) -> Optional[int]:
+        """Return a shard ACK not yet consumed by its partition coordinator."""
+        return None
+
+    def release_acknowledged_epoch(self, request_id: str, publish_epoch: int) -> bool:
+        return False
+
     def get_task_progress(self, request_id: str) -> Dict[str, List[str]]:
         """Return persisted per-task commit progress (`children` and `pipelines`)."""
         self._require_capability_or_degraded("durable_progress", "get_task_progress")
@@ -794,7 +834,7 @@ class QueueBackend(ABC):
         return False
 
     def delete_dead_letter(self, request_id: str) -> bool:
-        """Permanently purge a dead-lettered task and free its payload/meta/progress."""
+        """Purge payload/meta/progress; dependent readers still own the failure receipt."""
         return False
 
     def purge_expired_dead_letters(
@@ -1079,6 +1119,8 @@ class InMemoryLeaseQueue(QueueBackend):
         self._lease: Dict[str, Lease] = {}
         self._meta: Dict[str, Dict] = {}
         self._dead: Dict[str, float] = {}
+        self._delivery_receipts: Dict[str, QueueDeliveryReceipt] = {}
+        self._acknowledged_epochs: OrderedDict[str, int] = OrderedDict()
         self._uncertain: Dict[str, UncertaintyRecord] = {}
         self._staged: Dict[str, Dict[str, Any]] = {}
         self._progress_children: Dict[str, Set[str]] = {}
@@ -1092,6 +1134,61 @@ class InMemoryLeaseQueue(QueueBackend):
         self._progress_children.pop(request_id, None)
         self._progress_sinks.pop(request_id, None)
         self._progress_result.pop(request_id, None)
+
+    def get_delivery_receipt(self, request_id: str) -> Optional[QueueDeliveryReceipt]:
+        self._validate_identifier(request_id, "request_id")
+        with self._lock:
+            return self._delivery_receipts.get(request_id)
+
+    def release_delivery_receipt(self, request_id: str, receipt: QueueDeliveryReceipt) -> bool:
+        with self._lock:
+            current = self._delivery_receipts.get(request_id)
+            if current != receipt:
+                return False
+            if current.coordinator_pending:
+                self._delivery_receipts[request_id] = replace(current, tree_pending=False)
+            else:
+                self._delivery_receipts.pop(request_id)
+            return True
+
+    def release_coordinator_failure(self, request_id: str, receipt: QueueDeliveryReceipt) -> bool:
+        with self._lock:
+            current = self._delivery_receipts.get(request_id)
+            if current != receipt:
+                return False
+            if current.tree_pending:
+                self._delivery_receipts[request_id] = replace(current, coordinator_pending=False)
+            else:
+                self._delivery_receipts.pop(request_id)
+            return True
+
+    def get_acknowledged_epoch(self, request_id: str) -> Optional[int]:
+        with self._lock:
+            return self._acknowledged_epochs.get(request_id)
+
+    def sample_acknowledged_epochs(self, *, limit: int = 64) -> List[Tuple[str, int]]:
+        with self._lock:
+            records = []
+            for _ in range(min(max(0, int(limit)), len(self._acknowledged_epochs))):
+                rid, epoch = next(iter(self._acknowledged_epochs.items()))
+                records.append((rid, epoch))
+                self._acknowledged_epochs.move_to_end(rid)
+            return records
+
+    def release_acknowledged_epoch(self, request_id: str, publish_epoch: int) -> bool:
+        with self._lock:
+            if self._acknowledged_epochs.get(request_id) != publish_epoch:
+                return False
+            self._acknowledged_epochs.pop(request_id)
+            return True
+
+    def _record_failure_locked(
+        self, request_id: str, state: QueueState, lease_token: str, failed_at: float
+    ) -> None:
+        epoch = int(self._meta.get(request_id, {}).get("publish_epoch", 0))
+        self._delivery_receipts[request_id] = QueueDeliveryReceipt(
+            state, epoch, lease_token, failed_at, coordinator_pending=epoch > 0
+        )
 
     def _is_completed_locked(self, request_id: str, now: float) -> bool:
         ttl = self.governance.completed_tombstone_ttl_seconds
@@ -1249,6 +1346,8 @@ class InMemoryLeaseQueue(QueueBackend):
                         f"Queue backlog reached max_queue_size={max_q}"
                     )
             self._staged.pop(request_id, None)
+            self._delivery_receipts.pop(request_id, None)
+            self._acknowledged_epochs.pop(request_id, None)
             self._payload[request_id] = payload_json
             self._meta[request_id] = {
                 "priority": validated_priority,
@@ -1336,7 +1435,10 @@ class InMemoryLeaseQueue(QueueBackend):
                 replay_time = uncertain.created_at if uncertain is not None else None
             else:
                 replay_time = self._dead.get(request_id)
-            if is_replay and replay_time != staged["failed_at"]:
+            # A staged replay owns a full snapshot. Payload TTL may remove its
+            # source, but an explicit deletion revokes the staged snapshot too.
+            source_expired = replay_time is None and request_id not in self._payload
+            if is_replay and replay_time != staged["failed_at"] and not source_expired:
                 self._staged.pop(request_id, None)
                 return 0
             if not is_replay and (request_id in self._payload or self._is_completed_locked(request_id, now)):
@@ -1356,6 +1458,8 @@ class InMemoryLeaseQueue(QueueBackend):
                         f"Queue backlog reached max_queue_size={max_q}"
                     )
             self._staged.pop(request_id, None)
+            self._delivery_receipts.pop(request_id, None)
+            self._acknowledged_epochs.pop(request_id, None)
             if is_replay:
                 if uncertain_replay:
                     self._uncertain.pop(request_id, None)
@@ -1517,6 +1621,9 @@ class InMemoryLeaseQueue(QueueBackend):
             lease = self._lease.get(request_id)
             if lease is None or lease.lease_token != lease_token:
                 return False
+            epoch = int(self._meta.get(request_id, {}).get("publish_epoch", 0))
+            if epoch > 0:
+                self._acknowledged_epochs[request_id] = epoch
             self._processing.pop(request_id, None)
             self._lease.pop(request_id, None)
             self._payload.pop(request_id, None)
@@ -1550,6 +1657,7 @@ class InMemoryLeaseQueue(QueueBackend):
             meta["last_error"] = safe_error
             if force_dead or meta["attempts"] > meta["max_retries"]:
                 self._dead[request_id] = now
+                self._record_failure_locked(request_id, QueueState.DEAD, lease_token, now)
                 return 2
             if validated_delay > 0:
                 self._delayed[request_id] = now + validated_delay
@@ -1607,13 +1715,16 @@ class InMemoryLeaseQueue(QueueBackend):
             ]
             for rid in expired:
                 self._processing.pop(rid, None)
-                self._lease.pop(rid, None)
+                old_lease = self._lease.pop(rid, None)
                 meta = self._meta.setdefault(
                     rid, {"priority": 300, "attempts": 1, "max_retries": 3}
                 )
                 meta["last_error"] = "lease_expired"
                 if meta["attempts"] > meta["max_retries"]:
                     self._dead[rid] = now
+                    self._record_failure_locked(
+                        rid, QueueState.DEAD, old_lease.lease_token if old_lease else "", now
+                    )
                     dead += 1
                     dead_ids.append(rid)
                 elif validated_delay > 0:
@@ -1863,6 +1974,8 @@ class InMemoryLeaseQueue(QueueBackend):
                         f"Queue backlog reached max_queue_size={max_q}"
                     )
             self._staged.pop(child_request_id, None)
+            self._delivery_receipts.pop(child_request_id, None)
+            self._acknowledged_epochs.pop(child_request_id, None)
             self._payload[child_request_id] = child_payload_json
             self._meta[child_request_id] = {
                 "priority": validated_priority,
@@ -1978,6 +2091,7 @@ class InMemoryLeaseQueue(QueueBackend):
                 }
                 return True
             self._dead.pop(request_id, None)
+            self._delivery_receipts.pop(request_id, None)
             meta = self._meta.setdefault(
                 request_id,
                 {"priority": 300, "attempts": 0, "max_retries": 3, "last_error": None},
@@ -1998,6 +2112,7 @@ class InMemoryLeaseQueue(QueueBackend):
             if request_id not in self._dead:
                 return False
             self._dead.pop(request_id, None)
+            self._staged.pop(request_id, None)
             self._payload.pop(request_id, None)
             self._meta.pop(request_id, None)
             self._clear_progress_locked(request_id)
@@ -2084,6 +2199,9 @@ class InMemoryLeaseQueue(QueueBackend):
                 attempts=int(meta.get("attempts", 0)),
             )
             self._uncertain[request_id] = stored
+            self._record_failure_locked(
+                request_id, QueueState.UNCERTAIN, lease_token, stored.created_at
+            )
             return True
 
     def get_uncertainties(self, limit: int = 100) -> List[UncertaintyRecord]:
@@ -2119,6 +2237,12 @@ class InMemoryLeaseQueue(QueueBackend):
             if request_id not in self._uncertain:
                 return False
             if action == "mark_completed":
+                epoch = int(self._meta.get(request_id, {}).get("publish_epoch", 0))
+                if epoch > 0:
+                    self._acknowledged_epochs[request_id] = epoch
+                # Explicit resolution wins over a replay not yet made claimable.
+                self._staged.pop(request_id, None)
+                self._delivery_receipts.pop(request_id, None)
                 self._uncertain.pop(request_id, None)
                 self._payload.pop(request_id, None)
                 self._meta.pop(request_id, None)
@@ -2157,6 +2281,7 @@ class InMemoryLeaseQueue(QueueBackend):
                 }
                 return True
             self._uncertain.pop(request_id, None)
+            self._delivery_receipts.pop(request_id, None)
             meta = self._meta.setdefault(
                 request_id,
                 {"priority": 300, "attempts": 0, "max_retries": 3, "last_error": None},

@@ -8,8 +8,9 @@ Created on 2018-07-29 22:48:30
 @email:  boris_liu@foxmail.com
 """
 from contextlib import contextmanager
+from itertools import groupby
 import threading
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
 import strider.utils.tools as tools
 from strider.db.mysqldb import MysqlDB
@@ -232,13 +233,35 @@ class MysqlPipeline(TransactionalPipeline):
         update_keys: Tuple[str, ...] = (),
     ):
         if operation == "update" or self.insert_policy == InsertPolicy.UPSERT:
-            cols = update_keys or list(dict.fromkeys(k for r in rows for k in r))
+            cols = [k for k in update_keys if k in rows[0]] if update_keys else list(rows[0])
+            if not cols:
+                # Explicit update keys may be absent from this sparse row. The
+                # insert remains valid, but a duplicate must keep its old data.
+                key = next(iter(rows[0]))
+                return tools.make_batch_sql(
+                    table, rows, update_columns=(key,),
+                    update_columns_value=(f"`{key}`",),
+                )
             return tools.make_batch_sql(table, rows, update_columns=cols)
         return tools.make_batch_sql(
             table,
             rows,
             ignore=(self.insert_policy == InsertPolicy.IGNORE_DUPLICATE),
         )
+
+    def _iter_batch_sql(
+        self, table: str, rows: List[Dict[str, Any]], *, operation: str,
+        update_keys: Tuple[str, ...] = (),
+    ) -> Iterable[Tuple[str, List[List[Any]]]]:
+        if operation != "update" and self.insert_policy != InsertPolicy.UPSERT:
+            yield self._build_batch_sql(table, rows, operation=operation)
+            return
+        # Only combine adjacent equal layouts: regrouping A/B/A as A/A/B can
+        # reverse multiple updates to the same primary or unique key.
+        for _, group in groupby(rows, key=lambda row: frozenset(row)):
+            yield self._build_batch_sql(
+                table, list(group), operation=operation, update_keys=update_keys
+            )
 
     def supports_receipt_store(self, receipt_store: SinkReceiptStore) -> bool:
         if not isinstance(receipt_store, MysqlReceiptStore):
@@ -322,23 +345,29 @@ class MysqlPipeline(TransactionalPipeline):
             rows_to_write = [items[i] for i in reserved_indices]
             if not rows_to_write:
                 return
-            rem = _check_sink_context_deadline(
-                execution_context, label="MysqlPipeline.commit_with_receipts"
-            )
-            sql, datas = self._build_batch_sql(
+            affected_total: Optional[int] = 0
+            warning_total = 0
+            for sql, datas in self._iter_batch_sql(
                 table,
                 rows_to_write,
                 operation=operation,
                 update_keys=update_keys,
-            )
-            with _bounded_mysql_socket_timeout(conn, rem):
-                ret = cursor.executemany(sql, datas)
-            affected = _extract_non_negative_int(ret)
-            if affected is None:
-                affected = _extract_non_negative_int(getattr(cursor, "rowcount", None))
-            dml_metrics["affected_rows"] = affected
-            warn_cnt = _extract_non_negative_int(getattr(cursor, "warning_count", None))
-            dml_metrics["warning_count"] = warn_cnt or 0
+            ):
+                rem = _check_sink_context_deadline(
+                    execution_context, label="MysqlPipeline.commit_with_receipts"
+                )
+                with _bounded_mysql_socket_timeout(conn, rem):
+                    ret = cursor.executemany(sql, datas)
+                affected = _extract_non_negative_int(ret)
+                if affected is None:
+                    affected = _extract_non_negative_int(getattr(cursor, "rowcount", None))
+                affected_total = (
+                    affected_total + affected
+                    if affected_total is not None and affected is not None else None
+                )
+                warning_total += _extract_non_negative_int(getattr(cursor, "warning_count", None)) or 0
+            dml_metrics["affected_rows"] = affected_total
+            dml_metrics["warning_count"] = warning_total
             client_flag = _extract_mysql_client_flag(conn, cursor)
             dml_metrics["client_found_rows"] = (
                 1 if (isinstance(client_flag, int) and bool(client_flag & 2)) else 0
@@ -529,9 +558,18 @@ class MysqlPipeline(TransactionalPipeline):
         _check_sink_context_deadline(
             get_sink_execution_context(), label="MysqlPipeline.save_items"
         )
-        sql, datas = self._build_batch_sql(table, items, operation="save")
+        add_count = 0
         try:
-            add_count = self.to_db.add_batch(sql, datas)
+            for sql, datas in self._iter_batch_sql(table, items, operation="save"):
+                _check_sink_context_deadline(
+                    get_sink_execution_context(), label="MysqlPipeline.save_items"
+                )
+                result = self.to_db.add_batch(sql, datas)
+                if result is None:
+                    return False
+                add_count += result
+        except TimeoutError:
+            raise
         except Exception as e:
             log.error(
                 "MysqlPipeline save_items failed: table=%s error_type=%s error=%s",
@@ -541,15 +579,19 @@ class MysqlPipeline(TransactionalPipeline):
             )
             return False
 
-        datas_size = len(datas)
-        if add_count:
+        datas_size = len(items)
+        if self.insert_policy == InsertPolicy.UPSERT:
+            log.info(
+                "共提交 %s 条数据 到 %s, MySQL affected_rows=%s", datas_size, table, add_count
+            )
+        elif add_count:
             log.info(
                 "共导出 %s 条数据 到 %s, 重复 %s 条" % (datas_size, table, datas_size - add_count)
             )
         else:
             log.debug("没有插入数据，可能全部重复")
 
-        return add_count is not None
+        return True
 
     def update_items(self, table, items: List[Dict], update_keys: Tuple = ()) -> bool:
         """
@@ -568,11 +610,20 @@ class MysqlPipeline(TransactionalPipeline):
         _check_sink_context_deadline(
             get_sink_execution_context(), label="MysqlPipeline.update_items"
         )
-        sql, datas = tools.make_batch_sql(
-            table, items, update_columns=update_keys or list(items[0].keys())
-        )
+        update_count = 0
         try:
-            update_count = self.to_db.add_batch(sql, datas)
+            for sql, datas in self._iter_batch_sql(
+                table, items, operation="update", update_keys=update_keys
+            ):
+                _check_sink_context_deadline(
+                    get_sink_execution_context(), label="MysqlPipeline.update_items"
+                )
+                result = self.to_db.add_batch(sql, datas)
+                if result is None:
+                    return False
+                update_count += result
+        except TimeoutError:
+            raise
         except Exception as e:
             log.error(
                 "MysqlPipeline update_items failed: table=%s error_type=%s error=%s",
@@ -583,12 +634,14 @@ class MysqlPipeline(TransactionalPipeline):
             return False
 
         if update_count:
-            msg = "共更新 %s 条数据 到 %s" % (update_count // 2, table)
+            msg = "共提交更新 %s 条数据 到 %s, MySQL affected_rows=%s" % (
+                len(items), table, update_count
+            )
             if update_keys:
                 msg += " 更新字段为 {}".format(update_keys)
             log.info(msg)
 
-        return update_count is not None
+        return True
 
     def close(self):
         with self._db_lock:

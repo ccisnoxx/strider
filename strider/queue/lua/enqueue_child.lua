@@ -118,6 +118,8 @@ if staged_ts_key ~= "" then
 end
 
 redis.call("PERSIST", payload_key)
+redis.call('HDEL', KEYS[12], child_request_id)
+redis.call('HDEL', KEYS[13], child_request_id)
 redis.call("PERSIST", meta_key)
 if dead_key and dead_key ~= "" then
     redis.call("PERSIST", dead_key)

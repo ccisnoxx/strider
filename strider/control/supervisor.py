@@ -35,7 +35,7 @@ from strider.control.process_identity import (
     pid_is_alive,
     verify_worker_process,
 )
-from strider.control.store import RedisRunStore, RunCommandQueue, RunStore
+from strider.control.store import ExpiryCursor, RedisRunStore, RunCommandQueue, RunStore
 from strider.utils.log import log
 from strider.utils.redact import redact_exception
 
@@ -160,6 +160,7 @@ class WorkerSupervisor:
         self._last_lease_renew = 0.0
         self._last_reclaim = 0.0
         self._last_reconcile = 0.0
+        self._expiry_scan: Optional[Tuple[float, Optional[ExpiryCursor], int]] = None
 
     def _build_proc_env(self) -> Dict[str, str]:
         if self.env_allowlist is not None:
@@ -479,6 +480,10 @@ class WorkerSupervisor:
                     intent_rec.status.value,
                     self._stop_event.is_set(),
                 )
+                self.store.resolve_launch_intent(
+                    claimed_record.run_id, expected_owner_epoch=owner_epoch,
+                    expected_execution_ref=planned_ref,
+                )
                 self.store.release_owner(
                     claimed_record.run_id,
                     self.supervisor_id,
@@ -502,7 +507,7 @@ class WorkerSupervisor:
             return True
 
         try:
-            execution = self.execution_backend.spawn(
+            execution = self._spawn_with_owner_heartbeat(
                 run_id=claimed_record.run_id,
                 target=target,
                 bootstrap_envelope=bootstrap_envelope,
@@ -529,11 +534,20 @@ class WorkerSupervisor:
                 # reconcile_runs() closes the loop without orphaning a live remote job.
                 cleanup_verified = False
                 try:
+                    # A timeout may leave a create request in flight. Only a
+                    # positive observation proves a subsequent delete covers it.
+                    probe = self.execution_backend.probe(intent_rec)
+                    observed = probe.verified and probe.resolved_state != ExecutionState.LOST
+                    if observed:
+                        self.store.resolve_launch_intent(
+                            claimed_record.run_id, expected_owner_epoch=owner_epoch,
+                            expected_execution_ref=planned_ref,
+                        )
                     term_res = self.execution_backend.terminate(
                         intent_rec,
                         grace_period_seconds=self.grace_period_seconds,
                     )
-                    cleanup_verified = bool(term_res.terminated and term_res.verified)
+                    cleanup_verified = bool(observed and term_res.terminated and term_res.verified)
                 except Exception as term_exc:
                     log.warning(
                         "Failed to verify remote cleanup of planned_ref=%s after spawn error for run_id=%s: %s",
@@ -549,6 +563,7 @@ class WorkerSupervisor:
                             and rec.status == RunStatus.RUNNING
                         ):
                             rec.status = RunStatus.STOPPING
+                            rec.termination_unverified = True
                             rec.error = f"Spawn failed (pending remote cleanup): {redacted_exc}"
 
                     self.store.transition(
@@ -566,6 +581,14 @@ class WorkerSupervisor:
                 error=f"Spawn failed: {redacted_exc}",
             )
             return True
+
+        if planned_ref:
+            # Once spawn returned a real handle, a later 404 is no longer an
+            # in-flight-create ambiguity. Persist this before any abort/delete.
+            self.store.resolve_launch_intent(
+                claimed_record.run_id, expected_owner_epoch=owner_epoch,
+                expected_execution_ref=planned_ref,
+            )
 
         registered = False
         try:
@@ -587,6 +610,7 @@ class WorkerSupervisor:
                     claimed_record.run_id,
                     owner_epoch,
                 )
+                self._mark_launch_cleanup_pending(claimed_record.run_id, owner_epoch)
                 self.execution_backend.abort_spawn(
                     execution,
                     run_id=claimed_record.run_id,
@@ -611,6 +635,7 @@ class WorkerSupervisor:
                 registered = True
         except BaseException:
             if not registered:
+                self._mark_launch_cleanup_pending(claimed_record.run_id, owner_epoch)
                 self.execution_backend.abort_spawn(
                     execution,
                     run_id=claimed_record.run_id,
@@ -643,6 +668,44 @@ class WorkerSupervisor:
             owner_epoch=owner_epoch,
         )
         return True
+
+    def _mark_launch_cleanup_pending(self, run_id: str, owner_epoch: int) -> None:
+        def cleanup_pending(rec: RunRecord) -> bool:
+            if rec.supervisor_id != self.supervisor_id or rec.owner_epoch != owner_epoch:
+                return False
+            rec.status = RunStatus.STOPPING
+            rec.termination_unverified = True
+            return True
+
+        self.store.transition(
+            run_id, expected_statuses=(RunStatus.RUNNING, RunStatus.STOPPING),
+            updater=cleanup_pending,
+        )
+
+    def _spawn_with_owner_heartbeat(self, **kwargs: Any) -> SpawnedExecution:
+        """Remote creation can outlast the command poller's owner renewal cycle."""
+        done = threading.Event()
+
+        def renew() -> None:
+            while not done.wait(self.owner_lease_seconds / 3.0):
+                try:
+                    _, renewed = self.store.renew_owner(
+                        kwargs["run_id"], self.supervisor_id, kwargs["owner_epoch"],
+                        self.owner_lease_seconds,
+                    )
+                    if not renewed:
+                        return
+                except Exception as exc:
+                    log.warning("Owner renewal during launch failed for run_id=%s: %s",
+                                kwargs["run_id"], redact_exception(exc))
+
+        thread = threading.Thread(target=renew, name=f"strider-launch-hb-{kwargs['run_id']}", daemon=True)
+        thread.start()
+        try:
+            return self.execution_backend.spawn(**kwargs)
+        finally:
+            done.set()
+            thread.join(timeout=0.5)
 
     def _terminate_process(self, proc: subprocess.Popen, run_id: str) -> None:
         LocalProcessExecutionBackend._terminate_popen(
@@ -694,6 +757,21 @@ class WorkerSupervisor:
         return changed
 
     def _handle_stop(self, cmd: RunCommand) -> bool:
+        current = self.store.get(cmd.run_id)
+        with self._lock:
+            observed_exit = self._process_meta.get(cmd.run_id, {}).get("terminal_probe")
+        receipt = current.terminal_receipt if current is not None else None
+        matching_receipt = current is not None and isinstance(receipt, dict) and (
+            receipt.get("owner_epoch") is None
+            or int(receipt["owner_epoch"]) == current.owner_epoch
+        )
+        if observed_exit is not None or matching_receipt:
+            # An observed outcome precedes this stop request. Retry its final
+            # write without issuing a new terminate or changing its identity.
+            self.reap_finished()
+            if current is not None and current.supervisor_id != self.supervisor_id:
+                self._apply_reconciled_terminal(current)
+            return True
         with self._lock:
             execution = self._executions.get(cmd.run_id)
             proc = self._processes.get(cmd.run_id)
@@ -778,6 +856,18 @@ class WorkerSupervisor:
             and record.execution_backend == self.execution_backend.backend_name
             and record.execution_ref is not None
         ):
+            if record.launch_pending:
+                probe = self.execution_backend.probe(record)
+                if not probe.verified or probe.resolved_state in (
+                    ExecutionState.UNKNOWN, ExecutionState.LOST
+                ):
+                    return True
+                record, resolved = self.store.resolve_launch_intent(
+                    cmd.run_id, expected_owner_epoch=record.owner_epoch,
+                    expected_execution_ref=record.execution_ref,
+                )
+                if not resolved or record is None:
+                    return True
             _, term_claimed = self.store.claim_termination(
                 cmd.run_id,
                 expected_owner_epoch=int(record.owner_epoch or 0),
@@ -1138,15 +1228,20 @@ class WorkerSupervisor:
         server_now = self.store.server_time()
         with self._lock:
             local_ids = set(self._executions.keys()) | set(self._processes.keys())
+            initial_scan = self._expiry_scan
 
-        offset = 0
+        # Keep a fixed cutoff until wraparound: newly expired leases cannot
+        # continually extend the tail and prevent a revisit of earlier runs.
+        scan = getattr(self.store, "scan_expired_active_runs", None)
+        cutoff, cursor, offset = initial_scan or (server_now, None, 0)
         seen_ids: Set[str] = set()
         for _ in range(eff_max_pages):
-            page = self.store.list_expired_active_runs(
-                now=server_now, limit=page_size, offset=offset
-            )
-            if not page:
-                break
+            if scan is not None:
+                page, cursor = scan(now=cutoff, limit=page_size, after=cursor)
+            else:
+                page = self.store.list_expired_active_runs(
+                    now=cutoff, limit=page_size, offset=offset
+                )
             removed_on_page = 0
             new_on_page = 0
             for rec in page:
@@ -1170,6 +1265,26 @@ class WorkerSupervisor:
                     or int(rec.terminal_receipt.get("owner_epoch", 0))
                     == int(rec.owner_epoch or 0)
                 )
+                if has_valid_receipt:
+                    if self._apply_reconciled_terminal(rec, termination_unverified=False):
+                        reconciled += 1
+                        removed_on_page += 1
+                    continue
+                if rec.launch_pending:
+                    if (rec.execution_backend != self.execution_backend.backend_name
+                            or not self.execution_backend.supports_remote_termination):
+                        continue
+                    launch_probe = self.execution_backend.probe(rec)
+                    if (not launch_probe.verified or launch_probe.resolved_state in (
+                            ExecutionState.UNKNOWN, ExecutionState.LOST)):
+                        continue
+                    fresh, resolved = self.store.resolve_launch_intent(
+                        rec.run_id, expected_owner_epoch=rec.owner_epoch,
+                        expected_execution_ref=rec.execution_ref or "",
+                    )
+                    if not resolved or fresh is None:
+                        continue
+                    rec = fresh
                 is_unactivated_claimed = (
                     rec.activation_stage == ActivationStage.CLAIMED.value
                     and rec.pid is None
@@ -1406,9 +1521,17 @@ class WorkerSupervisor:
                         ):
                             reconciled += 1
                             removed_on_page += 1
-            if len(page) < page_size or new_on_page == 0:
+            if scan is not None:
+                if cursor is None:
+                    break
+            elif len(page) < page_size or new_on_page == 0:
+                offset = 0
                 break
-            offset += max(0, len(page) - removed_on_page)
+            else:
+                offset += max(0, len(page) - removed_on_page)
+        with self._lock:
+            if self._expiry_scan == initial_scan:
+                self._expiry_scan = (cutoff, cursor, offset) if cursor or offset else None
         return reconciled
 
     def reap_finished(self) -> int:
@@ -1497,25 +1620,13 @@ class WorkerSupervisor:
                     if valid_file_receipt is not None
                     else valid_store_receipt
                 )
-                receipt_stopped = (
-                    active_receipt is not None
-                    and active_receipt.get("status") == RunStatus.STOPPED.value
-                )
-
                 final_rc: Optional[int] = probe_res.exit_code
-                if (
+                if active_receipt is None and (
                     was_stopped
                     or (current is not None and current.status == RunStatus.STOPPING)
-                    or receipt_stopped
                 ):
                     final_status = RunStatus.STOPPED
                     final_error = None
-                    if (
-                        final_rc is None
-                        and active_receipt is not None
-                        and active_receipt.get("exit_code") is not None
-                    ):
-                        final_rc = int(active_receipt["exit_code"])
                 elif active_receipt is not None:
                     raw_rec_status = active_receipt.get("status")
                     try:

@@ -64,7 +64,16 @@ if not dead_score then
     return 0
 end
 
-if mode == "delete" then
+if mode == "delete" or mode == "expire" then
+    if mode == 'expire' then
+        local t = redis.call('TIME')
+        local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
+        if dead_ttl <= 0 or now - tonumber(dead_score) < dead_ttl then return 0 end
+    else
+        -- Explicit deletion cancels an accepted but not yet activated replay.
+        redis.call('HDEL', KEYS[10], request_id)
+        redis.call('ZREM', KEYS[11], request_id)
+    end
     redis.call("ZREM", dead_key, request_id)
     redis.call("HDEL", payload_key, request_id)
     redis.call("HDEL", meta_key, request_id)
@@ -128,6 +137,7 @@ if mode == "replay" then
     redis.call("PERSIST", dead_key)
 
     redis.call("ZREM", dead_key, request_id)
+    redis.call('HDEL', KEYS[12], request_id)
     local meta_obj = { priority = 300, attempts = 0, max_retries = 3, last_error = cjson.null }
     local meta_raw = redis.call("HGET", meta_key, request_id)
     if meta_raw then

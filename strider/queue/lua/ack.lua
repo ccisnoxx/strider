@@ -42,6 +42,12 @@ end
 local t = redis.call("TIME")
 local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
 
+local meta_raw = redis.call('HGET', meta_key, request_id)
+local epoch = meta_raw and tonumber(cjson.decode(meta_raw).publish_epoch) or 0
+if epoch and epoch > 0 then
+    redis.call('HSET', KEYS[14], request_id, tostring(epoch))
+end
+
 redis.call("ZREM", processing_key, request_id)
 redis.call("HDEL", lease_key, request_id)
 redis.call("HDEL", payload_key, request_id)

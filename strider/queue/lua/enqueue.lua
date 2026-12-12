@@ -72,6 +72,8 @@ if staged_ts_key ~= "" then
 end
 
 -- Clear any idle dead-letter TTL on shared storage keys now that active work is enqueued
+redis.call('HDEL', KEYS[10], request_id)
+redis.call('HDEL', KEYS[11], request_id)
 redis.call("PERSIST", payload_key)
 redis.call("PERSIST", meta_key)
 if dead_key and dead_key ~= "" then

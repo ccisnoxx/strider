@@ -199,6 +199,10 @@ pipeline = IdempotentPipelineWrapper(
 
 - 当 Worker 租约过期并被新 Worker 接管时，旧 Worker 携带过期 `fencing_token` 触发 `StaleFencingTokenError`，不会污染目标库。
 - `MysqlReceiptStore` 支持 `execute_in_transaction()` / `execute_batch_in_transaction()`，并在批处理中通过 `SAVEPOINT strider_receipt_batch` 与业务 SQL 置于同一事务内提交。
+- MySQL 标识列按 `utf8mb4_0900_bin` 精确区分大小写、重音和尾空格。使用旧表时先按[第五轮升级清单](review5-acceptance.md#升级和回滚)停写并显式迁移，勿将迁移放入 Worker 启动或业务事务。原生 Sink 的请求与操作标识含分隔符时也要检查历史幂等键。
+- 自动收据键和进度摘要保留值类型。例如，字节串 `b"X"` 与文本 `"b'X'"` 是两条不同的记录。普通 JSON 行沿用原键；涉及二进制值的旧作业切换前要按原始数据核对，不能用旧键证明两条记录都已写入。
+- MySQL 更新只修改该行实际提供的字段。比如先更新价格、再更新库存，后者不会清空价格。显式传入 `None` 才会写入 SQL `NULL`（仍受列约束和 `update_keys` 限制）。相同列集的相邻行可以合并，跨列集仍按原顺序执行。
+- 普通请求恢复时按首次保存的 `TaskResult.sink_batch_size` 分块。同一运行的普通种子 Item 则从共享的内存或 MySQL 收据存储取回首次布局。自定义收据存储可实现 `get_or_create_seed_batch_size()`。旧数据没有布局时，首次恢复仍须使用原 `batch_max_size`。
 
 ---
 
@@ -318,6 +322,14 @@ queue = PartitionedQueueBackend.redis(
 mem_queue = PartitionedQueueBackend.in_memory(num_partitions=4)
 ```
 
+死信保留期控制可查、可回放的完整记录。请求树和分片协调器还没确认的失败，另有最小回执，不会随正文过期。
+在有限死信保留期下，自定义队列也需实现 `QueueBackend` 的失败回执和发布代次 ACK 接口才能提供同等恢复保证。
+分片发布后，只有同一发布代次的 ACK 才证明成功。旧版已经丢失记录且没有 ACK 证据的条目需核对实际交付，不能直接当成已完成。
+
+内置分片队列将 `resolve_uncertainty(..., action="mark_completed")` 和回放互斥处理。
+管理确认已被接受、但尚未取得同代分片 ACK 时，协调器保留 `M` 路由；它不占活跃名额，但仍须由新版 `recover_pending_publishes()` 恢复。
+回滚前确认 `has_unfinished_publications()` 为假并核销待处理 ACK，不能只看 `active_count()`。旧自定义协调器及分片保留原入口；跨进程恢复管理确认还需状态条件更新、`reserve_completion()` 以及同代 ACK 的读取和核销能力。
+
 ---
 
 ## 7. 任务源与批次协调器（`strider.core.task_runtime`）
@@ -337,12 +349,21 @@ mem_queue = PartitionedQueueBackend.in_memory(num_partitions=4)
 
 同一业务轮次中租约过期，新的领取者继承已经提交的种子数据、有效请求树以及已登记的显式状态事件。
 `TaskStateEvent(task_id, state=0)` 成功把任务放回待办时，`requeue_epoch` 才加一；新轮次可提交新的种子数据。
-重排仍消耗任务源的尝试预算，预算耗尽时任务失败。跨轮次不要复用显式的事件或请求 ID；可以让框架自动生成。
+重排仍消耗任务源的尝试预算，预算耗尽时任务失败。自动生成的种子事件键在同轮重领时保持不变，批次代次或重排轮次改变后重新生成。
+希望每轮都通知时，不要复用显式事件 ID 或幂等键；有意合并通知时可指定固定的幂等键。跨轮次的请求也应使用独立的请求 ID。
+
+任务状态事件的正文过期后，普通接管仍沿用同一意图的终态，不能刷新耗尽的重试预算。
+复用同一事件 ID 的其他内容不能覆盖原意图的结算证据。完整死信仍在时可用 `replay_dead_event()` 显式回放。
 
 `runner.result.source_succeeded` 和 `source_failed` 统计已结束周期的任务源结果，按任务计数，不按请求、事件或领取次数计数。
+
+- 非分批运行只汇总当前 `run_id` 的最终结算。`task_counts()` 仍统计整个源的库存。重启同一次运行要沿用原 ID；独立作业要更换 ID。内置租约源用 `run_counts(owner_id)` 读取结果，Runner 的归属标识是 `<run_id>:runner`。
+- 分批运行读取 `batch_id + batch_epoch` 对应的关批结果，即使另一实例已经开启下一批。对方关闭的批次计入本次运行结果和 `max_batches`，不加入本地的 `completed_batches`。读不到原批回执时结果为 `incomplete`，缺失项是 `batch_settlement`。
+
 显式拒绝或重试耗尽计入失败。全部源任务失败时交付结果为 `failed`，有成功也有失败时为 `partial_failure`；
 遇到写入不确定或关闭未完成时优先报告对应状态。默认 Worker 对上述非完整交付返回非零退出码。
-已有的 `allow_partial_success` 只允许证据齐全的部分成功。
+`allow_partial_success` 只允许证据齐全的部分成功。事件正在等待重试或仍被租用时，`pending_events` 包含这些事件，不能按部分成功退出。
+排空查询异常时仍会通知投递线程停止；已经进入的回调和续租操作退出后才释放其使用的资源。
 
 ### 7.2 运行期间向当前批次追加任务
 
@@ -364,12 +385,13 @@ with coordinator.batch_input(batch, task_source=source) as cursor:
 
 ### 7.3 从旧版恢复未投递的任务状态
 
-计划升级必须先排空、停写并备份，禁止新旧版本共用同一队列或 Outbox 命名空间混跑。
-仅在 `7ec3043` 异常中断后恢复未投递事件时，确认旧进程全部退出并备份现场，沿用原 `run_id`、任务源、队列、派发表和 Outbox。
+计划升级必须先停止新写入、排空并备份，禁止新旧版本共用同一队列或 Outbox 命名空间混跑。
+从 `3cca7fc` 切换前，先核对[第四轮存储变更](review4-acceptance.md#切换与回滚)和[第五轮身份迁移与回滚条件](review5-acceptance.md#升级和回滚)。
+恢复异常中断后未投递的状态事件时，确认旧进程全部退出并备份现场，沿用原 `run_id`、任务源、队列、派发表和 Outbox。
 `TaskBatchRunner.run_blocking()` 在开批、启动消费者和领取任务前检查历史显式状态；
 直接调用 `recover_unfinished_dispatches()` 时也会检查。能确认归属的事件按原 ID 交付，不要另建一条事件。
 
-证据缺失或冲突时会抛出 `MigrationError`；存储读取失败会向上抛出原异常。
+旧版待投递意图缺失归属证据或证据冲突时会抛出 `MigrationError`；存储读取失败会向上抛出原异常。
 核对[冷切换检查表](review3-preflight.md)后重新启动。接管旧记录的自定义后端需要支持
 `EventOutboxStore.iter_active_task_states()` 和派发存储的 `list_legacy_intents()`、`restore_state_intent()`。
 
@@ -488,7 +510,9 @@ supervisor.start()
 | `POST /runs/<run_id>/stop` | 发布 `stop` 命令，由 Supervisor 校验进程身份后发送 `SIGTERM` 触发优雅停机 | `202` / `404` |
 
 停止请求被接受不等于作业已终止。未确认终止时，运行记录保持 `stopping` 并继续占用配额。
-只有相应执行后端能核实远端作业状态；匹配当前所有者代次的终态回执也可用于恢复结算。
+创建远端作业时，Supervisor 续租并保留资源引用。管理视图中的 `launch_pending=true` 表示请求仍可能在途；此时一次或多次 404 都不足以释放配额。若长期未确认，需核对原创建请求和远端作业记录。
+同代终态回执优先于后到的停止意图；同主机和异主机都能据此恢复。没有有效回执时，只有相应执行后端能核实远端作业状态。
+同一个 Supervisor 每次对账默认最多扫描 10 页过期租约，每页 200 条。内置存储按上次到达的排序位置继续，扫到末尾再回到最早的租约；重启 Supervisor 会重新开始扫描。
 
 ### 9.3 Worker 工厂函数规范
 

@@ -15,6 +15,7 @@ Key Phase-2 invariants:
 """
 
 from abc import ABC, abstractmethod
+from bisect import bisect_right
 from collections import OrderedDict, deque
 from copy import deepcopy
 import math
@@ -33,6 +34,7 @@ from strider.control.models import (
     RunStatus,
 )
 from strider.core.serialization import DeserializationError, safe_dumps, safe_loads
+from strider.db.redis_paging import DUE_PAGE_LUA
 from strider.utils.redact import redact_exception, redact_text
 
 
@@ -236,6 +238,7 @@ class RunStore(ABC):
             rec.execution_ref = None
             rec.termination_unverified = False
             rec.termination_fenced_epoch = 0
+            rec.launch_pending = False
             if execution_backend:
                 rec.execution_backend = str(execution_backend)
             if rec.started_at is None:
@@ -274,6 +277,7 @@ class RunStore(ABC):
             ):
                 rec.execution_backend = str(execution_backend)
                 rec.execution_ref = str(execution_ref)
+                rec.launch_pending = True
                 if rec.activation_stage != ActivationStage.ACTIVATED.value:
                     rec.activation_stage = ActivationStage.SPAWNED.value
                 recorded[0] = True
@@ -286,6 +290,21 @@ class RunStore(ABC):
             updater=_updater,
         )
         return rec, bool(changed and recorded[0])
+
+    def resolve_launch_intent(
+        self, run_id: str, *, expected_owner_epoch: int, expected_execution_ref: str,
+    ) -> Tuple[Optional[RunRecord], bool]:
+        """Record positive evidence that the planned resource was actually created."""
+        def resolve(rec: RunRecord) -> bool:
+            if (rec.owner_epoch != expected_owner_epoch
+                    or rec.execution_ref != expected_execution_ref):
+                return False
+            rec.launch_pending = False
+            return True
+
+        return self.transition(
+            run_id, expected_statuses=(RunStatus.RUNNING, RunStatus.STOPPING), updater=resolve,
+        )
 
     def claim_termination(
         self,
@@ -378,6 +397,7 @@ class RunStore(ABC):
                 rec.process_started_at = now
                 rec.owner_lease_expires_at = now + ttl
                 rec.activation_stage = ActivationStage.ACTIVATED.value
+                rec.launch_pending = False
                 if execution_backend:
                     rec.execution_backend = str(execution_backend)
                 if execution_ref is not None:
@@ -578,6 +598,11 @@ class RunStore(ABC):
                     or int(receipt.get("owner_epoch", 0)) == int(rec.owner_epoch or 0)
                 )
             )
+            if not valid_receipt and (
+                rec.launch_pending
+                or (termination_unverified and rec.status == RunStatus.STOPPING)
+            ):
+                return False
             if require_remote_grace_seconds is not None and not valid_receipt:
                 grace = max(0.0, float(require_remote_grace_seconds))
                 if (
@@ -593,18 +618,13 @@ class RunStore(ABC):
 
             rec.owner_lease_expires_at = None
             rec.termination_unverified = bool(termination_unverified and not valid_receipt)
-            if force_stopped or rec.status == RunStatus.STOPPING:
+            if not valid_receipt and (force_stopped or rec.status == RunStatus.STOPPING):
                 rec.status = RunStatus.STOPPED
-                rec.finished_at = (
-                    float(receipt["finished_at"])
-                    if valid_receipt and receipt.get("finished_at") is not None
-                    else now
-                )
-                if valid_receipt and receipt.get("exit_code") is not None:
-                    rec.exit_code = int(receipt["exit_code"])
-                elif verified_exit_code is not None:
+                rec.finished_at = now
+                if verified_exit_code is not None:
                     rec.exit_code = int(verified_exit_code)
             elif valid_receipt:
+                assert receipt is not None
                 try:
                     term_st = RunStatus(receipt["status"])
                     if not term_st.is_terminal:
@@ -724,6 +744,15 @@ class RunCommandQueue(ABC):
         return None
 
 
+# Each store resumes in its existing index order. The in-memory index
+# breaks ties by creation time; Redis uses the member's binary ordering.
+ExpiryCursor = Tuple[float, float, str]
+
+
+def _expiry_key(rec: RunRecord) -> ExpiryCursor:
+    return float(rec.owner_lease_expires_at or 0), float(rec.created_at or 0), rec.run_id
+
+
 class InMemoryRunStore(RunStore):
     def __init__(self, *, clock: Callable[[], float] = time.time):
         self._clock = clock
@@ -792,30 +821,26 @@ class InMemoryRunStore(RunStore):
         eff_limit = max(0, int(limit))
         if eff_limit == 0:
             return []
+        return self.scan_expired_active_runs(now=eff_now, limit=eff_limit, offset=eff_offset)[0]
+
+    def scan_expired_active_runs(
+        self, *, now: float, limit: int, after: Optional[ExpiryCursor] = None, offset: int = 0,
+    ) -> Tuple[List[RunRecord], Optional[ExpiryCursor]]:
+        if limit <= 0:
+            return [], None
         with self._lock:
-            expired: List[RunRecord] = []
-            for st in (RunStatus.RUNNING, RunStatus.STOPPING):
-                for rid in self._status_index.get(st, set()):
-                    rec = self._runs.get(rid)
-                    if rec is None:
-                        continue
-                    if (
-                        rec.owner_lease_expires_at is None
-                        or float(rec.owner_lease_expires_at) <= eff_now
-                    ):
-                        expired.append(rec)
-            expired.sort(
-                key=lambda r: (
-                    0.0
-                    if r.owner_lease_expires_at is None
-                    else float(r.owner_lease_expires_at),
-                    float(r.created_at or 0.0),
-                    r.run_id,
-                )
-            )
-            return [
-                self._clone(r) for r in expired[eff_offset : eff_offset + eff_limit]
+            expired = [
+                self._runs[rid]
+                for st in (RunStatus.RUNNING, RunStatus.STOPPING)
+                for rid in self._status_index[st]
+                if (self._runs[rid].owner_lease_expires_at or 0.0) <= now
             ]
+            expired.sort(key=_expiry_key)
+            start = bisect_right(expired, after, key=_expiry_key) if after else offset
+            end = start + limit
+            page = [self._clone(r) for r in expired[start:end]]
+            cursor = _expiry_key(page[-1]) if page and end < len(expired) else None
+            return page, cursor
 
     def list_queued_runs_oldest(
         self,
@@ -942,6 +967,7 @@ class InMemoryRunStore(RunStore):
             current.execution_ref = None
             current.termination_unverified = False
             current.termination_fenced_epoch = 0
+            current.launch_pending = False
             if execution_backend:
                 current.execution_backend = str(execution_backend)
             if current.started_at is None:
@@ -1613,6 +1639,7 @@ rec.terminal_receipt = cjson.null
 rec.execution_ref = cjson.null
 rec.termination_unverified = false
 rec.termination_fenced_epoch = 0
+rec.launch_pending = false
 if execution_backend ~= "" then
     rec.execution_backend = execution_backend
 end
@@ -1680,6 +1707,7 @@ if execution_ref ~= "" then
     rec.execution_ref = execution_ref
 end
 rec.activation_stage = "activated"
+rec.launch_pending = false
 local new_exp = now + lease_seconds
 rec.owner_lease_expires_at = new_exp
 
@@ -1718,6 +1746,7 @@ end
 if rec.activation_stage ~= "activated" then
     rec.activation_stage = "spawned"
 end
+rec.launch_pending = true
 local encoded = cjson.encode(rec)
 redis.call("SET", run_key, encoded)
 return { "recorded", encoded }
@@ -2022,6 +2051,10 @@ if type(receipt) == "table" then
     end
 end
 
+if not valid_receipt and (rec.launch_pending == true or (termination_unverified and rec.status == "stopping")) then
+    return { "rejected", raw }
+end
+
 if remote_grace_str ~= "" and not valid_receipt then
     local grace = math.max(0, tonumber(remote_grace_str) or 0)
     if exp and (exp + grace) > now then
@@ -2037,7 +2070,7 @@ rec.owner_lease_expires_at = cjson.null
 rec.termination_unverified = (termination_unverified and (not valid_receipt))
 local final_status = "failed"
 
-if force_stopped or rec.status == "stopping" then
+if not valid_receipt and (force_stopped or rec.status == "stopping") then
     final_status = "stopped"
     rec.status = "stopped"
     if valid_receipt and receipt.finished_at ~= nil and receipt.finished_at ~= cjson.null then
@@ -2255,6 +2288,7 @@ class RedisRunStore(RunStore):
             _RUN_CREATE_AND_PUBLISH_LUA
         )
         self._script_save = self._redis.register_script(_RUN_SAVE_LUA)
+        self._script_expired_page = self._redis.register_script(DUE_PAGE_LUA)
         self._script_claim_owner = self._redis.register_script(_RUN_CLAIM_OWNER_LUA)
         self._script_confirm_activation = self._redis.register_script(
             _RUN_CONFIRM_ACTIVATION_LUA
@@ -2529,6 +2563,26 @@ class RedisRunStore(RunStore):
             )
             or ()
         )
+        return self._read_expired_runs(raw_ids, eff_now)
+
+    def scan_expired_active_runs(
+        self, *, now: float, limit: int, after: Optional[ExpiryCursor] = None,
+    ) -> Tuple[List[RunRecord], Optional[ExpiryCursor]]:
+        if limit <= 0:
+            return [], None
+        self._maybe_backfill_active_indexes()
+        rows = self._script_expired_page(
+            keys=[self._lease_exp_key],
+            args=[now, limit, after[0] if after else "", after[2] if after else ""],
+        )
+        # Cursor from the actual index, not a record that may have been
+        # renewed between the page read and MGET. The extra ID signals EOF.
+        cursor = None
+        if len(rows) > 2 * limit:
+            cursor = (float(rows[2 * limit - 1]), 0.0, _decode_str(rows[2 * limit - 2]))
+        return self._read_expired_runs(rows[:2 * limit:2], now), cursor
+
+    def _read_expired_runs(self, raw_ids: Collection[Any], eff_now: float) -> List[RunRecord]:
         if not raw_ids:
             return []
         id_list = [_decode_str(rid) for rid in raw_ids]
@@ -2606,14 +2660,14 @@ class RedisRunStore(RunStore):
         if eff_limit == 0:
             return []
 
+        records: List[RunRecord] = []
+        expired_ids: List[str] = []
         if status is not None:
             raw_ids = self._redis.smembers(self._status_keys[status]) or ()
             if not raw_ids:
                 return []
             id_list = [_decode_str(rid) for rid in raw_ids]
             raw_vals = self._redis.mget([self._run_key(rid) for rid in id_list]) or []
-            records: List[RunRecord] = []
-            expired_ids: List[str] = []
             for rid, raw in zip(id_list, raw_vals):
                 if not raw:
                     expired_ids.append(rid)
@@ -2629,8 +2683,6 @@ class RedisRunStore(RunStore):
             records.sort(key=lambda r: r.created_at, reverse=True)
             return records[eff_offset : eff_offset + eff_limit]
 
-        records: List[RunRecord] = []
-        expired_ids: List[str] = []
         cursor = 0
         skipped_live = 0
         batch_size = max(eff_limit + eff_offset, 32)

@@ -59,9 +59,12 @@ from strider.pipelines.receipt import (
     SinkReceiptStore,
     StaleFencingTokenError,
     default_item_key,
+    native_idempotency_key,
+    item_operation_key,
     sink_execution_context,
 )
 from strider.queue.base import Lease, QueueBackend, UncertaintyRecord
+from strider.utils.item_serialization import dumps_item_payload
 from strider.utils.log import log
 from strider.utils.redact import redact_exception, redact_text
 
@@ -217,7 +220,7 @@ def compute_chunk_digest(
     schema_version: str,
     chunk: List[Dict[str, Any]],
 ) -> str:
-    canonical = json.dumps(
+    canonical = dumps_item_payload(
         {
             "op": op,
             "table": table,
@@ -225,10 +228,6 @@ def compute_chunk_digest(
             "schema_version": schema_version,
             "rows": chunk,
         },
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-        default=str,
     )
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:24]
 
@@ -284,6 +283,7 @@ def compute_result_digest(
     *,
     child_payload_digests: Optional[List[str]] = None,
     post_commit_events: Optional[List[Dict[str, Any]]] = None,
+    include_task_credentials: bool = False,
 ) -> str:
     payload_obj: Dict[str, Any] = {
         "children": [
@@ -317,18 +317,17 @@ def compute_result_digest(
                 "event_type": ev.get("event_type", ""),
                 "handler_name": ev.get("handler_name", ""),
                 "idempotency_key": ev.get("idempotency_key", ""),
-                "payload": ev.get("payload", {}),
+                "payload": (
+                    {k: v for k, v in ev.get("payload", {}).items()
+                     if k not in ("lease_token", "dispatch_id")}
+                    if ev.get("event_type") == "task_state" and not include_task_credentials
+                    else ev.get("payload", {})
+                ),
                 "max_attempts": int(ev.get("max_attempts", 3)),
             }
             for ev in post_commit_events
         ]
-    canonical = json.dumps(
-        payload_obj,
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-        default=str,
-    )
+    canonical = dumps_item_payload(payload_obj)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:32]
 
 
@@ -493,7 +492,7 @@ def normalize_items_into_buckets(
         row = None
         if raw_digest is not None:
             row = dict(item.to_dict)
-            raw = json.dumps(
+            raw = dumps_item_payload(
                 {
                     "operation": operation,
                     "table": table,
@@ -502,10 +501,6 @@ def normalize_items_into_buckets(
                     "schema_version": schema_version,
                     "row": row,
                 },
-                ensure_ascii=False,
-                sort_keys=True,
-                separators=(",", ":"),
-                default=str,
             ).encode("utf-8")
             raw_digest.update(str(len(raw)).encode("ascii") + b":" + raw)
         accepted = replay_decisions is None or replay_decisions[item_index] == "1"
@@ -666,18 +661,13 @@ def _invoke_pipeline_chunk(
     if not isinstance(pipeline, IdempotentPipelineWrapper):
         native_hook = getattr(pipeline, "write_with_idempotency_keys", None)
         if callable(native_hook):
-            op_tag = (
-                f"update:{','.join(sorted(str(k) for k in update_keys))}"
-                if op == "update"
-                else "save"
-            )
             idem_keys: List[str] = []
             for idx, row in enumerate(chunk):
                 raw_k = default_item_key(table, row, idx)
-                scoped = f"{execution_context.run_id}:{execution_context.request_id}:{op_tag}:{raw_k}"
-                idem_keys.append(
-                    hashlib.sha256(scoped.encode("utf-8")).hexdigest()[:48]
-                )
+                idem_keys.append(native_idempotency_key(
+                    execution_context.run_id, execution_context.request_id,
+                    item_operation_key(raw_k, op, update_keys),
+                ))
             return bool(
                 native_hook(
                     table,
@@ -766,7 +756,9 @@ def execute_buckets_for_pipelines(
                 request_id=request_id,
                 fencing_token=fencing_token,
             ) as exec_ctx:
-                for chunk_idx, chunk in enumerate(chunk_rows(rows, batch_max_size)):
+                for chunk_idx, chunk in enumerate(chunk_rows(
+                    rows, bucket.get("_sink_batch_size", batch_max_size)
+                )):
                     if lease is not None and lease.is_stale:
                         return False
 
@@ -2355,7 +2347,9 @@ class _SinkRouter:
                         delivery_guarantee=guarantee_override or worker.delivery_guarantee,
                         table=table,
                     )
-                for chunk_idx, chunk in enumerate(chunk_rows(rows, batch_max_size)):
+                for chunk_idx, chunk in enumerate(chunk_rows(
+                    rows, bucket.get("_sink_batch_size", batch_max_size)
+                )):
                     if lease is not None and lease.is_stale:
                         return SinkCommitResult(
                             status=SinkCommitStatus.STALE,
