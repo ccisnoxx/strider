@@ -16,7 +16,6 @@ from abc import ABC, abstractmethod
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 import hashlib
-import json
 import re
 import threading
 import time
@@ -28,8 +27,12 @@ from strider.core.schema_limits import (
     MAX_REQUEST_ID_LENGTH,
     MAX_RUN_ID_LENGTH,
 )
+from strider.db.identity import (
+    MYSQL_IDENTITY_COLLATION, migrate_mysql_identity_columns, validate_mysql_identity_columns,
+)
 from strider.pipelines import BasePipeline
 from strider.queue.base import QueueBackend
+from strider.utils.item_serialization import dumps_item_payload
 from strider.utils.log import log
 
 _EXEC_CTX = threading.local()
@@ -105,18 +108,49 @@ def get_sink_execution_context() -> Optional[SinkExecutionContext]:
 
 
 def default_item_key(table: str, row: Dict[str, Any], index: int = 0) -> str:
-    """Compute a deterministic key for a business row within a task/table batch."""
-    try:
-        raw = json.dumps(
-            {"table": table, "row": row},
-            ensure_ascii=False,
-            sort_keys=True,
-            separators=(",", ":"),
-            default=str,
-        )
-    except Exception:
-        raw = f"{table}:{index}:{repr(row)}"
+    """Use the same typed JSON as TaskResult; ordinary JSON retains its old key.
+
+    Old receipts for bytes (or escaped envelope dictionaries) are ambiguous and
+    must be drained before switching versions, rather than treated as aliases.
+    """
+    raw = dumps_item_payload({"table": table, "row": row})
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+
+
+def item_operation_key(raw_key: str, operation: str, update_keys: Tuple[str, ...] = ()) -> str:
+    """Retain legacy scopes unless update field delimiters lose their identity."""
+    if operation != "update":
+        return f"save:{raw_key}"
+    fields = sorted(str(key) for key in update_keys)
+    if any("," in key or ":" in key for key in fields):
+        payload = dumps_item_payload(["update", fields, raw_key])
+        return "upd2:" + hashlib.sha256(payload.encode("utf-8")).hexdigest()[:48]
+    return f"update:{','.join(fields)}:{raw_key}"
+
+
+def native_idempotency_key(run_id: str, request_id: str, item_key: str) -> str:
+    """Frame ambiguous identities; retain legacy keys for unambiguous fields.
+
+    Delimiter-containing run/item fields or request operation-tag components
+    require a drained external-key cutover: an old ambiguous key cannot prove
+    which business identity wrote it.
+    """
+    # Standard scopes are save:<key>, update:<columns>:<key>, or upd:<digest>.
+    # A scope tag inside a request could be reinterpreted as the operation's
+    # boundary (including the wrapper's compressed save/upd scopes).
+    request_has_scope_tag = any(
+        part in ("save", "update", "upd", "upd2") for part in request_id.split(":")
+    )
+    scope_separators = 2 if item_key.startswith("update:") else 1
+    ambiguous = (
+        ":" in run_id or request_has_scope_tag or item_key.startswith("upd2:")
+        or item_key.count(":") > scope_separators
+    )
+    raw = (
+        "\x00strider-sink-v2\x00" + dumps_item_payload([run_id, request_id, item_key])
+        if ambiguous else f"{run_id}:{request_id}:{item_key}"
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:48]
 
 
 class StaleFencingTokenError(RuntimeError):
@@ -191,6 +225,12 @@ class SinkReceiptStore(ABC):
                 uncommitted.append(idx)
         return uncommitted
 
+    def get_or_create_seed_batch_size(
+        self, run_id: str, request_id: str, batch_size: int
+    ) -> int:
+        """Optional durable seed layout; custom stores retain their existing behavior."""
+        return batch_size
+
     def record_receipts_batch(
         self,
         run_id: str,
@@ -259,6 +299,13 @@ class InMemoryReceiptStore(SinkReceiptStore):
         self._lock = threading.Lock()
         self._receipts: Dict[Tuple[str, str, str, str], int] = {}
         self._max_fence: Dict[Tuple[str, str], int] = {}
+        self._seed_batch_sizes: Dict[Tuple[str, str], int] = {}
+
+    def get_or_create_seed_batch_size(
+        self, run_id: str, request_id: str, batch_size: int
+    ) -> int:
+        with self._lock:
+            return self._seed_batch_sizes.setdefault((run_id, request_id), batch_size)
 
     def check_fence(self, run_id: str, request_id: str, fencing_token: int) -> bool:
         token = int(fencing_token or 0)
@@ -381,6 +428,8 @@ class MysqlReceiptStore(SinkReceiptStore):
         self._db = mysqldb
         self._receipt_table = _validate_sql_identifier(receipt_table, "receipt_table")
         self._fence_table = _validate_sql_identifier(fence_table, "fence_table")
+        self._seed_layout_lock = threading.Lock()
+        self._seed_layout_schema_ready = False
 
     def ensure_schema(self) -> None:
         self._db.execute(
@@ -394,7 +443,7 @@ class MysqlReceiptStore(SinkReceiptStore):
                 `fencing_token` BIGINT NOT NULL DEFAULT 0,
                 `created_at` DOUBLE NOT NULL,
                 UNIQUE KEY `uniq_sink_receipt` (`run_id`, `request_id`, `item_key`, `pipeline_name`)
-            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE={MYSQL_IDENTITY_COLLATION}
             """
         )
         self._db.execute(
@@ -404,10 +453,71 @@ class MysqlReceiptStore(SinkReceiptStore):
                 `request_id` VARCHAR({self.max_request_id_length}) NOT NULL,
                 `fencing_token` BIGINT NOT NULL DEFAULT 0,
                 `updated_at` DOUBLE NOT NULL,
+                `seed_batch_size` INT NULL DEFAULT NULL,
                 PRIMARY KEY (`run_id`, `request_id`)
-            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE={MYSQL_IDENTITY_COLLATION}
             """
         )
+        validate_mysql_identity_columns(
+            self._db, self._receipt_table, ("run_id", "request_id", "item_key", "pipeline_name")
+        )
+        validate_mysql_identity_columns(self._db, self._fence_table, ("run_id", "request_id"))
+        self._ensure_seed_layout_schema()
+
+    def migrate_identity_schema(self) -> None:
+        """Explicit offline migration; old receipts and fencing tokens are retained."""
+        migrate_mysql_identity_columns(
+            self._db, self._receipt_table, ("run_id", "request_id", "item_key", "pipeline_name")
+        )
+        migrate_mysql_identity_columns(self._db, self._fence_table, ("run_id", "request_id"))
+
+    def _ensure_seed_layout_schema(self) -> None:
+        with self._seed_layout_lock:
+            if self._seed_layout_schema_ready:
+                return
+            conn, cursor = self._db.get_connection()
+            try:
+                try:
+                    cursor.execute(f"SELECT seed_batch_size FROM `{self._fence_table}` WHERE 1=0")
+                    cursor.fetchall()
+                except Exception as exc:
+                    if not exc.args or exc.args[0] != 1054:
+                        raise
+                    try:
+                        cursor.execute(f"ALTER TABLE `{self._fence_table}` ADD COLUMN seed_batch_size INT NULL DEFAULT NULL")
+                        conn.commit()
+                    except Exception as alter_exc:
+                        if not alter_exc.args or alter_exc.args[0] != 1060:
+                            raise
+                self._seed_layout_schema_ready = True
+            finally:
+                self._db.close_connection(conn, cursor)
+
+    def get_or_create_seed_batch_size(
+        self, run_id: str, request_id: str, batch_size: int
+    ) -> int:
+        self._ensure_seed_layout_schema()
+        conn, cursor = self._db.get_connection()
+        try:
+            self._begin_explicit_transaction(conn)
+            cursor.execute(
+                f"INSERT INTO `{self._fence_table}` "
+                "(run_id,request_id,fencing_token,updated_at,seed_batch_size) VALUES (%s,%s,0,%s,%s) "
+                "ON DUPLICATE KEY UPDATE seed_batch_size=COALESCE(seed_batch_size,VALUES(seed_batch_size))",
+                (run_id, request_id, time.time(), batch_size),
+            )
+            cursor.execute(
+                f"SELECT seed_batch_size FROM `{self._fence_table}` WHERE run_id=%s AND request_id=%s",
+                (run_id, request_id),
+            )
+            row = self._fetch_one_drained(cursor)
+            conn.commit()
+            return int(row[0])
+        except Exception as exc:
+            self._safe_rollback_after_error(conn, exc)
+            raise
+        finally:
+            self._db.close_connection(conn, cursor)
 
     @staticmethod
     def _fetch_one_drained(cursor: Any) -> Any:
@@ -869,14 +979,15 @@ class IdempotentPipelineWrapper(BasePipeline):
         return getattr(self._inner, "pipeline_id", None)
 
     def _scoped_item_key(
-        self, table: str, row: Dict[str, Any], idx: int, op_tag: str
+        self, table: str, row: Dict[str, Any], idx: int, operation: str,
+        update_keys: Tuple[str, ...],
     ) -> str:
         raw_key = str(self._item_key_fn(table, row, idx))
-        scoped = f"{op_tag}:{raw_key}"
+        scoped = item_operation_key(raw_key, operation, update_keys)
         if len(scoped) <= 64:
             return scoped
         digest = hashlib.sha256(scoped.encode("utf-8")).hexdigest()[:48]
-        prefix = "upd" if op_tag.startswith("update") else "save"
+        prefix = "upd" if operation == "update" else "save"
         return f"{prefix}:{digest}"
 
     def _run_guarded(
@@ -885,7 +996,6 @@ class IdempotentPipelineWrapper(BasePipeline):
         items: List[Dict[str, Any]],
         writer: Callable[[List[Dict[str, Any]]], bool],
         *,
-        op_tag: str = "save",
         operation: str = "save",
         update_keys: Tuple[str, ...] = (),
     ) -> bool:
@@ -905,7 +1015,7 @@ class IdempotentPipelineWrapper(BasePipeline):
         deduped_keys: List[str] = []
         seen_batch_keys: Set[str] = set()
         for idx, row in enumerate(items):
-            ikey = self._scoped_item_key(table, row, idx, op_tag)
+            ikey = self._scoped_item_key(table, row, idx, operation, update_keys)
             if ikey in seen_batch_keys:
                 continue
             seen_batch_keys.add(ikey)
@@ -978,9 +1088,7 @@ class IdempotentPipelineWrapper(BasePipeline):
             # Scope external idempotency keys by (run_id, request_id) to match direct
             # _invoke_pipeline_chunk semantics and prevent cross-request collisions.
             native_keys = [
-                hashlib.sha256(
-                    f"{ctx.run_id}:{ctx.request_id}:{k}".encode("utf-8")
-                ).hexdigest()[:48]
+                native_idempotency_key(ctx.run_id, ctx.request_id, k)
                 for k in pending_keys
             ]
             ok = bool(
@@ -1017,20 +1125,17 @@ class IdempotentPipelineWrapper(BasePipeline):
             table,
             items,
             lambda rows: self._inner.save_items(table, rows),
-            op_tag="save",
             operation="save",
         )
 
     def update_items(self, table, items: List[Dict], update_keys=()) -> bool:
         norm_keys = tuple(str(k) for k in (update_keys or ()))
-        keys_sig = ",".join(sorted(norm_keys))
         return self._run_guarded(
             table,
             items,
             lambda rows: self._inner.update_items(
                 table, rows, update_keys=update_keys
             ),
-            op_tag=f"update:{keys_sig}",
             operation="update",
             update_keys=norm_keys,
         )

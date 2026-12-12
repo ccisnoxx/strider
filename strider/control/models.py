@@ -70,6 +70,7 @@ class RunRecord:
     termination_unverified: bool = False
     activation_stage: str = ActivationStage.UNCLAIMED.value
     termination_fenced_epoch: int = 0
+    launch_pending: bool = False
 
     def __post_init__(self) -> None:
         raw_stage = (
@@ -120,6 +121,7 @@ class RunRecord:
                 self.activation_stage or ActivationStage.UNCLAIMED.value
             ),
             "termination_fenced_epoch": int(self.termination_fenced_epoch or 0),
+            "launch_pending": bool(self.launch_pending),
         }
 
     def to_public_dict(self) -> Dict[str, Any]:
@@ -169,6 +171,7 @@ class RunRecord:
                 "execution_backend": str(self.execution_backend or "local_process"),
                 "execution_ref": self.execution_ref,
                 "termination_unverified": bool(self.termination_unverified),
+                "launch_pending": bool(self.launch_pending),
                 "activation_stage": str(
                     self.activation_stage or ActivationStage.UNCLAIMED.value
                 ),
@@ -217,6 +220,7 @@ class RunRecord:
                 data.get("activation_stage") or ActivationStage.UNCLAIMED.value
             ),
             termination_fenced_epoch=int(data.get("termination_fenced_epoch", 0) or 0),
+            launch_pending=bool(data.get("launch_pending", False)),
         )
 
 

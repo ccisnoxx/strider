@@ -91,6 +91,12 @@ def compute_deterministic_event_id(idempotency_key: str) -> str:
     return f"evt_{digest}"
 
 
+def event_receipt_signature(event_data: Dict[str, Any]) -> str:
+    """Exact event identity and authority, independent of its creation timestamp."""
+    content = {k: v for k, v in event_data.items() if k != "created_at"}
+    return hashlib.sha1(safe_dumps(content).encode("utf-8")).hexdigest()
+
+
 def compute_deterministic_event_key(
     *,
     run_id: str,
@@ -238,6 +244,15 @@ def bind_runtime_event_with_task_context(
     staging time so async EventOutbox delivery never loses lease context.
     """
     ev_obj = event
+    stable_idempotency_key = ev_obj.idempotency_key
+    identity_scope = scope
+    if task_ctx is not None:
+        identity_scope = safe_dumps([
+            scope, getattr(task_ctx, "batch_id", ""),
+            getattr(task_ctx, "batch_epoch", None),
+            getattr(task_ctx, "task_stable_key", "") or getattr(task_ctx, "task_id", ""),
+            int(getattr(task_ctx, "requeue_epoch", 0) or 0),
+        ])
     if ev_obj.event_type == _EVENT_TYPE_TASK_STATE and task_ctx is not None:
         pl = dict(ev_obj.payload or {})
         raw_tid = str(pl.get("task_id") or "")
@@ -246,6 +261,18 @@ def bind_runtime_event_with_task_context(
         ctx_uid_str = str(ctx_uid) if ctx_uid is not None else None
         if raw_tid == ctx_tid or (ctx_uid_str is not None and raw_tid == ctx_uid_str):
             pl["task_id"] = ctx_tid
+            # Business identity survives lease handoff; credentials below are
+            # delivery authority, not part of the parser's logical output.
+            if not ev_obj.idempotency_key:
+                identity_payload = {
+                    k: v for k, v in pl.items()
+                    if k not in ("lease_token", "dispatch_id")
+                }
+                stable_idempotency_key = compute_deterministic_event_key(
+                    run_id=run_id, request_id=request_id, scope=identity_scope,
+                    logical_index=logical_index, event_type=ev_obj.event_type,
+                    handler_name=ev_obj.handler_name, payload=identity_payload,
+                )
             if not pl.get("lease_token") and getattr(task_ctx, "lease_token", None):
                 pl["lease_token"] = str(task_ctx.lease_token)
             if not pl.get("dispatch_id") and getattr(task_ctx, "dispatch_id", None):
@@ -259,7 +286,7 @@ def bind_runtime_event_with_task_context(
                 event_type=ev_obj.event_type,
                 handler_name=ev_obj.handler_name,
                 payload=pl,
-                idempotency_key=ev_obj.idempotency_key,
+                idempotency_key=stable_idempotency_key,
                 event_id=ev_obj.event_id,
                 max_attempts=ev_obj.max_attempts,
                 run_id=ev_obj.run_id,
@@ -271,7 +298,7 @@ def bind_runtime_event_with_task_context(
         run_id=run_id,
         request_id=request_id,
         parser_name=parser_name,
-        scope=scope,
+        scope=identity_scope,
         logical_index=logical_index,
         now=now,
     )
@@ -552,10 +579,25 @@ class EventOutboxStore(ABC):
     def get_event(self, event_id: str) -> Optional[OutboxEventRecord]:
         """Inspect a single outbox event record."""
 
+    def get_event_statuses(self, event_ids: Sequence[str]) -> Dict[str, EventStatus]:
+        """Return known statuses only. An absent key is not proof of delivery."""
+        return {
+            eid: record.status
+            for eid in event_ids
+            if (record := self.get_event(eid)) is not None
+        }
+
     def iter_active_task_states(self) -> Iterator[RuntimeEvent]:
         """Inspect task-state events without taking a lease during cold cutover."""
         # Old custom backends cannot supply evidence for a legacy dispatch.
         return iter(())
+
+    def get_task_state_outcome(self, event: RuntimeEvent) -> Optional[EventStatus]:
+        """Return an exact task-state terminal receipt, even after payload retention."""
+        record = self.get_event(event.event_id)
+        if record is not None and event_receipt_signature(record.event.to_dict()) == event_receipt_signature(event.to_dict()):
+            return record.status if record.status in (EventStatus.DEAD, EventStatus.SUCCEEDED) else None
+        return None
 
     @abstractmethod
     def get_dead_events(self, limit: int = 100) -> List[OutboxEventRecord]:
@@ -638,6 +680,7 @@ class InMemoryEventOutboxStore(EventOutboxStore):
         self._meta: Dict[str, Dict[str, Any]] = {}
         self._idem_to_id: Dict[str, str] = {}
         self._request_events: Dict[str, Set[str]] = {}
+        self._task_terminal_receipts: Dict[str, EventStatus] = {}
 
     def _build_record_locked(self, event_id: str) -> Optional[OutboxEventRecord]:
         ev = self._events.get(event_id)
@@ -674,15 +717,7 @@ class InMemoryEventOutboxStore(EventOutboxStore):
                     handler_name=raw.handler_name,
                     payload=raw.payload,
                 )
-                existing_id = self._idem_to_id.get(idem_key)
-                if existing_id is not None:
-                    event_ids.append(existing_id)
-                    continue
                 eid = raw.event_id or compute_deterministic_event_id(idem_key)
-                if eid in self._events:
-                    self._idem_to_id[idem_key] = eid
-                    event_ids.append(eid)
-                    continue
                 bound = RuntimeEvent(
                     event_type=raw.event_type,
                     handler_name=raw.handler_name,
@@ -695,6 +730,20 @@ class InMemoryEventOutboxStore(EventOutboxStore):
                     parser_name=raw.parser_name,
                     created_at=raw.created_at if raw.created_at > 0 else now,
                 )
+                if (
+                    bound.event_type == _EVENT_TYPE_TASK_STATE
+                    and event_receipt_signature(bound.to_dict()) in self._task_terminal_receipts
+                ):
+                    event_ids.append(eid)
+                    continue
+                existing_id = self._idem_to_id.get(idem_key)
+                if existing_id is not None:
+                    event_ids.append(existing_id)
+                    continue
+                if eid in self._events:
+                    self._idem_to_id[idem_key] = eid
+                    event_ids.append(eid)
+                    continue
                 self._events[eid] = bound
                 self._idem_to_id[idem_key] = eid
                 self._meta[eid] = {
@@ -894,6 +943,21 @@ class InMemoryEventOutboxStore(EventOutboxStore):
         with self._lock:
             return self._build_record_locked(event_id)
 
+    def get_event_statuses(self, event_ids: Sequence[str]) -> Dict[str, EventStatus]:
+        with self._lock:
+            return {
+                eid: EventStatus(self._meta[eid]["status"])
+                for eid in event_ids if eid in self._meta
+            }
+
+    def get_task_state_outcome(self, event: RuntimeEvent) -> Optional[EventStatus]:
+        signature = event_receipt_signature(event.to_dict())
+        with self._lock:
+            record = self._build_record_locked(event.event_id)
+            if record is not None and event_receipt_signature(record.event.to_dict()) == signature:
+                return record.status if record.status in (EventStatus.DEAD, EventStatus.SUCCEEDED) else None
+            return self._task_terminal_receipts.get(signature)
+
     def iter_active_task_states(self) -> Iterator[RuntimeEvent]:
         with self._lock:
             return iter(
@@ -1024,8 +1088,10 @@ class InMemoryEventOutboxStore(EventOutboxStore):
 
         def _delete_locked(eid: str) -> None:
             ev = self._events.pop(eid, None)
-            self._meta.pop(eid, None)
+            meta = self._meta.pop(eid, None)
             if ev is not None:
+                if ev.event_type == _EVENT_TYPE_TASK_STATE and meta:
+                    self._task_terminal_receipts[event_receipt_signature(ev.to_dict())] = EventStatus(meta["status"])
                 if ev.idempotency_key and self._idem_to_id.get(ev.idempotency_key) == eid:
                     self._idem_to_id.pop(ev.idempotency_key, None)
                 if ev.request_id:
@@ -1137,15 +1203,19 @@ local newly = 0
 local out = {}
 local base = 2
 for i = 0, count - 1 do
-    local off = base + i * 5
+    local off = base + i * 6
     local event_id = ARGV[off]
     local ikey = ARGV[off + 1]
     local req_id = ARGV[off + 2]
     local max_attempts = tonumber(ARGV[off + 3]) or 3
     local event_json = ARGV[off + 4]
+    local task_signature = ARGV[off + 5]
 
     local existing_id = redis.call("HGET", idem_key, ikey)
-    if existing_id then
+    if task_signature ~= '' and redis.call('HEXISTS', KEYS[7], task_signature) == 1 then
+        -- Ordinary retry/handoff must not reset a purged task-state outcome.
+        table.insert(out, event_id)
+    elseif existing_id then
         table.insert(out, existing_id)
     elseif redis.call("HEXISTS", data_key, event_id) == 1 then
         redis.call("HSET", idem_key, ikey, event_id)
@@ -1465,6 +1535,16 @@ local function purge_zset(zkey, max_age)
     local removed = 0
     for _, eid in ipairs(expired) do
         local raw_data = redis.call("HGET", data_key, eid)
+        if raw_data then
+            local event = cjson.decode(raw_data)
+            if event.event_type == 'task_state' then
+                -- stage_events stores canonical JSON with created_at first.
+                -- Removing that scalar matches event_receipt_signature().
+                local content = string.gsub(raw_data, '^{"created_at":[^,]+,', '{', 1)
+                local signature = redis.sha1hex(content)
+                redis.call('HSET', KEYS[7], signature, zkey == dead_key and 'dead' or 'succeeded')
+            end
+        end
         redis.call("ZREM", zkey, eid)
         redis.call("HDEL", data_key, eid)
         redis.call("HDEL", meta_key, eid)
@@ -1589,6 +1669,7 @@ class RedisEventOutboxStore(EventOutboxStore):
         self.key_meta = f"{prefix}:meta"
         self.key_req = f"{prefix}:req"
         self.key_deferred_active = f"{prefix}:deferred_active_v1"
+        self.key_task_terminal_receipts = f"{prefix}:task_terminal_receipts_v1"
 
         self._owns_client = redis_client is None
         self._closed = False
@@ -1679,6 +1760,7 @@ class RedisEventOutboxStore(EventOutboxStore):
                     bound.request_id,
                     int(bound.max_attempts),
                     safe_dumps(bound.to_dict()),
+                    event_receipt_signature(bound.to_dict()) if bound.event_type == _EVENT_TYPE_TASK_STATE else "",
                 ]
             )
         res = self._script_stage(
@@ -1689,6 +1771,7 @@ class RedisEventOutboxStore(EventOutboxStore):
                 self.key_meta,
                 self.key_req,
                 self.key_deferred_active,
+                self.key_task_terminal_receipts,
             ],
             args=args,
         )
@@ -1832,6 +1915,36 @@ class RedisEventOutboxStore(EventOutboxStore):
             return None
         return self._decode_record(raw_data, raw_meta)
 
+    def get_event_statuses(self, event_ids: Sequence[str]) -> Dict[str, EventStatus]:
+        if not event_ids:
+            return {}
+        rows = self._redis.hmget(self.key_meta, list(event_ids))
+        return {
+            eid: EventStatus(json.loads(_to_str(raw))["status"])
+            for eid, raw in zip(event_ids, rows) if raw is not None
+        }
+
+    def get_task_state_outcome(self, event: RuntimeEvent) -> Optional[EventStatus]:
+        signature = event_receipt_signature(event.to_dict())
+        # Only a live record of this exact identity may supersede its receipt.
+        # An explicitly reused event_id is a different business event.
+        result = self._redis.eval(
+            """
+            local data = redis.call('HGET', KEYS[1], ARGV[1])
+            local meta = redis.call('HGET', KEYS[2], ARGV[1])
+            local receipt = redis.call('HGET', KEYS[3], ARGV[2]) or ''
+            if data and meta then return {data, meta, receipt} end
+            return {'', '', receipt}
+            """,
+            3, self.key_data, self.key_meta, self.key_task_terminal_receipts,
+            event.event_id, signature,
+        )
+        if result[0]:
+            record = self._decode_record(result[0], result[1])
+            if event_receipt_signature(record.event.to_dict()) == signature:
+                return record.status if record.status in (EventStatus.DEAD, EventStatus.SUCCEEDED) else None
+        return EventStatus(_to_str(result[2])) if result[2] else None
+
     def iter_active_task_states(self) -> Iterator[RuntimeEvent]:
         # The old request index stores counts, not IDs. Page the two live
         # inventories once at startup, without scanning retained history.
@@ -1974,6 +2087,7 @@ class RedisEventOutboxStore(EventOutboxStore):
                 self.key_data,
                 self.key_meta,
                 self.key_req,
+                self.key_task_terminal_receipts,
             ],
             args=[succ_arg, dead_arg, int(limit), ""],
         )
@@ -2584,6 +2698,20 @@ class EventOutboxDispatcher:
     def stop(self, *, drain_timeout: float = 3.0) -> bool:
         """Request a bounded drain; return whether delivery and renewal have stopped."""
         deadline = time.monotonic() + max(0.0, float(drain_timeout))
+        try:
+            self._drain_until(deadline)
+        finally:
+            # Drain probes can fail independently of a healthy dispatcher.
+            # Never leave it polling after the owner has given up draining.
+            self._stop_event.set()
+            self._wake_event.set()
+            with self._lock:
+                t = self._thread
+            if t is not None and t.is_alive() and t is not threading.current_thread():
+                t.join(timeout=max(0.0, deadline - time.monotonic()))
+        return not self.is_alive()
+
+    def _drain_until(self, deadline: float) -> None:
         self.wake()
         while time.monotonic() < deadline:
             with self._lock:
@@ -2606,11 +2734,3 @@ class EventOutboxDispatcher:
                 self.start()
                 continue
             time.sleep(min(0.02, max(0.005, deadline - time.monotonic())))
-
-        self._stop_event.set()
-        self._wake_event.set()
-        with self._lock:
-            t = self._thread
-        if t is not None and t.is_alive() and t is not threading.current_thread():
-            t.join(timeout=max(0.0, deadline - time.monotonic()))
-        return not self.is_alive()

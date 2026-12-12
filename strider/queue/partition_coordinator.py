@@ -16,11 +16,11 @@ Redis Cluster single-slot Lua atomicity.
 """
 
 from abc import ABC, abstractmethod
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Set, Tuple
 
 import redis
 
@@ -90,7 +90,7 @@ class AdmissionResult:
     status: str  # "admitted" | "duplicate" | "reserved" | "full" | "route_inactive" | "already_active"
     route: Optional[Tuple[int, str]] = None
     admitted_at: float = 0.0
-    state: str = ""  # "R" (enqueue reserved) | "L" (replay reserved) | "P" (published) | ""
+    state: str = ""  # R enqueue, L replay, P published, M durable completion intent
     epoch: int = 0
 
 
@@ -151,6 +151,8 @@ end
 
 local existing_route = redis.call("HGET", route_key, req_id)
 if existing_route then
+    local _, _, _, state, _ = parse_route(existing_route)
+    if state == "M" then return {"reserved", existing_route} end
     if redis.call("SISMEMBER", active_key, req_id) == 1 then
         local _, _, _, st, _ = parse_route(existing_route)
         if st == "R" or st == "L" then
@@ -269,6 +271,8 @@ local expected_prefix = ARGV[2] or ""
 local expected_epoch = tonumber(ARGV[3]) or 0
 
 local cur = redis.call("HGET", route_key, req_id)
+local _, _, _, state, _ = parse_route(cur)
+if state == 'M' then return 0 end
 if expected_prefix ~= "" then
     if (not cur) or (string.sub(cur, 1, #expected_prefix) ~= expected_prefix) then
         return 0
@@ -319,6 +323,7 @@ local _, _, admitted_at, st, ep = parse_route(cur)
 if expected_epoch > 0 and ep ~= expected_epoch then
     return 0
 end
+if st == "M" then return 0 end
 
 local is_active = redis.call("SISMEMBER", active_key, req_id) == 1
 if not is_active then
@@ -358,7 +363,7 @@ return 0
 
 # KEYS: [1] key_route, [2] key_active, [3] key_completed, [4] key_evictions, [5] key_reserved
 # ARGV: [1] req_id, [2] mark_completed ("1"|"0"), [3] remove_route ("1"|"0"),
-#       [4] comp_ttl_seconds, [5] max_completed_tombstones, [6] expected_epoch (0 = unconditional)
+#       [4] comp_ttl_seconds, [5] max_completed_tombstones, [6] expected_epoch (0 = unconditional), [7] expected_state (empty = any)
 _COORD_RELEASE_LUA = (
     """
 if redis.replicate_commands then
@@ -380,15 +385,15 @@ local comp_ttl = tonumber(ARGV[4]) or 0
 local max_tombstones = tonumber(ARGV[5]) or 0
 local expected_epoch = tonumber(ARGV[6]) or 0
 
-if expected_epoch > 0 then
+local expected_state = ARGV[7] or ''
+local _, _, _, current_state, _ = parse_route(redis.call('HGET', route_key, req_id))
+if current_state == 'M' and (expected_state ~= 'M' or not mark_completed) then return 0 end
+if expected_epoch > 0 or expected_state ~= '' then
     local cur = redis.call("HGET", route_key, req_id)
-    if not cur then
-        return 0
-    end
-    local _, _, _, _, ep = parse_route(cur)
-    if ep ~= expected_epoch then
-        return 0
-    end
+    if not cur then return 0 end
+    local _, _, _, state, ep = parse_route(cur)
+    if expected_epoch > 0 and ep ~= expected_epoch then return 0 end
+    if expected_state ~= '' and state ~= expected_state then return 0 end
 end
 
 redis.call("SREM", active_key, req_id)
@@ -419,7 +424,7 @@ return 1
 
 # KEYS: [1] key_route, [2] key_active, [3] key_reserved
 # ARGV: [1] remove_route ("1"|"0"), [2..] req_ids
-_COORD_RELEASE_MANY_LUA = """
+_COORD_RELEASE_MANY_LUA = _LUA_PARSE_ROUTE_HELPER + """
 local route_key = KEYS[1]
 local active_key = KEYS[2]
 local reserved_key = KEYS[3]
@@ -428,7 +433,8 @@ local released = 0
 
 for i = 2, #ARGV do
     local req_id = ARGV[i]
-    if remove_route then
+    local _, _, _, state, _ = parse_route(redis.call('HGET', route_key, req_id))
+    if state ~= 'M' and remove_route then
         -- Only drop route if task is not currently active (never clobber re-admitted task)
         if redis.call("SISMEMBER", active_key, req_id) == 0 then
             redis.call("ZREM", reserved_key, req_id)
@@ -436,7 +442,7 @@ for i = 2, #ARGV do
                 released = released + 1
             end
         end
-    else
+    elseif state ~= 'M' then
         redis.call("ZREM", reserved_key, req_id)
         if redis.call("SREM", active_key, req_id) == 1 then
             released = released + 1
@@ -470,6 +476,10 @@ local strict_global = ARGV[5] == "1"
 local allow_resync = ARGV[6] == "1"
 local expected_epoch = tonumber(ARGV[7]) or 0
 
+local existing_route = redis.call('HGET', route_key, req_id)
+local _, _, _, existing_state, _ = parse_route(existing_route)
+if existing_state == 'M' then return {'already_active', existing_route} end
+
 local already_member = redis.call("SISMEMBER", active_key, req_id) == 1
 if already_member then
     local existing = redis.call("HGET", route_key, req_id) or ""
@@ -501,6 +511,20 @@ redis.call("ZADD", reserved_key, now, req_id)
 return {"admitted", route_val}
 """
 )
+
+# A completion command owns an inactive published epoch before touching the shard.
+# It is immediately recoverable through reserved (score 0), without charging capacity.
+_COORD_RESERVE_COMPLETION_LUA = _LUA_PARSE_ROUTE_HELPER + """
+local cur = redis.call('HGET', KEYS[1], ARGV[1])
+if not cur then return 0 end
+local p, b, ts, state, epoch = parse_route(cur)
+if epoch ~= tonumber(ARGV[2]) then return 0 end
+if state == 'M' then return epoch end
+if state ~= 'P' or redis.call('SISMEMBER', KEYS[2], ARGV[1]) == 1 then return 0 end
+redis.call('HSET', KEYS[1], ARGV[1], p .. ':' .. b .. ':' .. string.format('%.6f', ts) .. ':M:' .. tostring(epoch))
+redis.call('ZADD', KEYS[3], 0, ARGV[1])
+return epoch
+"""
 
 # KEYS: [1] key_completed
 # ARGV: [1] req_id, [2] comp_ttl_seconds
@@ -607,8 +631,9 @@ class PartitionCoordinator(ABC):
         completed_ttl: float = 0.0,
         max_completed_tombstones: int = 0,
         expected_epoch: int = 0,
+        expected_state: Optional[str] = None,
     ) -> bool:
-        """Idempotently remove request_id from active set and optionally update route/completed."""
+        """Compare epoch and optional lifecycle state before changing active/route/completed."""
 
     @abstractmethod
     def release_many(
@@ -618,6 +643,10 @@ class PartitionCoordinator(ABC):
         remove_route: bool = False,
     ) -> int:
         """Batch-release active memberships (reap -> dead) or inactive routes (purge)."""
+
+    def reserve_completion(self, request_id: str, *, expected_epoch: int) -> Optional[int]:
+        """Claim a durable administrative completion; None preserves legacy custom stores."""
+        return None
 
     @abstractmethod
     def re_admit_active(
@@ -767,6 +796,9 @@ class InMemoryPartitionCoordinator(PartitionCoordinator):
             existing = self._routes.get(request_id)
             if existing is not None:
                 route = (existing[0], existing[1])
+                if existing[3] == "M":
+                    return AdmissionResult(status="reserved", route=route,
+                                           admitted_at=existing[2], state="M", epoch=existing[4])
                 if request_id in self._active:
                     st_label = "reserved" if existing[3] in ("R", "L") else "duplicate"
                     return AdmissionResult(
@@ -862,6 +894,8 @@ class InMemoryPartitionCoordinator(PartitionCoordinator):
     ) -> bool:
         with self._lock:
             existing = self._routes.get(request_id)
+            if existing is not None and existing[3] == "M":
+                return False
             if expected_route is not None:
                 if existing is None or (existing[0], existing[1]) != expected_route:
                     return False
@@ -888,6 +922,8 @@ class InMemoryPartitionCoordinator(PartitionCoordinator):
                 self._reserved.pop(request_id, None)
                 return False
             if expected_epoch > 0 and existing[4] != expected_epoch:
+                return False
+            if existing[3] == "M":
                 return False
             if request_id not in self._active:
                 self._routes.pop(request_id, None)
@@ -916,13 +952,19 @@ class InMemoryPartitionCoordinator(PartitionCoordinator):
         completed_ttl: float = 0.0,
         max_completed_tombstones: int = 0,
         expected_epoch: int = 0,
+        expected_state: Optional[str] = None,
     ) -> bool:
         now_ts = self.now()
         with self._lock:
-            if expected_epoch > 0:
-                existing = self._routes.get(request_id)
-                if existing is None or existing[4] != expected_epoch:
-                    return False
+            existing = self._routes.get(request_id)
+            if existing is not None and existing[3] == "M" and (
+                expected_state != "M" or not mark_completed
+            ):
+                return False
+            if expected_epoch > 0 and (existing is None or existing[4] != expected_epoch):
+                return False
+            if expected_state is not None and (existing is None or existing[3] != expected_state):
+                return False
             self._active.discard(request_id)
             self._reserved.pop(request_id, None)
             if remove_route:
@@ -954,6 +996,9 @@ class InMemoryPartitionCoordinator(PartitionCoordinator):
         released = 0
         with self._lock:
             for rid in request_ids:
+                existing = self._routes.get(rid)
+                if existing is not None and existing[3] == "M":
+                    continue
                 if remove_route:
                     if rid not in self._active:
                         self._reserved.pop(rid, None)
@@ -966,6 +1011,19 @@ class InMemoryPartitionCoordinator(PartitionCoordinator):
                         self._active.discard(rid)
                         released += 1
         return released
+
+    def reserve_completion(self, request_id: str, *, expected_epoch: int) -> Optional[int]:
+        with self._lock:
+            existing = self._routes.get(request_id)
+            if existing is None or existing[4] != expected_epoch:
+                return 0
+            if existing[3] == "M":
+                return existing[4]
+            if existing[3] != "P" or request_id in self._active:
+                return 0
+            self._routes[request_id] = (*existing[:3], "M", existing[4])
+            self._reserved[request_id] = 0.0
+            return existing[4]
 
     def re_admit_active_with_epoch(
         self,
@@ -980,6 +1038,10 @@ class InMemoryPartitionCoordinator(PartitionCoordinator):
     ) -> AdmissionResult:
         now_ts = self.now()
         with self._lock:
+            existing = self._routes.get(request_id)
+            if existing is not None and existing[3] == "M":
+                return AdmissionResult(status="already_active", route=(existing[0], existing[1]),
+                                       admitted_at=existing[2], state="M", epoch=existing[4])
             already_member = request_id in self._active
             if already_member:
                 existing = self._routes.get(request_id)
@@ -1047,7 +1109,9 @@ class InMemoryPartitionCoordinator(PartitionCoordinator):
                 if ts > cutoff:
                     continue
                 entry = self._routes.get(rid)
-                if entry is None or rid not in self._active or entry[3] not in ("R", "L"):
+                if entry is None or (entry[3] != "M" and (
+                    rid not in self._active or entry[3] not in ("R", "L")
+                )):
                     self._reserved.pop(rid, None)
                     continue
                 out.append((rid, (entry[0], entry[1]), entry[2], entry[4]))
@@ -1161,6 +1225,8 @@ class RedisPartitionCoordinator(PartitionCoordinator):
         self.key_epoch = f"{prefix}:epoch"
         self.key_reserved = f"{prefix}:reserved"
         self._active_scan_cursor: int = 0
+        self._active_scan_pending: Deque[str] = deque()
+        self._active_scan_lock = threading.Lock()
 
         self._script_admit = self._redis.register_script(_COORD_ADMIT_LUA)
         self._script_confirm_published = self._redis.register_script(
@@ -1175,6 +1241,7 @@ class RedisPartitionCoordinator(PartitionCoordinator):
         )
         self._script_release = self._redis.register_script(_COORD_RELEASE_LUA)
         self._script_release_many = self._redis.register_script(_COORD_RELEASE_MANY_LUA)
+        self._script_reserve_completion = self._redis.register_script(_COORD_RESERVE_COMPLETION_LUA)
         self._script_readmit = self._redis.register_script(_COORD_READMIT_LUA)
         self._script_is_completed = self._redis.register_script(_COORD_IS_COMPLETED_LUA)
         self._script_record_band = self._redis.register_script(
@@ -1324,6 +1391,7 @@ class RedisPartitionCoordinator(PartitionCoordinator):
         completed_ttl: float = 0.0,
         max_completed_tombstones: int = 0,
         expected_epoch: int = 0,
+        expected_state: Optional[str] = None,
     ) -> bool:
         res = self._call_redis(
             self._script_release,
@@ -1341,6 +1409,7 @@ class RedisPartitionCoordinator(PartitionCoordinator):
                 float(completed_ttl or 0.0),
                 int(max_completed_tombstones or 0),
                 int(expected_epoch or 0),
+                expected_state or "",
             ],
         )
         return int(res or 0) == 1
@@ -1366,6 +1435,13 @@ class RedisPartitionCoordinator(PartitionCoordinator):
             )
             total += int(res or 0)
         return total
+
+    def reserve_completion(self, request_id: str, *, expected_epoch: int) -> Optional[int]:
+        return int(self._call_redis(
+            self._script_reserve_completion,
+            keys=[self.key_route, self.key_active, self.key_reserved],
+            args=[request_id, expected_epoch],
+        ) or 0)
 
     def re_admit_active_with_epoch(
         self,
@@ -1452,7 +1528,7 @@ class RedisPartitionCoordinator(PartitionCoordinator):
                 stale_zrem.append(rid)
                 continue
             route, admitted_at, state, epoch = _parse_route_value(_to_str(raw_r))
-            if route is None or state not in ("R", "L"):
+            if route is None or state not in ("R", "L", "M"):
                 stale_zrem.append(rid)
                 continue
             out.append((rid, route, admitted_at, epoch))
@@ -1463,22 +1539,29 @@ class RedisPartitionCoordinator(PartitionCoordinator):
     def sample_active_routes(
         self, *, limit: int = 64
     ) -> List[Tuple[str, Tuple[int, str], float, str, int]]:
+        with self._active_scan_lock:
+            return self._sample_active_routes(limit=limit)
+
+    def _sample_active_routes(
+        self, *, limit: int
+    ) -> List[Tuple[str, Tuple[int, str], float, str, int]]:
         cap = max(1, int(limit))
         collected: List[str] = []
         seen: Set[str] = set()
         cursor = self._active_scan_cursor
         for _ in range(8):
-            next_cursor, batch = self._call_redis(
-                self._redis.sscan, self.key_active, cursor, count=cap
-            )
-            cursor = int(next_cursor or 0)
-            for raw_id in batch or ():
-                rid = _to_str(raw_id)
+            if not self._active_scan_pending:
+                next_cursor, batch = self._call_redis(
+                    self._redis.sscan, self.key_active, cursor, count=cap
+                )
+                cursor = int(next_cursor or 0)
+                # COUNT is a hint: retain the whole batch before advancing its cursor.
+                self._active_scan_pending.extend(_to_str(rid) for rid in batch or ())
+            while self._active_scan_pending and len(collected) < cap:
+                rid = self._active_scan_pending.popleft()
                 if rid not in seen:
                     seen.add(rid)
                     collected.append(rid)
-                    if len(collected) >= cap:
-                        break
             if cursor == 0 or len(collected) >= cap:
                 break
         self._active_scan_cursor = cursor

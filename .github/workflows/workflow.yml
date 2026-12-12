@@ -103,7 +103,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
-          # The cutover gate exports the actual 7ec3043 package with git archive.
+          # Cutover tests export the actual 7ec3043 and 3cca7fc packages.
           fetch-depth: 0
 
       - name: Set up Python 3.12
@@ -126,7 +126,10 @@ jobs:
           STRIDER_MYSQL_TEST_USER: root
           STRIDER_MYSQL_TEST_PASS: strider_test_pw
         run: |
-          pytest tests/test_mysql8_integration.py tests/review3_cutover.py -v
+          pytest tests/test_mysql8_integration.py tests/review3_cutover.py tests/review4_cutover.py \
+            tests/test_review4_settlement.py tests/test_review4_intent*.py \
+            tests/test_review4_sink.py tests/test_review4_layout.py \
+            tests/review5_cutover.py tests/test_review5_dispatch.py tests/test_review5_sink.py -v
 
   lint-and-wheel-clean-install:
     runs-on: ubuntu-latest
@@ -160,6 +163,8 @@ jobs:
             strider/core/spiders \
             strider/dedup/redis_item_dedup.py \
             strider/db/mysqldb.py \
+            strider/db/identity.py \
+            strider/db/redis_paging.py \
             strider/db/memorydb.py \
             strider/queue \
             strider/control \
@@ -173,6 +178,7 @@ jobs:
             strider/network/downloader/_playwright.py \
             strider/network/downloader/_selenium.py \
             strider/utils/webdriver/webdriver_pool.py \
+            strider/utils/item_serialization.py \
             strider/utils/redact.py \
             tests/test_zero_requests_core.py \
             tests/test_audit_remediation_batch1_batch2.py \
@@ -201,8 +207,10 @@ jobs:
             tests/test_review2_p2_p3_hardening.py \
             tests/test_review2_v2_p0_p1_fixes.py \
             tests/test_review2_v2_p2_p3_fixes.py \
+            tests/test_review4_*.py \
+            tests/test_review5_*.py tests/review5_cutover.py \
             tests/test_review3_*.py \
-            tests/review3_cutover.py \
+            tests/review3_cutover.py tests/review4_cutover.py \
             scripts/benchmark_phase4.py
 
       - name: Build wheel and sdist and verify clean-install in isolated venvs
@@ -348,4 +356,5 @@ jobs:
           done
           export STRIDER_REDIS_CLUSTER_URL="redis://127.0.0.1:7001"
           pytest tests/test_phase4_distributed_and_governance_fault_injection.py -k fi25 -v
-          pytest tests/review3_cutover.py::test_redis_cold_cutover_and_rollback -v
+          pytest tests/review3_cutover.py::test_redis_cold_cutover_and_rollback \
+            tests/review5_cutover.py::test_drain_administrative_resolution_before_rollback -v

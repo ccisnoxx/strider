@@ -29,6 +29,8 @@ local dead = 0
 local dead_ids = {}
 
 for _, req_id in ipairs(expired_ids) do
+    local lease_raw = redis.call('HGET', lease_key, req_id)
+    local lease_obj = lease_raw and cjson.decode(lease_raw) or {}
     redis.call("ZREM", processing_key, req_id)
     redis.call("HDEL", lease_key, req_id)
 
@@ -47,6 +49,11 @@ for _, req_id in ipairs(expired_ids) do
 
     if attempts > max_retries then
         redis.call("ZADD", dead_key, now, req_id)
+        redis.call('HSET', KEYS[9], req_id, cjson.encode({
+            state = 'dead', publish_epoch = tonumber(meta_obj.publish_epoch) or 0,
+            lease_token = lease_obj.lease_token or '', failed_at = now, tree_pending = true,
+            coordinator_pending = (tonumber(meta_obj.publish_epoch) or 0) > 0
+        }))
         dead = dead + 1
         table.insert(dead_ids, req_id)
     elseif retry_delay > 0 then

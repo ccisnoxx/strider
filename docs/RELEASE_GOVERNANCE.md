@@ -11,7 +11,7 @@
 | Job 名称 | 覆盖范围 | 失败条件 |
 |---|---|---|
 | `test` (Python 3.10–3.13) | 自动化单元测试、Queue V2、Control Plane 与全部 FI-01 至 FI-25 故障注入套件 | 任一用例失败，或核心包语句覆盖率低于 `--cov-fail-under` 基线 |
-| `mysql8-integration` | 真实 MySQL 8.0 事务、租约、批次行锁、旧派发表迁移、`direct_takeover` 与 Redis 单机冷切换 | 任一集成用例失败 |
+| `mysql8-integration` | 真实 MySQL 8.0 事务、租约、批次行锁、旧派发与收据表身份迁移、进程强制中断后接管、`direct_takeover` 与 Redis 单机冷切换 | 任一集成用例失败 |
 | `redis-cluster-integration` | 真实 3 节点 Redis Cluster（`FI-25` 跨槽分区、单槽 Lua、Control Plane，以及跨版本冷切换、回滚和再次升级） | 任一 Cluster 集成断言失败或出现 `CROSSSLOT` |
 | `lint-and-wheel-clean-install` | Ruff 规则基线（`E9,F63,F7,F82,F401,F841`）+ wheel/sdist 隔离环境干净安装校验 | 任一 Ruff 报错，或 wheel/sdist 缺少 11 个 Lua / 模板 / LICENSE |
 | `typecheck` | `mypy` 核心 V2 协议与分布式模块类型检查（`pyproject.toml` `[tool.mypy]`） | 任一核心 V2 类型错误 |

@@ -54,6 +54,11 @@ redis.call("HSET", meta_key, request_id, cjson.encode(meta_obj))
 
 if force_dead or attempts > max_retries then
     redis.call("ZADD", dead_key, now, request_id)
+    redis.call('HSET', KEYS[9], request_id, cjson.encode({
+        state = 'dead', publish_epoch = tonumber(meta_obj.publish_epoch) or 0,
+        lease_token = supplied_token, failed_at = now, tree_pending = true,
+        coordinator_pending = (tonumber(meta_obj.publish_epoch) or 0) > 0
+    }))
     if dead_ttl > 0 then
         local active = tonumber(redis.call("ZCARD", ready_key))
             + tonumber(redis.call("ZCARD", delayed_key))

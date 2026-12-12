@@ -311,7 +311,7 @@ def _execute_worker_detailed(
     if exit_code == 0:
         if run_result_dict is not None:
             delivery_status = str(run_result_dict.get("delivery_status") or "complete")
-            if delivery_status == "complete":
+            if delivery_status == "complete" and not run_result_dict.get("pending_events"):
                 return 0, RunStatus.SUCCEEDED, None, run_result_dict
             allow_partial = bool(
                 getattr(
@@ -328,6 +328,7 @@ def _execute_worker_detailed(
             if (
                 delivery_status == "partial_failure"
                 and allow_partial
+                and not run_result_dict.get("pending_events")
                 and not run_result_dict.get("missing_evidence")
             ):
                 return 0, RunStatus.SUCCEEDED, None, run_result_dict
