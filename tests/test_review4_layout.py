@@ -245,13 +245,29 @@ def test_mysql8_seed_new_store_instance_preserves_layout_and_receipts(mysql_sink
 
 
 def test_mysql8_seed_layout_old_table_migration_and_concurrent_first_writer(mysql_sink_tables):
+    import pymysql
+
     db, _, store = mysql_sink_tables
     db.execute(f"ALTER TABLE `{store._fence_table}` DROP COLUMN seed_batch_size")
     db.execute(f"INSERT INTO `{store._fence_table}` (run_id,request_id,fencing_token,updated_at) VALUES ('old','seed',7,100)")
     first = MysqlReceiptStore(db, receipt_table=store._receipt_table, fence_table=store._fence_table)
     second = MysqlReceiptStore(db, receipt_table=store._receipt_table, fence_table=store._fence_table)
+
+    # Observe real driver errors before DBUtils can retry and hide a failed probe.
+    errors = []
+    execute = pymysql.cursors.SSCursor.execute
+
+    def observe(cursor, query, args=None):
+        try:
+            return execute(cursor, query, args)
+        except pymysql.MySQLError as exc:
+            errors.append(exc.args[0])
+            raise
+
     with ThreadPoolExecutor(2) as pool:
-        list(pool.map(lambda item: item.ensure_schema(), [first, second]))
+        with patch.object(pymysql.cursors.SSCursor, "execute", observe):
+            list(pool.map(lambda item: item.ensure_schema(), [first, second]))
+        assert set(errors) <= {1060}  # Only a competing ADD COLUMN may lose.
         values = list(pool.map(lambda pair: pair[0].get_or_create_seed_batch_size("old", "seed", pair[1]),
                                [(first, 2), (second, 3)]))
     assert len(set(values)) == 1

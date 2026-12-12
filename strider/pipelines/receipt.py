@@ -477,18 +477,17 @@ class MysqlReceiptStore(SinkReceiptStore):
                 return
             conn, cursor = self._db.get_connection()
             try:
-                try:
-                    cursor.execute(f"SELECT seed_batch_size FROM `{self._fence_table}` WHERE 1=0")
-                    cursor.fetchall()
-                except Exception as exc:
-                    if not exc.args or exc.args[0] != 1054:
-                        raise
+                # A failed SELECT on a legacy table triggers DBUtils retries while
+                # a concurrent ALTER may be waiting for the original metadata lock.
+                cursor.execute(f"SHOW COLUMNS FROM `{self._fence_table}` WHERE Field = 'seed_batch_size'")
+                if not cursor.fetchall():
+                    conn.commit()  # Release the probe's locks before competing for DDL.
                     try:
                         cursor.execute(f"ALTER TABLE `{self._fence_table}` ADD COLUMN seed_batch_size INT NULL DEFAULT NULL")
-                        conn.commit()
                     except Exception as alter_exc:
-                        if not alter_exc.args or alter_exc.args[0] != 1060:
+                        if not alter_exc.args or alter_exc.args[0] != 1060:  # Another instance added it.
                             raise
+                    conn.commit()
                 self._seed_layout_schema_ready = True
             finally:
                 self._db.close_connection(conn, cursor)
