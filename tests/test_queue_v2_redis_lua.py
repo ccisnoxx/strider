@@ -289,14 +289,16 @@ def test_lease_renewer_marks_stale_on_lost_lease(redis_instance):
             interval_seconds=0.05,
             on_stale=lambda l: stale_events.append(l.request_id),
         ) as renewer:
-            time.sleep(0.15)
+            renew_deadline = time.time() + 1.0
+            while renewer.renew_count < 1 and time.time() < renew_deadline:
+                time.sleep(0.02)
             assert renewer.renew_count >= 1
             assert lease.is_stale is False
 
             # Simulate lease lost (e.g. forcibly acked/cleared externally)
             assert q.ack(lease.request_id, lease.lease_token) is True
-            deadline = time.time() + 1.0
-            while not lease.is_stale and time.time() < deadline:
+            deadline = time.time() + 2.0
+            while (not lease.is_stale or not stale_events) and time.time() < deadline:
                 time.sleep(0.02)
             assert lease.is_stale is True
             assert stale_events == ["req_r1"]
