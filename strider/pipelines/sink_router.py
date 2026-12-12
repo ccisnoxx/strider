@@ -358,12 +358,22 @@ def compute_scoped_item_dedup_key(
     return f"it2:{hashlib.sha256(canonical.encode('utf-8')).hexdigest()[:32]}"
 
 
+@dataclass
+class ItemDedupPlan:
+    """Compact first-attempt selection, independent of mutable global dedup state."""
+
+    raw_digest: str = ""
+    decisions: str = ""
+
+
 def normalize_items_into_buckets(
     items: List[Item],
     *,
     invoke_pre_to_db: bool = True,
     item_dedup: Optional[Any] = None,
     allow_legacy_item_pipelines: Optional[bool] = None,
+    dedup_plan: Optional[ItemDedupPlan] = None,
+    replay_decisions: Optional[str] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], bool]:
     """
     Aggregate items strictly by the 5-tuple:
@@ -374,7 +384,15 @@ def normalize_items_into_buckets(
     Returns `(buckets, serializable_item_events, has_custom_pipelines)`.
     Static `item.pipeline_routes` do NOT set `has_custom_pipelines` and remain
     fully replayable in persisted `TaskResult` snapshots.
+
+    When requested, `dedup_plan` records the pre-filter content digest and one
+    selection bit per parsed item. Replays reuse those choices, including rows
+    excluded before the first write, rather than reconsulting mutable dedup state.
     """
+    if replay_decisions is not None and (
+        len(replay_decisions) != len(items) or set(replay_decisions) - {"0", "1"}
+    ):
+        raise ValueError("Item dedup replay decisions do not match the parsed item list")
     if invoke_pre_to_db:
         for item in items:
             pre_fn = getattr(item, "pre_to_db", None)
@@ -385,8 +403,10 @@ def normalize_items_into_buckets(
     custom_route_labels: Dict[Tuple[str, ...], str] = {}
     seen_batch_fps: Set[str] = set()
     has_custom_pipelines = False
+    raw_digest = hashlib.sha256() if dedup_plan is not None else None
+    decisions: List[str] = []
 
-    for item in items:
+    for item_index, item in enumerate(items):
         table = str(item.table_name)
         is_update = isinstance(item, UpdateItem)
         operation = "update" if is_update else "save"
@@ -470,6 +490,25 @@ def normalize_items_into_buckets(
             route_label = "default"
             is_custom = False
 
+        row = None
+        if raw_digest is not None:
+            row = dict(item.to_dict)
+            raw = json.dumps(
+                {
+                    "operation": operation,
+                    "table": table,
+                    "route_label": route_label,
+                    "update_keys": update_keys,
+                    "schema_version": schema_version,
+                    "row": row,
+                },
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+                default=str,
+            ).encode("utf-8")
+            raw_digest.update(str(len(raw)).encode("ascii") + b":" + raw)
+        accepted = replay_decisions is None or replay_decisions[item_index] == "1"
         fp_to_record: Optional[str] = None
         if not is_update and item_dedup is not None:
             fp = item.fingerprint
@@ -480,10 +519,18 @@ def normalize_items_into_buckets(
                     schema_version=schema_version,
                     item_fingerprint=fp,
                 )
-                if scoped_fp in seen_batch_fps or item_dedup.get(scoped_fp):
-                    continue
-                seen_batch_fps.add(scoped_fp)
+                if replay_decisions is None:
+                    accepted = not (
+                        scoped_fp in seen_batch_fps or item_dedup.get(scoped_fp)
+                    )
+                if accepted:
+                    seen_batch_fps.add(scoped_fp)
                 fp_to_record = scoped_fp
+
+        if dedup_plan is not None:
+            decisions.append("1" if accepted else "0")
+        if not accepted:
+            continue
 
         bucket_key = (operation, table, route_key, update_keys, schema_version)
         bucket = buckets_by_key.get(bucket_key)
@@ -502,7 +549,7 @@ def normalize_items_into_buckets(
             }
             buckets_by_key[bucket_key] = bucket
 
-        bucket["rows"].append(dict(item.to_dict))
+        bucket["rows"].append(row if row is not None else dict(item.to_dict))
         if fp_to_record is not None:
             bucket["fingerprints"].append(fp_to_record)
 
@@ -520,6 +567,9 @@ def normalize_items_into_buckets(
         }
         for b in buckets
     ]
+    if dedup_plan is not None and raw_digest is not None:
+        dedup_plan.raw_digest = raw_digest.hexdigest()
+        dedup_plan.decisions = "".join(decisions)
     return buckets, item_events, has_custom_pipelines
 
 

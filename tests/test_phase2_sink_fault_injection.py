@@ -396,21 +396,23 @@ def test_fi07_in_flight_timeout_routes_by_delivery_guarantee_and_queued_timeout_
         )
     )
     t_block.start()
-    assert first_entered.wait(timeout=2.0)
-
-    # Second call sits in queue while worker is busy on blocker -> times out BEFORE writing!
-    with pytest.raises(SinkTimeoutError) as exc_info:
-        ctx_q.commit_items(
-            [SimpleItem("queued_item", "2")],
-            request_id="req_queued",
-            lease_token="",
-            committed_pipelines=set(),
-        )
-    assert not isinstance(exc_info.value, SinkCommitUncertaintyError)
-    block_first.set()
-    t_block.join(timeout=2.0)
-    assert isinstance(blocker_exc[0], SinkInFlightTimeoutError)
-    ctx_q.close()
+    try:
+        assert first_entered.wait(timeout=2.0)
+        # The callers share a timeout but may wake in either order. Keep the
+        # writer blocked until both callers have observed their own deadlines.
+        with pytest.raises(SinkTimeoutError) as exc_info:
+            ctx_q.commit_items(
+                [SimpleItem("queued_item", "2")],
+                request_id="req_queued",
+                lease_token="",
+                committed_pipelines=set(),
+            )
+        assert not isinstance(exc_info.value, SinkCommitUncertaintyError)
+        t_block.join(timeout=2.0)
+        assert len(blocker_exc) == 1 and isinstance(blocker_exc[0], SinkInFlightTimeoutError)
+    finally:
+        block_first.set()
+        ctx_q.close()
     assert "queued_item" not in queued_written
 
     # D. MysqlPipeline cooperative cancellation & socket timeout bounding

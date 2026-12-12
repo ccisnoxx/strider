@@ -594,20 +594,6 @@ class WorkerSupervisor:
                 )
                 return True
 
-            if updated.status == RunStatus.STOPPING or self._stop_event.is_set():
-                self.execution_backend.abort_spawn(
-                    execution,
-                    run_id=claimed_record.run_id,
-                    grace_period_seconds=self.grace_period_seconds,
-                )
-                self.store.release_owner(
-                    claimed_record.run_id,
-                    self.supervisor_id,
-                    owner_epoch,
-                    final_status=RunStatus.STOPPED,
-                )
-                return True
-
             with self._lock:
                 self._executions[claimed_record.run_id] = execution
                 if execution.proc is not None:
@@ -631,6 +617,25 @@ class WorkerSupervisor:
                     grace_period_seconds=self.grace_period_seconds,
                 )
             raise
+
+        if updated.status == RunStatus.STOPPING or self._stop_event.is_set():
+            # Keep the execution handle and quota until the backend confirms exit.
+            def _mark_stopping(rec: RunRecord) -> bool:
+                if (
+                    rec.supervisor_id != self.supervisor_id
+                    or int(rec.owner_epoch or 0) != int(owner_epoch)
+                ):
+                    return False
+                rec.status = RunStatus.STOPPING
+                return True
+
+            self.store.transition(
+                claimed_record.run_id,
+                expected_statuses=(RunStatus.RUNNING, RunStatus.STOPPING),
+                updater=_mark_stopping,
+            )
+            self._handle_stop(RunCommand(run_id=claimed_record.run_id, action="stop"))
+            return True
 
         self.execution_backend.activate(
             execution,
@@ -696,11 +701,30 @@ class WorkerSupervisor:
                 self._stop_requested[cmd.run_id] = True
 
         if execution is not None:
-            self.execution_backend.terminate_execution(
+            termination = self.execution_backend.terminate_execution(
                 execution,
                 run_id=cmd.run_id,
                 grace_period_seconds=self.grace_period_seconds,
             )
+            if not (termination.terminated and termination.verified):
+                with self._lock:
+                    epoch = int(self._process_meta.get(cmd.run_id, {}).get("owner_epoch", 0))
+
+                def _mark_termination_pending(rec: RunRecord) -> bool:
+                    if (
+                        rec.supervisor_id != self.supervisor_id
+                        or int(rec.owner_epoch or 0) != epoch
+                    ):
+                        return False
+                    rec.status = RunStatus.STOPPING
+                    rec.termination_unverified = True
+                    return True
+
+                self.store.transition(
+                    cmd.run_id,
+                    expected_statuses=(RunStatus.RUNNING, RunStatus.STOPPING),
+                    updater=_mark_termination_pending,
+                )
             self.reap_finished()
             return True
         if proc is not None:
@@ -1167,6 +1191,18 @@ class WorkerSupervisor:
                             removed_on_page += 1
                     continue
 
+                if rec.execution_backend not in (
+                    "local_process", self.execution_backend.backend_name
+                ):
+                    # A backend change cannot turn an absent local PID into proof
+                    # that an unrelated remote execution has exited.
+                    if has_valid_receipt and self._apply_reconciled_terminal(
+                        rec, termination_unverified=False
+                    ):
+                        reconciled += 1
+                        removed_on_page += 1
+                    continue
+
                 if rec.host_id != self.host_id:
                     if has_valid_receipt:
                         if self._apply_reconciled_terminal(
@@ -1242,7 +1278,11 @@ class WorkerSupervisor:
                                     reconciled += 1
                                     removed_on_page += 1
                                 continue
-                            if lease_dead_past_grace and hb_dead_past_grace:
+                            if (
+                                rec.status == RunStatus.RUNNING
+                                and lease_dead_past_grace
+                                and hb_dead_past_grace
+                            ):
                                 log.warning(
                                     "Supervisor %s finalizing lost remote run_id=%s (host=%s, backend=%s) "
                                     "with termination_unverified=True (%s); protected Sinks must rely on fencing tokens.",
@@ -1265,7 +1305,11 @@ class WorkerSupervisor:
                                     removed_on_page += 1
                         continue
 
-                    if lease_dead_past_grace and hb_dead_past_grace:
+                    if (
+                        rec.status == RunStatus.RUNNING
+                        and lease_dead_past_grace
+                        and hb_dead_past_grace
+                    ):
                         log.warning(
                             "Supervisor %s finalizing lost remote run_id=%s (host=%s) after remote_dead_grace_seconds=%.1f "
                             "with termination_unverified=True (local_process backend cannot verify remote OS process exit).",
@@ -1386,22 +1430,23 @@ class WorkerSupervisor:
             ]
 
         for run_id, execution in exec_snapshot:
-            probe_res = self.execution_backend.poll_status(execution)
+            with self._lock:
+                probe_res = self._process_meta.get(run_id, {}).get("terminal_probe")
+            if probe_res is None:
+                probe_res = self.execution_backend.poll_status(execution)
             if probe_res is not None:
                 with self._lock:
-                    self._executions.pop(run_id, None)
-                    self._processes.pop(run_id, None)
-                    was_stopped = self._stop_requested.pop(run_id, False)
-                    meta = self._process_meta.pop(run_id, {})
+                    was_stopped = self._stop_requested.get(run_id, False)
+                    meta = self._process_meta.setdefault(run_id, {})
+                    meta["terminal_probe"] = probe_res
                 finished.append((run_id, probe_res, was_stopped, meta, execution))
 
         for run_id, proc in proc_only:
             rc = proc.poll()
             if rc is not None:
                 with self._lock:
-                    self._processes.pop(run_id, None)
-                    was_stopped = self._stop_requested.pop(run_id, False)
-                    meta = self._process_meta.pop(run_id, {})
+                    was_stopped = self._stop_requested.get(run_id, False)
+                    meta = self._process_meta.get(run_id, {})
                 probe_res = ExecutionProbeResult(
                     alive=False,
                     verified=True,
@@ -1414,6 +1459,7 @@ class WorkerSupervisor:
                 finished.append((run_id, probe_res, was_stopped, meta, None))
 
         for run_id, probe_res, was_stopped, meta, fin_exec in finished:
+            finalized = False
             try:
                 owner_epoch = int(meta.get("owner_epoch", 0) or 0)
                 receipt_file = meta.get("receipt_file")
@@ -1518,6 +1564,34 @@ class WorkerSupervisor:
                         f"({probe_res.reason or probe_res.resolved_state.value})"
                     )
 
+                # Persist the observed result before releasing ownership or deleting
+                # the handle/receipt file. Recovery must survive a failed final write
+                # and disappearance of the external execution on the next probe.
+                observed_at = self.store.server_time()
+
+                def _save_observation(rec: RunRecord) -> bool:
+                    if (
+                        rec.supervisor_id != self.supervisor_id
+                        or int(rec.owner_epoch or 0) != owner_epoch
+                    ):
+                        return False
+                    receipt = dict(active_receipt or {})
+                    receipt.update({
+                        "status": final_status.value,
+                        "exit_code": final_rc,
+                        "error": final_error,
+                        "finished_at": receipt.get("finished_at", observed_at),
+                        "owner_epoch": owner_epoch,
+                    })
+                    rec.terminal_receipt = receipt
+                    rec.termination_unverified = False
+                    return True
+
+                self.store.transition(
+                    run_id,
+                    expected_statuses=(RunStatus.RUNNING, RunStatus.STOPPING),
+                    updater=_save_observation,
+                )
                 _, released = self.store.release_owner(
                     run_id,
                     self.supervisor_id,
@@ -1541,13 +1615,14 @@ class WorkerSupervisor:
                             rec.supervisor_id != self.supervisor_id
                             or int(rec.owner_epoch or 0) != owner_epoch
                         ):
-                            return
+                            return False
                         rec.exit_code = final_rc
                         rec.finished_at = now
                         rec.owner_lease_expires_at = None
                         rec.status = final_status
                         if final_error is not None:
                             rec.error = final_error
+                        return True
 
                     self.store.transition(
                         run_id,
@@ -1558,6 +1633,14 @@ class WorkerSupervisor:
                         ),
                         updater=_finalize,
                     )
+                fresh = self.store.get(run_id)
+                finalized = bool(
+                    released
+                    or fresh is None
+                    or fresh.status.is_terminal
+                    or fresh.supervisor_id != self.supervisor_id
+                    or int(fresh.owner_epoch or 0) != owner_epoch
+                )
             except Exception as exc:
                 log.error(
                     "Supervisor %s failed reaping finished run_id=%s: %s",
@@ -1566,9 +1649,15 @@ class WorkerSupervisor:
                     redact_exception(exc),
                 )
             finally:
-                if fin_exec is not None:
-                    self.execution_backend.cleanup(fin_exec)
-                self._cleanup_temp_dir(meta.get("temp_dir"))
+                if finalized:
+                    with self._lock:
+                        self._executions.pop(run_id, None)
+                        self._processes.pop(run_id, None)
+                        self._stop_requested.pop(run_id, None)
+                        self._process_meta.pop(run_id, None)
+                    if fin_exec is not None:
+                        self.execution_backend.cleanup(fin_exec)
+                    self._cleanup_temp_dir(meta.get("temp_dir"))
 
         return len(finished)
 

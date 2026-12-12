@@ -102,6 +102,9 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          # The cutover gate exports the actual 7ec3043 package with git archive.
+          fetch-depth: 0
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v7
@@ -110,10 +113,12 @@ jobs:
 
       - name: Install dependencies
         run: |
+          sudo apt-get update
+          sudo apt-get install -y redis-server
           python -m pip install --upgrade pip
           python -m pip install -e ".[control,requests_compat]" pytest
 
-      - name: Run real MySQL 8 transactional receipt, TaskSource & BatchCoordinator tests
+      - name: Run MySQL 8 transactions and cold Strider version cutover
         env:
           STRIDER_MYSQL_TEST_HOST: 127.0.0.1
           STRIDER_MYSQL_TEST_PORT: "3306"
@@ -121,7 +126,7 @@ jobs:
           STRIDER_MYSQL_TEST_USER: root
           STRIDER_MYSQL_TEST_PASS: strider_test_pw
         run: |
-          pytest tests/test_mysql8_integration.py -v
+          pytest tests/test_mysql8_integration.py tests/review3_cutover.py -v
 
   lint-and-wheel-clean-install:
     runs-on: ubuntu-latest
@@ -196,6 +201,8 @@ jobs:
             tests/test_review2_p2_p3_hardening.py \
             tests/test_review2_v2_p0_p1_fixes.py \
             tests/test_review2_v2_p2_p3_fixes.py \
+            tests/test_review3_*.py \
+            tests/review3_cutover.py \
             scripts/benchmark_phase4.py
 
       - name: Build wheel and sdist and verify clean-install in isolated venvs
@@ -285,6 +292,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v7
@@ -298,7 +307,7 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -e ".[control,requests_compat]" pytest
 
-      - name: Bootstrap 3-node local Redis Cluster and run FI-25 end-to-end
+      - name: Run FI-25 and cold upgrade / rollback on a 3-node Redis Cluster
         run: |
           set -euo pipefail
           CLUSTER_DIR="$(mktemp -d /tmp/strider_redis_cluster.XXXXXX)"
@@ -337,5 +346,6 @@ jobs:
             fi
             sleep 0.2
           done
-          STRIDER_REDIS_CLUSTER_URL="redis://127.0.0.1:7001" \
-            pytest tests/test_phase4_distributed_and_governance_fault_injection.py -k fi25 -v
+          export STRIDER_REDIS_CLUSTER_URL="redis://127.0.0.1:7001"
+          pytest tests/test_phase4_distributed_and_governance_fault_injection.py -k fi25 -v
+          pytest tests/review3_cutover.py::test_redis_cold_cutover_and_rollback -v

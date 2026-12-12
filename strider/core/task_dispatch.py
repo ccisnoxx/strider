@@ -201,6 +201,8 @@ def compute_deterministic_seed_request_id(
     run_id: str,
     batch_id: Optional[str],
     task_stable_key: str,
+    *,
+    requeue_epoch: int = 0,
 ) -> str:
     """
     Compute a deterministic seed Item commit request_id independent of claim_token,
@@ -211,6 +213,8 @@ def compute_deterministic_seed_request_id(
             "run_id": run_id or "",
             "batch_id": "" if batch_id is None else str(batch_id),
             "task_stable_key": str(task_stable_key or ""),
+            # Preserve round-zero IDs for pre-existing receipts.
+            **({"requeue_epoch": int(requeue_epoch)} if requeue_epoch else {}),
         },
         ensure_ascii=False,
         sort_keys=True,
@@ -301,6 +305,8 @@ class TaskDispatchRecord:
     user_task_id: Optional[str] = None
     batch_epoch: Optional[int] = None
     requeue_epoch: int = 0
+    # Keep the bound event immutable; only the same business round may adopt it.
+    state_intent: str = ""
 
     def to_meta_dict(self) -> Dict[str, Any]:
         """Scalar-only mutable metadata safe for Redis Lua cjson round-trips."""
@@ -325,6 +331,7 @@ class TaskDispatchRecord:
                 int(self.batch_epoch) if self.batch_epoch is not None else None
             ),
             "requeue_epoch": int(self.requeue_epoch or 0),
+            "state_intent": self.state_intent,
         }
 
     def to_payload_dict(self) -> Dict[str, Any]:
@@ -376,6 +383,7 @@ class TaskDispatchRecord:
                 else None
             ),
             requeue_epoch=int(meta.get("requeue_epoch") or 0),
+            state_intent=str(meta.get("state_intent") or ""),
         )
 
     @classmethod
@@ -406,8 +414,8 @@ class TaskDispatchStore(ABC):
        BEFORE any request is enqueued into Queue V2.
     2. Cross-task request_id collisions raise `TaskDispatchDuplicateConflictError` instead
        of silently dropping a node and falsely ACKing the source task.
-    3. Lease takeover for the SAME (run_id, batch_id, task_stable_key) atomically supersedes
-       prior dispatches, inherits `seed_items_committed`, and migrates ALL non-ABORTED root
+    3. Lease takeover for the SAME (run_id, batch_id, batch_epoch, task_stable_key) atomically supersedes
+       prior dispatches, inherits receipts and intent only in the same round, and migrates ALL non-ABORTED root
        AND descendant child request-tree nodes to the new dispatch.
     4. A `TreeCompletionDecision` ("ack" | "nack_dead") is emitted AT MOST ONCE, strictly
        after status is PUBLISHED and zero PENDING nodes remain; `source_settled` tracks
@@ -479,6 +487,7 @@ class TaskDispatchStore(ABC):
         *,
         batch_explicit: bool = False,
         dispatch_id: str = "",
+        state_intent: str = "",
     ) -> bool:
         """Mark active dispatch (scoped by dispatch_id when given) as explicitly updated.
         Returns True iff at least one dispatch transitioned from False -> True."""
@@ -557,6 +566,23 @@ class TaskDispatchStore(ABC):
     @abstractmethod
     def list_unsettled_dispatches(self, run_id: str) -> List[TaskDispatchRecord]:
         """List terminal COMPLETED / FAILED dispatches whose TaskSource ACK/NACK is not yet settled."""
+
+    def list_legacy_intents(self, run_id: str) -> List[TaskDispatchRecord]:
+        """Candidates requiring reconciliation before the source can be claimed."""
+        rows = self.list_active_dispatches(run_id) + self.list_unsettled_dispatches(
+            run_id
+        )
+        return [
+            d
+            for d in rows
+            if d.explicit_updated and not d.source_settled and not d.state_intent
+        ]
+
+    def restore_state_intent(self, dispatch: TaskDispatchRecord, intent: str) -> bool:
+        """CAS the old marker and protect the recovered intent from retention until handoff."""
+        raise NotImplementedError(
+            "Dispatch store cannot restore legacy task state events"
+        )
 
     @abstractmethod
     def list_pending_nodes(self, run_id: str) -> List[Tuple[str, str]]:
@@ -671,6 +697,15 @@ class InMemoryTaskDispatchStore(TaskDispatchStore):
             self._requeue_epochs[key] = nxt
             return nxt
 
+    def bump_requeue_epoch_for_dispatch(self, dispatch_id: str) -> int:
+        with self._lock:
+            d = self._dispatches.get(dispatch_id)
+            if d is None:
+                return 0
+            key = (d["run_id"], d["batch_id"], d["task_stable_key"])
+            self._requeue_epochs[key] = max(self._requeue_epochs.get(key, 0), d["requeue_epoch"] + 1)
+            return self._requeue_epochs[key]
+
     def _to_record(self, d: Dict[str, Any]) -> TaskDispatchRecord:
         return TaskDispatchRecord(
             dispatch_id=d["dispatch_id"],
@@ -694,6 +729,7 @@ class InMemoryTaskDispatchStore(TaskDispatchStore):
             user_task_id=d.get("user_task_id"),
             batch_epoch=d.get("batch_epoch"),
             requeue_epoch=int(d.get("requeue_epoch") or 0),
+            state_intent=d.get("state_intent", ""),
         )
 
     def _evaluate_convergence_locked(self, dispatch_id: str) -> TreeCompletionDecision:
@@ -789,6 +825,7 @@ class InMemoryTaskDispatchStore(TaskDispatchStore):
             # Supersede prior dispatches for the SAME (run_id, batch_id, batch_epoch, task_stable_key)
             # AND collect ALL their non-ABORTED root & descendant child nodes to migrate!
             inherited_seed_committed = bool(record.seed_items_committed)
+            intent = record.state_intent
             superseded_prior = False
             migrated_rids: List[str] = []
             for other in self._dispatches.values():
@@ -800,11 +837,12 @@ class InMemoryTaskDispatchStore(TaskDispatchStore):
                     and other["dispatch_id"] != record.dispatch_id
                 ):
                     superseded_prior = True
-                    if other["seed_items_committed"]:
-                        inherited_seed_committed = True
+                    if other["requeue_epoch"] == record.requeue_epoch:
+                        inherited_seed_committed |= other["seed_items_committed"]
+                        intent = other.get("state_intent") or intent
                     if other["status"].is_active or (
                         other["status"]
-                        in (TaskDispatchStatus.COMPLETED, TaskDispatchStatus.FAILED)
+                        in (TaskDispatchStatus.COMPLETED, TaskDispatchStatus.FAILED, TaskDispatchStatus.ABORTED)
                         and not other["source_settled"]
                     ):
                         other["status"] = TaskDispatchStatus.ABORTED
@@ -833,7 +871,8 @@ class InMemoryTaskDispatchStore(TaskDispatchStore):
                 "item_events": [dict(ev) for ev in record.item_events],
                 "event_events": [dict(ev) for ev in record.event_events],
                 "seed_items_committed": inherited_seed_committed,
-                "explicit_updated": bool(record.explicit_updated),
+                "explicit_updated": bool(record.explicit_updated or intent),
+                "state_intent": intent,
                 "batch_explicit_updated": bool(record.batch_explicit_updated),
                 "source_settled": False,
                 "superseded_prior": superseded_prior,
@@ -987,7 +1026,7 @@ class InMemoryTaskDispatchStore(TaskDispatchStore):
                 return False
             now = float(self._clock())
             d["status"] = TaskDispatchStatus.ABORTED
-            d["source_settled"] = True
+            d["source_settled"] = bool(abort_pending_nodes)  # retained until handoff
             if reason:
                 d["last_error"] = redact_text(reason, max_len=MAX_ERROR_MESSAGE_LENGTH)
             d["updated_at"] = now
@@ -999,6 +1038,39 @@ class InMemoryTaskDispatchStore(TaskDispatchStore):
                         node["updated_at"] = now
             return True
 
+    def list_legacy_intents(self, run_id: str) -> List[TaskDispatchRecord]:
+        with self._lock:
+            return [
+                self._to_record(d)
+                for d in self._dispatches.values()
+                if d["run_id"] == run_id
+                and d["explicit_updated"]
+                and not d.get("state_intent")
+                and (
+                    not d["source_settled"]
+                    or d["status"]
+                    in (TaskDispatchStatus.ABORTED, TaskDispatchStatus.FAILED)
+                )
+            ]
+
+    def restore_state_intent(self, dispatch: TaskDispatchRecord, intent: str) -> bool:
+        with self._lock:
+            d = self._dispatches.get(dispatch.dispatch_id)
+            if (
+                not d
+                or d["run_id"] != dispatch.run_id
+                or d["claim_token"] != dispatch.claim_token
+                or not d["explicit_updated"]
+                or d.get("state_intent")
+                or d["source_settled"] != dispatch.source_settled
+                or d["status"] != dispatch.status
+            ):
+                return False
+            d["state_intent"] = intent
+            d["source_settled"] = False
+            d["updated_at"] = self._clock()
+            return True
+
     def mark_explicit_updated(
         self,
         run_id: str,
@@ -1006,6 +1078,7 @@ class InMemoryTaskDispatchStore(TaskDispatchStore):
         *,
         batch_explicit: bool = False,
         dispatch_id: str = "",
+        state_intent: str = "",
     ) -> bool:
         tid = str(task_id)
         field_name = "batch_explicit_updated" if batch_explicit else "explicit_updated"
@@ -1016,6 +1089,7 @@ class InMemoryTaskDispatchStore(TaskDispatchStore):
                 if d is not None and d["run_id"] == run_id and d["status"].is_active:
                     if not d.get(field_name, False):
                         d[field_name] = True
+                        d["state_intent"] = state_intent or d["state_intent"]
                         newly_marked = True
                 return newly_marked
             for d in self._dispatches.values():
@@ -1041,6 +1115,8 @@ class InMemoryTaskDispatchStore(TaskDispatchStore):
                 return False
             if d.get(field_name, False):
                 d[field_name] = False
+                if not batch_explicit:
+                    d["state_intent"] = ""
                 return True
             return False
 
@@ -1365,13 +1441,9 @@ class InMemoryTaskDispatchStore(TaskDispatchStore):
                 (float(d["updated_at"]), did)
                 for did, d in self._dispatches.items()
                 if (run_id is None or d["run_id"] == run_id)
-                and (
-                    d["status"] == TaskDispatchStatus.ABORTED
-                    or (
-                        d["status"]
-                        in (TaskDispatchStatus.COMPLETED, TaskDispatchStatus.FAILED)
-                        and bool(d["source_settled"])
-                    )
+                and d["source_settled"]
+                and d["status"] in (
+                    TaskDispatchStatus.ABORTED, TaskDispatchStatus.COMPLETED, TaskDispatchStatus.FAILED
                 )
                 and float(d["updated_at"]) <= cutoff
             ]
@@ -1408,7 +1480,7 @@ class InMemoryTaskDispatchStore(TaskDispatchStore):
                     and not d["source_settled"]
                 ):
                     unsettled += 1
-                else:
+                elif d["source_settled"]:
                     settled += 1
                     ts = float(d["updated_at"])
                     if oldest_settled is None or ts < oldest_settled:
@@ -1508,6 +1580,7 @@ class MysqlTaskDispatchStore(TaskDispatchStore):
                     `request_events_json` MEDIUMTEXT NOT NULL,
                     `item_events_json` MEDIUMTEXT NOT NULL,
                     `event_events_json` MEDIUMTEXT NULL DEFAULT NULL,
+                    `state_intent` MEDIUMTEXT NULL DEFAULT NULL,
                     `seed_items_committed` TINYINT NOT NULL DEFAULT 0,
                     `explicit_updated` TINYINT NOT NULL DEFAULT 0,
                     `batch_explicit_updated` TINYINT NOT NULL DEFAULT 0,
@@ -1558,6 +1631,7 @@ class MysqlTaskDispatchStore(TaskDispatchStore):
         """Idempotently migrate legacy dispatch tables created before newer metadata columns."""
         migrations = (
             ("event_events_json", "MEDIUMTEXT NULL DEFAULT NULL"),
+            ("state_intent", "MEDIUMTEXT NULL DEFAULT NULL"),
             ("batch_epoch", "INT NULL DEFAULT NULL"),
             ("requeue_epoch", "INT NOT NULL DEFAULT 0"),
         )
@@ -1608,6 +1682,7 @@ class MysqlTaskDispatchStore(TaskDispatchStore):
             req_json,
             item_json,
             event_json,
+            state_intent,
             seed_committed,
             explicit_upd,
             batch_explicit_upd,
@@ -1647,6 +1722,7 @@ class MysqlTaskDispatchStore(TaskDispatchStore):
             item_events=tuple(item_events or ()),
             event_events=tuple(event_events or ()),
             seed_items_committed=bool(seed_committed),
+            state_intent=str(state_intent or ""),
             explicit_updated=bool(explicit_upd),
             batch_explicit_updated=bool(batch_explicit_upd),
             source_settled=bool(source_settled),
@@ -1659,7 +1735,7 @@ class MysqlTaskDispatchStore(TaskDispatchStore):
     _DISPATCH_SELECT_COLS = (
         "`dispatch_id`, `run_id`, `batch_id`, `batch_epoch`, `requeue_epoch`, "
         "`task_id`, `task_stable_key`, `user_task_id`, "
-        "`claim_token`, `status`, `request_events_json`, `item_events_json`, `event_events_json`, "
+        "`claim_token`, `status`, `request_events_json`, `item_events_json`, `event_events_json`, `state_intent`, "
         "`seed_items_committed`, `explicit_updated`, `batch_explicit_updated`, "
         "`source_settled`, `superseded_prior`, `last_error`, `created_at`, `updated_at`"
     )
@@ -1747,6 +1823,38 @@ class MysqlTaskDispatchStore(TaskDispatchStore):
 
         return int(self._run_tx(_op) or 0)
 
+    def uses_connection_pool(self, db: Any) -> bool:
+        return self._db is db
+
+    def bump_requeue_epoch_for_dispatch(self, dispatch_id: str) -> int:
+        self.ensure_schema()
+
+        return self._run_tx(lambda conn, cursor: self.advance_round_on_cursor(cursor, dispatch_id))
+
+    def advance_round_on_cursor(self, cursor: Any, dispatch_id: str) -> int:
+        """Use the source's transaction when returning the task to the pending set."""
+        cursor.execute(
+            f"SELECT `run_id`, `batch_id`, `task_stable_key`, `requeue_epoch` "
+            f"FROM `{self._dispatch_table}` WHERE `dispatch_id` = %s FOR UPDATE",
+            (dispatch_id,),
+        )
+        row = _fetch_one_drained(cursor)
+        if not row:
+            return 0
+        key, target = tuple(row[:3]), int(row[3]) + 1
+        cursor.execute(
+            f"INSERT IGNORE INTO `{self._requeue_epoch_table}` "
+            "(`run_id`, `batch_id`, `task_stable_key`, `epoch`, `updated_at`) "
+            "VALUES (%s, %s, %s, %s, %s)",
+            (*key, target, time.time()),
+        )
+        cursor.execute(
+            f"UPDATE `{self._requeue_epoch_table}` SET `epoch` = %s, `updated_at` = %s "
+            "WHERE `run_id` = %s AND `batch_id` = %s AND `task_stable_key` = %s AND `epoch` < %s",
+            (target, time.time(), *key, target),
+        )
+        return target
+
     def bump_requeue_epoch(self, run_id: str, batch_id: str, task_stable_key: str) -> int:
         self.ensure_schema()
         now = time.time()
@@ -1823,7 +1931,7 @@ class MysqlTaskDispatchStore(TaskDispatchStore):
                 return "exists", self._row_to_dispatch(existing_row)
 
             cursor.execute(
-                f"SELECT `dispatch_id`, `seed_items_committed`, `batch_epoch` FROM `{self._dispatch_table}` "
+                f"SELECT `dispatch_id`, `seed_items_committed`, `batch_epoch`, `requeue_epoch`, `state_intent` FROM `{self._dispatch_table}` "
                 "WHERE `run_id` = %s AND `batch_id` = %s AND `task_stable_key` = %s FOR UPDATE",
                 (record.run_id, record.batch_id, record.task_stable_key),
             )
@@ -1834,9 +1942,9 @@ class MysqlTaskDispatchStore(TaskDispatchStore):
                 if (int(r[2]) if r[2] is not None else None) == record.batch_epoch
             ]
             prior_dispatch_ids = [str(r[0]) for r in prior_rows]
-            inherited_seed = bool(record.seed_items_committed) or any(
-                bool(r[1]) for r in prior_rows
-            )
+            same_round = [r for r in prior_rows if int(r[3] or 0) == record.requeue_epoch]
+            inherited_seed = bool(record.seed_items_committed) or any(r[1] for r in same_round)
+            intent = next((str(r[4]) for r in same_round if r[4]), record.state_intent)
             superseded_prior = bool(prior_dispatch_ids)
 
             # 3. Check cross-task request_id collisions in tree_table (SECOND)
@@ -1885,9 +1993,9 @@ class MysqlTaskDispatchStore(TaskDispatchStore):
                 "(`dispatch_id`, `run_id`, `batch_id`, `batch_epoch`, `requeue_epoch`, "
                 "`task_table`, `task_id`, `task_stable_key`, "
                 "`user_task_id`, `claim_token`, `status`, `request_events_json`, `item_events_json`, "
-                "`event_events_json`, `seed_items_committed`, `explicit_updated`, `batch_explicit_updated`, "
+                "`event_events_json`, `state_intent`, `seed_items_committed`, `explicit_updated`, `batch_explicit_updated`, "
                 "`source_settled`, `superseded_prior`, `last_error`, `created_at`, `updated_at`) "
-                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'STAGED', %s, %s, %s, %s, %s, %s, 0, %s, NULL, %s, %s)",
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'STAGED', %s, %s, %s, %s, %s, %s, %s, 0, %s, NULL, %s, %s)",
                 (
                     record.dispatch_id,
                     record.run_id,
@@ -1902,8 +2010,9 @@ class MysqlTaskDispatchStore(TaskDispatchStore):
                     req_json,
                     item_json,
                     event_json,
+                    intent or None,
                     1 if inherited_seed else 0,
-                    1 if record.explicit_updated else 0,
+                    1 if record.explicit_updated or intent else 0,
                     1 if record.batch_explicit_updated else 0,
                     1 if superseded_prior else 0,
                     record.created_at or now,
@@ -1918,7 +2027,7 @@ class MysqlTaskDispatchStore(TaskDispatchStore):
                     "SET `status` = 'ABORTED', `source_settled` = 1, `updated_at` = %s "
                     "WHERE `dispatch_id` = %s "
                     "AND (`status` IN ('STAGED', 'PUBLISHING', 'PUBLISHED') "
-                    "     OR (`status` IN ('COMPLETED', 'FAILED') AND `source_settled` = 0))",
+                    "     OR (`status` IN ('COMPLETED', 'FAILED', 'ABORTED') AND `source_settled` = 0))",
                     (now, p_disp_id),
                 )
                 cursor.execute(
@@ -1972,7 +2081,8 @@ class MysqlTaskDispatchStore(TaskDispatchStore):
                 item_events=record.item_events,
                 event_events=record.event_events,
                 seed_items_committed=inherited_seed,
-                explicit_updated=bool(record.explicit_updated),
+                explicit_updated=bool(record.explicit_updated or intent),
+                state_intent=intent,
                 batch_explicit_updated=bool(record.batch_explicit_updated),
                 superseded_prior=superseded_prior,
                 created_at=record.created_at or now,
@@ -2104,20 +2214,20 @@ class MysqlTaskDispatchStore(TaskDispatchStore):
             if claim_token:
                 affected = cursor.execute(
                     f"UPDATE `{self._dispatch_table}` "
-                    "SET `status` = 'ABORTED', `source_settled` = 1, "
+                    "SET `status` = 'ABORTED', `source_settled` = %s, "
                     "`last_error` = COALESCE(%s, `last_error`), `updated_at` = %s "
                     "WHERE `dispatch_id` = %s AND `claim_token` = %s "
                     "AND `status` IN ('STAGED', 'PUBLISHING', 'PUBLISHED')",
-                    (err, now, dispatch_id, claim_token),
+                    (int(abort_pending_nodes), err, now, dispatch_id, claim_token),
                 )
             else:
                 affected = cursor.execute(
                     f"UPDATE `{self._dispatch_table}` "
-                    "SET `status` = 'ABORTED', `source_settled` = 1, "
+                    "SET `status` = 'ABORTED', `source_settled` = %s, "
                     "`last_error` = COALESCE(%s, `last_error`), `updated_at` = %s "
                     "WHERE `dispatch_id` = %s "
                     "AND `status` IN ('STAGED', 'PUBLISHING', 'PUBLISHED')",
-                    (err, now, dispatch_id),
+                    (int(abort_pending_nodes), err, now, dispatch_id),
                 )
             if affected and abort_pending_nodes:
                 cursor.execute(
@@ -2129,6 +2239,48 @@ class MysqlTaskDispatchStore(TaskDispatchStore):
 
         return bool(self._run_tx(_op))
 
+    def list_legacy_intents(self, run_id: str) -> List[TaskDispatchRecord]:
+        self.ensure_schema()
+
+        def _op(conn: Any, cursor: Any) -> List[TaskDispatchRecord]:
+            # A restarted process may have a new run_id but claim from the same table.
+            scope = "`task_table` = %s" if self._task_table else "`run_id` = %s"
+            cursor.execute(
+                f"SELECT {self._DISPATCH_SELECT_COLS} FROM `{self._dispatch_table}` "
+                f"WHERE {scope} AND `explicit_updated` = 1 AND ("
+                "((`state_intent` IS NULL OR `state_intent` = '') "
+                "AND (`source_settled` = 0 OR `status` IN ('ABORTED','FAILED'))) "
+                "OR (`source_settled` = 0 AND `run_id` <> %s))",
+                (self._task_table or run_id, run_id),
+            )
+            return [self._row_to_dispatch(row) for row in cursor.fetchall()]
+
+        return self._run_tx(_op)
+
+    def restore_state_intent(self, dispatch: TaskDispatchRecord, intent: str) -> bool:
+        self.ensure_schema()
+
+        def _op(conn: Any, cursor: Any) -> bool:
+            return bool(
+                cursor.execute(
+                    f"UPDATE `{self._dispatch_table}` SET `state_intent` = %s, `updated_at` = %s, `source_settled` = 0 "
+                    "WHERE `dispatch_id` = %s AND `run_id` = %s AND `claim_token` = %s "
+                    "AND `explicit_updated` = 1 AND `source_settled` = %s AND `status` = %s "
+                    "AND (`state_intent` IS NULL OR `state_intent` = '')",
+                    (
+                        intent,
+                        time.time(),
+                        dispatch.dispatch_id,
+                        dispatch.run_id,
+                        dispatch.claim_token,
+                        int(dispatch.source_settled),
+                        dispatch.status.value,
+                    ),
+                )
+            )
+
+        return self._run_tx(_op)
+
     def mark_explicit_updated(
         self,
         run_id: str,
@@ -2136,6 +2288,7 @@ class MysqlTaskDispatchStore(TaskDispatchStore):
         *,
         batch_explicit: bool = False,
         dispatch_id: str = "",
+        state_intent: str = "",
     ) -> bool:
         self.ensure_schema()
         col = "batch_explicit_updated" if batch_explicit else "explicit_updated"
@@ -2143,10 +2296,11 @@ class MysqlTaskDispatchStore(TaskDispatchStore):
         def _op(conn: Any, cursor: Any) -> bool:
             if dispatch_id:
                 affected = cursor.execute(
-                    f"UPDATE `{self._dispatch_table}` SET `{col}` = 1, `updated_at` = %s "
+                    f"UPDATE `{self._dispatch_table}` SET `{col}` = 1, `updated_at` = %s, "
+                    "`state_intent` = COALESCE(%s, `state_intent`) "
                     f"WHERE `dispatch_id` = %s AND `run_id` = %s AND `{col}` = 0 "
                     "AND `status` IN ('STAGED', 'PUBLISHING', 'PUBLISHED')",
-                    (time.time(), dispatch_id, run_id),
+                    (time.time(), state_intent or None, dispatch_id, run_id),
                 )
             else:
                 affected = cursor.execute(
@@ -2170,8 +2324,9 @@ class MysqlTaskDispatchStore(TaskDispatchStore):
         col = "batch_explicit_updated" if batch_explicit else "explicit_updated"
 
         def _op(conn: Any, cursor: Any) -> bool:
+            reset = "" if batch_explicit else ", `state_intent` = NULL"
             affected = cursor.execute(
-                f"UPDATE `{self._dispatch_table}` SET `{col}` = 0, `updated_at` = %s "
+                f"UPDATE `{self._dispatch_table}` SET `{col}` = 0, `updated_at` = %s{reset} "
                 f"WHERE `dispatch_id` = %s AND `run_id` = %s AND `{col}` = 1 "
                 "AND `status` IN ('STAGED', 'PUBLISHING', 'PUBLISHED')",
                 (time.time(), dispatch_id, run_id),
@@ -2699,20 +2854,18 @@ class MysqlTaskDispatchStore(TaskDispatchStore):
                 cursor.execute(
                     f"SELECT `dispatch_id` FROM `{self._dispatch_table}` "
                     "WHERE `run_id` = %s AND ("
-                    "`status` = 'ABORTED' "
-                    "OR (`status` IN ('COMPLETED', 'FAILED') AND `source_settled` = 1)"
+                    "`status` IN ('ABORTED', 'COMPLETED', 'FAILED') AND `source_settled` = 1"
                     ") AND `updated_at` <= %s "
-                    "ORDER BY `updated_at` ASC LIMIT %s",
+                    "ORDER BY `updated_at` ASC LIMIT %s FOR UPDATE",
                     (run_id, cutoff, cap),
                 )
             else:
                 cursor.execute(
                     f"SELECT `dispatch_id` FROM `{self._dispatch_table}` "
                     "WHERE ("
-                    "`status` = 'ABORTED' "
-                    "OR (`status` IN ('COMPLETED', 'FAILED') AND `source_settled` = 1)"
+                    "`status` IN ('ABORTED', 'COMPLETED', 'FAILED') AND `source_settled` = 1"
                     ") AND `updated_at` <= %s "
-                    "ORDER BY `updated_at` ASC LIMIT %s",
+                    "ORDER BY `updated_at` ASC LIMIT %s FOR UPDATE",
                     (cutoff, cap),
                 )
             rows = cursor.fetchall() or ()
@@ -2743,8 +2896,8 @@ class MysqlTaskDispatchStore(TaskDispatchStore):
                 f"SELECT "
                 "SUM(CASE WHEN `status` IN ('STAGED','PUBLISHING','PUBLISHED') THEN 1 ELSE 0 END), "
                 "SUM(CASE WHEN `status` IN ('COMPLETED','FAILED') AND `source_settled` = 0 THEN 1 ELSE 0 END), "
-                "SUM(CASE WHEN `status` = 'ABORTED' OR (`status` IN ('COMPLETED','FAILED') AND `source_settled` = 1) THEN 1 ELSE 0 END), "
-                "MIN(CASE WHEN `status` = 'ABORTED' OR (`status` IN ('COMPLETED','FAILED') AND `source_settled` = 1) THEN `updated_at` ELSE NULL END) "
+                "SUM(CASE WHEN `status` IN ('ABORTED','COMPLETED','FAILED') AND `source_settled` = 1 THEN 1 ELSE 0 END), "
+                "MIN(CASE WHEN `status` IN ('ABORTED','COMPLETED','FAILED') AND `source_settled` = 1 THEN `updated_at` ELSE NULL END) "
                 f"FROM `{self._dispatch_table}` {where_run}",
                 params,
             )
@@ -3006,11 +3159,15 @@ if prior_id and prior_id ~= dispatch_id then
     if prior_raw then
         superseded_prior = true
         local prior = cjson.decode(prior_raw)
-        if prior.seed_items_committed then
-            inherited_seed = true
+        if (tonumber(prior.requeue_epoch) or 0) == (tonumber(rec.requeue_epoch) or 0) then
+            if prior.seed_items_committed then inherited_seed = true end
+            if prior.state_intent and prior.state_intent ~= '' then
+                rec.state_intent = prior.state_intent
+                rec.explicit_updated = true
+            end
         end
         if prior.status == 'STAGED' or prior.status == 'PUBLISHING' or prior.status == 'PUBLISHED'
-           or ((prior.status == 'COMPLETED' or prior.status == 'FAILED') and not prior.source_settled) then
+           or ((prior.status == 'COMPLETED' or prior.status == 'FAILED' or prior.status == 'ABORTED') and not prior.source_settled) then
             prior.status = 'ABORTED'
             prior.source_settled = true
             prior.updated_at = now
@@ -3223,6 +3380,22 @@ elseif mode == 'source_settled' then
         redis.call('ZADD', settled_key, now, dispatch_id)
     end
     return {'1'}
+elseif mode == 'restore_intent' then
+    if rec.run_id ~= expected_run_id or rec.claim_token ~= claim_token
+       or not rec.explicit_updated or rec.status ~= extra
+       or rec.source_settled ~= (ARGV[8] == '1')
+       or (rec.state_intent and rec.state_intent ~= '') then
+        return {'0'}
+    end
+    rec.state_intent = ARGV[7]
+    rec.source_settled = false
+    redis.call('ZREM', settled_key, dispatch_id)
+    if rec.status == 'COMPLETED' or rec.status == 'FAILED' then
+        redis.call('SADD', unsettled_set_key, dispatch_id)
+    end
+    rec.updated_at = now
+    redis.call('HSET', dispatches_key, dispatch_id, cjson.encode(rec))
+    return {'1'}
 elseif mode == 'mark_explicit' then
     if tostring(rec.run_id or '') ~= expected_run_id then
         return {'0'}
@@ -3239,6 +3412,7 @@ elseif mode == 'mark_explicit' then
     else
         if not rec.explicit_updated then
             rec.explicit_updated = true
+            rec.state_intent = ARGV[7] or ''
             newly = true
         end
     end
@@ -3264,6 +3438,7 @@ elseif mode == 'clear_explicit' then
     else
         if rec.explicit_updated then
             rec.explicit_updated = false
+            rec.state_intent = ''
             cleared = true
         end
     end
@@ -3282,7 +3457,7 @@ elseif mode == 'failed' or mode == 'aborted' then
     end
     ensure_v2_tree(dispatch_id, rec, req_nodes_key, tree_nodes_key, pending_nodes_key, dnodes_key)
     rec.status = (mode == 'failed') and 'FAILED' or 'ABORTED'
-    rec.source_settled = true
+    rec.source_settled = (mode == 'failed' or abort_pending == 1)
     if extra ~= '' then
         rec.last_error = extra
     end
@@ -3308,7 +3483,7 @@ elseif mode == 'failed' or mode == 'aborted' then
     redis.call('HSET', dispatches_key, dispatch_id, cjson.encode(rec))
     redis.call('SREM', active_set_key, dispatch_id)
     redis.call('SREM', unsettled_set_key, dispatch_id)
-    if settled_key ~= '' then
+    if settled_key ~= '' and rec.source_settled then
         redis.call('ZADD', settled_key, now, dispatch_id)
     end
     return {'1'}
@@ -3548,8 +3723,8 @@ for i = 2, #ARGV do
         redis.call('ZREM', settled_key, did)
     else
         local rec = cjson.decode(raw)
-        local is_settled = (rec.status == 'ABORTED') or (
-            (rec.status == 'COMPLETED' or rec.status == 'FAILED') and rec.source_settled
+        local is_settled = rec.source_settled and (
+            rec.status == 'ABORTED' or rec.status == 'COMPLETED' or rec.status == 'FAILED'
         )
         local upd = tonumber(rec.updated_at) or 0
         if is_settled and upd <= cutoff then
@@ -3940,6 +4115,43 @@ class RedisTaskDispatchStore(TaskDispatchStore):
             self._evict_dispatch_run(dispatch_id)
         return ok
 
+    def list_legacy_intents(self, run_id: str) -> List[TaskDispatchRecord]:
+        # The default store shares one source namespace across run IDs. Only
+        # read metadata here; never materialize every retained request tree.
+        ids = set()
+        for key, raw in self._redis.hscan_iter(self._dispatches_key, count=256):
+            meta = json.loads(_decode_str(raw))
+            foreign = meta["run_id"] != run_id
+            if not meta["explicit_updated"] or (
+                foreign and not self._fenced_with_task_source
+            ):
+                continue
+            if (not meta["source_settled"] and foreign) or (
+                not meta.get("state_intent")
+                and (
+                    not meta["source_settled"]
+                    or meta["status"] in ("ABORTED", "FAILED")
+                )
+            ):
+                ids.add(_decode_str(key))
+        return self._load_dispatches_by_ids(list(ids))
+
+    def restore_state_intent(self, dispatch: TaskDispatchRecord, intent: str) -> bool:
+        res = self._script_transition(
+            keys=self._transition_keys(dispatch.run_id),
+            args=[
+                "restore_intent",
+                dispatch.dispatch_id,
+                dispatch.claim_token,
+                dispatch.status.value,
+                "0",
+                dispatch.run_id,
+                intent,
+                int(dispatch.source_settled),
+            ],
+        )
+        return bool(res and _decode_str(res[0]) == "1")
+
     def mark_explicit_updated(
         self,
         run_id: str,
@@ -3947,12 +4159,13 @@ class RedisTaskDispatchStore(TaskDispatchStore):
         *,
         batch_explicit: bool = False,
         dispatch_id: str = "",
+        state_intent: str = "",
     ) -> bool:
         flag = "batch" if batch_explicit else "explicit"
         if dispatch_id:
             res = self._script_transition(
                 keys=self._transition_keys(run_id),
-                args=["mark_explicit", dispatch_id, "", flag, "0", run_id],
+                args=["mark_explicit", dispatch_id, "", flag, "0", run_id, state_intent],
             )
             return bool(res and _decode_str(res[0]) == "1")
         tid = str(task_id)
@@ -3993,6 +4206,29 @@ class RedisTaskDispatchStore(TaskDispatchStore):
         scope = f"{run_id}|{batch_id or ''}|{task_stable_key}"
         val = self._redis.hget(self._requeue_epoch_key, scope)
         return int(val) if val is not None else 0
+
+    def shares_slot(self, redis: Any, slot: str) -> bool:
+        return self._redis is redis and _extract_redis_slot_prefix(self._requeue_epoch_key) == slot
+
+    def requeue_target(self, dispatch: TaskDispatchRecord) -> Tuple[str, str, int]:
+        scope = f"{dispatch.run_id}|{dispatch.batch_id}|{dispatch.task_stable_key}"
+        return self._requeue_epoch_key, scope, dispatch.requeue_epoch + 1
+
+    def bump_requeue_epoch_for_dispatch(self, dispatch_id: str) -> int:
+        return int(self._redis.eval(
+            """
+            local raw = redis.call('HGET', KEYS[1], ARGV[1])
+            if not raw then return 0 end
+            local d = cjson.decode(raw)
+            local key = d.run_id .. '|' .. d.batch_id .. '|' .. d.task_stable_key
+            local target = (tonumber(d.requeue_epoch) or 0) + 1
+            local previous = tonumber(redis.call('HGET', KEYS[2], key)) or 0
+            if previous >= target then return previous end
+            redis.call('HSET', KEYS[2], key, target)
+            return target
+            """,
+            2, self._dispatches_key, self._requeue_epoch_key, dispatch_id,
+        ))
 
     def bump_requeue_epoch(self, run_id: str, batch_id: str, task_stable_key: str) -> int:
         scope = f"{run_id}|{batch_id or ''}|{task_stable_key}"

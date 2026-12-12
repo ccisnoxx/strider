@@ -15,7 +15,7 @@ import hashlib
 import json
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 import uuid
 
 import redis
@@ -552,6 +552,11 @@ class EventOutboxStore(ABC):
     def get_event(self, event_id: str) -> Optional[OutboxEventRecord]:
         """Inspect a single outbox event record."""
 
+    def iter_active_task_states(self) -> Iterator[RuntimeEvent]:
+        """Inspect task-state events without taking a lease during cold cutover."""
+        # Old custom backends cannot supply evidence for a legacy dispatch.
+        return iter(())
+
     @abstractmethod
     def get_dead_events(self, limit: int = 100) -> List[OutboxEventRecord]:
         """Inspect dead-lettered events."""
@@ -889,6 +894,17 @@ class InMemoryEventOutboxStore(EventOutboxStore):
         with self._lock:
             return self._build_record_locked(event_id)
 
+    def iter_active_task_states(self) -> Iterator[RuntimeEvent]:
+        with self._lock:
+            return iter(
+                [
+                    event
+                    for eid, event in self._events.items()
+                    if event.event_type == _EVENT_TYPE_TASK_STATE
+                    and self._meta[eid]["status"] in ("pending", "leased")
+                ]
+            )
+
     def get_dead_events(self, limit: int = 100) -> List[OutboxEventRecord]:
         if limit <= 0:
             return []
@@ -1083,7 +1099,28 @@ class InMemoryEventOutboxStore(EventOutboxStore):
         }
 
 
-_REDIS_OUTBOX_STAGE_LUA = """
+_REDIS_OUTBOX_DEFERRED_INDEX_HELPER = """
+local function update_deferred_index(index_key, data_key, eid, active)
+    -- The NUL marker cannot collide with a validated event identifier.
+    if redis.call('SISMEMBER', index_key, '\0') == 0 then
+        return
+    end
+    local raw = redis.call('HGET', data_key, eid)
+    if raw and string.find(raw, 'deferred_child', 1, true) then
+        local ok, event = pcall(cjson.decode, raw)
+        if ok and type(event) == 'table' and event.event_type == 'deferred_child' then
+            if active then
+                redis.call('SADD', index_key, eid)
+            else
+                redis.call('SREM', index_key, eid)
+            end
+        end
+    end
+end
+"""
+
+
+_REDIS_OUTBOX_STAGE_LUA = _REDIS_OUTBOX_DEFERRED_INDEX_HELPER + """
 if redis.replicate_commands then
     pcall(redis.replicate_commands)
 end
@@ -1128,6 +1165,7 @@ for i = 0, count - 1 do
         }
         redis.call("HSET", meta_key, event_id, cjson.encode(meta))
         redis.call("ZADD", ready_key, now, event_id)
+        update_deferred_index(KEYS[6], data_key, event_id, true)
         if req_id and req_id ~= "" then
             redis.call("HINCRBY", req_key, req_id, 1)
         end
@@ -1179,7 +1217,7 @@ end
 return out
 """
 
-_REDIS_OUTBOX_ACK_LUA = """
+_REDIS_OUTBOX_ACK_LUA = _REDIS_OUTBOX_DEFERRED_INDEX_HELPER + """
 if redis.replicate_commands then
     pcall(redis.replicate_commands)
 end
@@ -1206,10 +1244,11 @@ meta.lease_expires_at = 0
 meta.updated_at = now
 redis.call("HSET", meta_key, eid, cjson.encode(meta))
 redis.call("ZADD", succeeded_key, now, eid)
+update_deferred_index(KEYS[5], KEYS[4], eid, false)
 return 1
 """
 
-_REDIS_OUTBOX_NACK_LUA = """
+_REDIS_OUTBOX_NACK_LUA = _REDIS_OUTBOX_DEFERRED_INDEX_HELPER + """
 if redis.replicate_commands then
     pcall(redis.replicate_commands)
 end
@@ -1252,6 +1291,7 @@ if force_dead or (consume_attempt and attempts >= max_attempts) then
     meta.status = "dead"
     redis.call("HSET", meta_key, eid, cjson.encode(meta))
     redis.call("ZADD", dead_key, now, eid)
+    update_deferred_index(KEYS[6], KEYS[5], eid, false)
     return 2
 end
 local next_at = now + math.max(0.0, delay_seconds)
@@ -1262,7 +1302,7 @@ redis.call("ZADD", ready_key, next_at, eid)
 return 1
 """
 
-_REDIS_OUTBOX_REAP_LUA = """
+_REDIS_OUTBOX_REAP_LUA = _REDIS_OUTBOX_DEFERRED_INDEX_HELPER + """
 if redis.replicate_commands then
     pcall(redis.replicate_commands)
 end
@@ -1297,6 +1337,7 @@ for _, eid in ipairs(expired) do
             meta.status = "dead"
             redis.call("HSET", meta_key, eid, cjson.encode(meta))
             redis.call("ZADD", dead_key, now, eid)
+            update_deferred_index(KEYS[6], KEYS[5], eid, false)
             dead = dead + 1
             dead_ids[#dead_ids + 1] = eid
         else
@@ -1312,7 +1353,7 @@ end
 return { requeued, dead, dead_ids }
 """
 
-_REDIS_OUTBOX_REPLAY_LUA = """
+_REDIS_OUTBOX_REPLAY_LUA = _REDIS_OUTBOX_DEFERRED_INDEX_HELPER + """
 if redis.replicate_commands then
     pcall(redis.replicate_commands)
 end
@@ -1342,6 +1383,7 @@ if reset_attempts then
 end
 redis.call("HSET", meta_key, eid, cjson.encode(meta))
 redis.call("ZADD", ready_key, now, eid)
+update_deferred_index(KEYS[5], KEYS[4], eid, true)
 return 1
 """
 
@@ -1459,6 +1501,28 @@ local key_ready = KEYS[1]
 local key_leased = KEYS[2]
 local key_data = KEYS[3]
 local target_type = ARGV[1]
+local deferred_index = KEYS[4]
+
+if target_type == 'deferred_child' then
+    if redis.call('SISMEMBER', deferred_index, '\0') == 0 then
+        -- Atomic first-read backfill keeps pre-index persisted Outboxes readable.
+        redis.call('DEL', deferred_index)
+        for _, zkey in ipairs({key_ready, key_leased}) do
+            local ids = redis.call('ZRANGE', zkey, 0, -1)
+            for _, eid in ipairs(ids) do
+                local raw = redis.call('HGET', key_data, eid)
+                if raw and string.find(raw, target_type, 1, true) then
+                    local ok, event = pcall(cjson.decode, raw)
+                    if ok and type(event) == 'table' and event.event_type == target_type then
+                        redis.call('SADD', deferred_index, eid)
+                    end
+                end
+            end
+        end
+        redis.call('SADD', deferred_index, '\0')
+    end
+    return redis.call('SCARD', deferred_index) > 1 and 1 or 0
+end
 
 local function has_type(zkey)
     local ids = redis.call('ZRANGE', zkey, 0, -1)
@@ -1524,6 +1588,7 @@ class RedisEventOutboxStore(EventOutboxStore):
         self.key_data = f"{prefix}:data"
         self.key_meta = f"{prefix}:meta"
         self.key_req = f"{prefix}:req"
+        self.key_deferred_active = f"{prefix}:deferred_active_v1"
 
         self._owns_client = redis_client is None
         self._closed = False
@@ -1623,6 +1688,7 @@ class RedisEventOutboxStore(EventOutboxStore):
                 self.key_data,
                 self.key_meta,
                 self.key_req,
+                self.key_deferred_active,
             ],
             args=args,
         )
@@ -1653,7 +1719,8 @@ class RedisEventOutboxStore(EventOutboxStore):
     def ack_event(self, event_id: str, lease_token: str) -> bool:
         code = int(
             self._script_ack(
-                keys=[self.key_leased, self.key_succeeded, self.key_meta],
+                keys=[self.key_leased, self.key_succeeded, self.key_meta,
+                      self.key_data, self.key_deferred_active],
                 args=[event_id, lease_token],
             )
         )
@@ -1713,7 +1780,8 @@ class RedisEventOutboxStore(EventOutboxStore):
         safe_err = redact_text(str(error or ""))[:MAX_ERROR_MESSAGE_LENGTH]
         return int(
             self._script_nack(
-                keys=[self.key_ready, self.key_leased, self.key_dead, self.key_meta],
+                keys=[self.key_ready, self.key_leased, self.key_dead, self.key_meta,
+                      self.key_data, self.key_deferred_active],
                 args=[
                     event_id,
                     lease_token,
@@ -1734,7 +1802,8 @@ class RedisEventOutboxStore(EventOutboxStore):
         if limit <= 0:
             return 0, 0, []
         res = self._script_reap(
-            keys=[self.key_ready, self.key_leased, self.key_dead, self.key_meta],
+            keys=[self.key_ready, self.key_leased, self.key_dead, self.key_meta,
+                      self.key_data, self.key_deferred_active],
             args=[max(0.0, float(retry_delay_seconds)), int(limit)],
         )
         if not res or len(res) < 2:
@@ -1763,6 +1832,29 @@ class RedisEventOutboxStore(EventOutboxStore):
             return None
         return self._decode_record(raw_data, raw_meta)
 
+    def iter_active_task_states(self) -> Iterator[RuntimeEvent]:
+        # The old request index stores counts, not IDs. Page the two live
+        # inventories once at startup, without scanning retained history.
+        for index in (self.key_ready, self.key_leased):
+            cursor = 0
+            while True:
+                cursor, rows = self._redis.zscan(index, cursor=cursor, count=256)
+                ids = [eid for eid, _ in rows]
+                if ids:
+                    for eid, raw in zip(ids, self._redis.hmget(self.key_data, ids)):
+                        if raw is None:
+                            raise ValueError("Active Outbox event has no payload")
+                        data = safe_loads(_to_str(raw), allow_legacy_literal=False)
+                        if data["event_type"] == _EVENT_TYPE_TASK_STATE:
+                            event = RuntimeEvent.from_dict(data)
+                            if event.event_id != _to_str(eid):
+                                raise ValueError(
+                                    "Task state event ID differs from its Outbox key"
+                                )
+                            yield event
+                if not cursor:
+                    break
+
     def get_dead_events(self, limit: int = 100) -> List[OutboxEventRecord]:
         if limit <= 0:
             return []
@@ -1788,7 +1880,8 @@ class RedisEventOutboxStore(EventOutboxStore):
     ) -> bool:
         code = int(
             self._script_replay(
-                keys=[self.key_ready, self.key_dead, self.key_meta],
+                keys=[self.key_ready, self.key_dead, self.key_meta,
+                      self.key_data, self.key_deferred_active],
                 args=[event_id, "1" if reset_attempts else "0"],
             )
         )
@@ -1829,7 +1922,7 @@ class RedisEventOutboxStore(EventOutboxStore):
         if not event_type:
             return False
         res = self._script_has_active_type(
-            keys=[self.key_ready, self.key_leased, self.key_data],
+            keys=[self.key_ready, self.key_leased, self.key_data, self.key_deferred_active],
             args=[str(event_type)],
         )
         return bool(int(res or 0))
@@ -2016,7 +2109,8 @@ class _EventLeaseRenewer:
         self._local_stop.set()
         t = self._thread
         if t is not None and t.is_alive() and t is not threading.current_thread():
-            t.join(timeout=max(0.2, min(1.0, self._interval * 2.0)))
+            # The dispatcher remains live until renewal I/O has also finished.
+            t.join()
 
 
 class EventOutboxDispatcher:
@@ -2092,6 +2186,19 @@ class EventOutboxDispatcher:
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
+        self._stopped_callbacks: List[Callable[[], None]] = []
+
+    def is_alive(self) -> bool:
+        with self._lock:
+            return self._thread is not None and self._thread.is_alive()
+
+    def add_stopped_callback(self, callback: Callable[[], None]) -> None:
+        with self._lock:
+            alive = self._thread is not None and self._thread.is_alive()
+            if alive:
+                self._stopped_callbacks.append(callback)
+        if not alive:
+            callback()
 
     def start(self) -> None:
         with self._lock:
@@ -2198,7 +2305,6 @@ class EventOutboxDispatcher:
                 records,
                 lease_seconds=self._lease_seconds,
                 renew_interval_seconds=self._renew_interval_seconds,
-                stop_event=self._stop_event,
             )
             if supports_renewal
             else None
@@ -2434,36 +2540,49 @@ class EventOutboxDispatcher:
             )
 
     def _loop(self) -> None:
-        while not self._stop_event.is_set():
-            wait_timeout = self._poll_interval
-            try:
-                self.drain_once()
-                self._maybe_purge_terminal_events()
-                if (
-                    self._last_batch_non_backpressure >= self._batch_size
-                    and self._last_batch_backpressure == 0
-                ):
-                    continue
-                if self._last_batch_backpressure > 0:
-                    wait_timeout = min(
-                        self._poll_interval,
-                        max(0.005, self._last_backpressure_delay),
+        try:
+            while not self._stop_event.is_set():
+                wait_timeout = self._poll_interval
+                try:
+                    self.drain_once()
+                    self._maybe_purge_terminal_events()
+                    if (
+                        self._last_batch_non_backpressure >= self._batch_size
+                        and self._last_batch_backpressure == 0
+                    ):
+                        continue
+                    if self._last_batch_backpressure > 0:
+                        wait_timeout = min(
+                            self._poll_interval,
+                            max(0.005, self._last_backpressure_delay),
+                        )
+                    elif self._last_next_pending_delay is not None:
+                        wait_timeout = min(
+                            self._poll_interval,
+                            max(0.005, float(self._last_next_pending_delay)),
+                        )
+                except Exception as exc:
+                    log.warning(
+                        "EventOutboxDispatcher loop transient error: %s",
+                        redact_exception(exc),
                     )
-                elif self._last_next_pending_delay is not None:
-                    wait_timeout = min(
-                        self._poll_interval,
-                        max(0.005, float(self._last_next_pending_delay)),
-                    )
-            except Exception as exc:
-                log.warning(
-                    "EventOutboxDispatcher loop transient error: %s",
-                    redact_exception(exc),
-                )
-            self._wake_event.wait(timeout=wait_timeout)
-            self._wake_event.clear()
+                self._wake_event.wait(timeout=wait_timeout)
+                self._wake_event.clear()
 
-    def stop(self, *, drain_timeout: float = 3.0) -> None:
-        """Stop background loop and drain immediately-due events within `drain_timeout`."""
+        finally:
+            with self._lock:
+                # Mark stopped before callbacks, which may finalize resources.
+                self._thread = None
+                callbacks = self._stopped_callbacks
+                self._stopped_callbacks = []
+            for callback in callbacks:
+                try:
+                    callback()
+                except Exception as exc:
+                    log.warning("EventOutboxDispatcher stopped callback error: %s", redact_exception(exc))
+
+    def stop(self, *, drain_timeout: float = 3.0) -> bool:
+        """Request a bounded drain; return whether delivery and renewal have stopped."""
         deadline = time.monotonic() + max(0.0, float(drain_timeout))
         self.wake()
         while time.monotonic() < deadline:
@@ -2483,9 +2602,8 @@ class EventOutboxDispatcher:
                 self.wake()
                 continue
             if not thread_alive:
-                # Background thread was never started or exited; drain synchronously
-                if self.drain_once() == 0:
-                    break
+                # Keep user callbacks off the caller so stop retains its deadline.
+                self.start()
                 continue
             time.sleep(min(0.02, max(0.005, deadline - time.monotonic())))
 
@@ -2493,6 +2611,6 @@ class EventOutboxDispatcher:
         self._wake_event.set()
         with self._lock:
             t = self._thread
-            self._thread = None
         if t is not None and t.is_alive() and t is not threading.current_thread():
-            t.join(timeout=max(0.5, min(2.0, drain_timeout)))
+            t.join(timeout=max(0.0, deadline - time.monotonic()))
+        return not self.is_alive()

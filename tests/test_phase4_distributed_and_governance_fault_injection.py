@@ -51,7 +51,7 @@ from strider.control import (
     create_control_app,
     verify_host_agent_signature,
 )
-from strider.core.events import RedisEventOutboxStore
+from strider.core.events import RedisEventOutboxStore, RuntimeEvent
 from strider.core.runtime import RuntimeConfig, RuntimeContext
 from strider.core.task_dispatch import RedisTaskDispatchStore
 from strider.core.task_runtime import RedisTaskSource
@@ -1060,6 +1060,8 @@ def test_fi25_redis_cluster_hash_slots_and_optional_real_cluster_e2e(local_redis
         rq.key_uncertain,
         rq.key_uncertain_meta,
         rq.key_fence,
+        rq.key_staged,
+        rq.key_staged_ts,
         rq.key_completed,
         rq.key_tombstone_evictions,
         rq._key_progress_children("req_1"),
@@ -1091,6 +1093,7 @@ def test_fi25_redis_cluster_hash_slots_and_optional_real_cluster_e2e(local_redis
         ev_store.key_data,
         ev_store.key_meta,
         ev_store.key_req,
+        ev_store.key_deferred_active,
     ]
     assert len({_redis_crc16_slot(k) for k in ev_keys}) == 1
 
@@ -1107,6 +1110,9 @@ def test_fi25_redis_cluster_hash_slots_and_optional_real_cluster_e2e(local_redis
         ts_src._dead_key,
         ts_src._attempt_key,
         ts_src._seed_key,
+        ts_src._epoch_key,
+        ts_src._sealed_key,
+        ts_src.create_default_dispatch_store()._requeue_epoch_key,
     ]
     assert len({_redis_crc16_slot(k) for k in ts_keys}) == 1
 
@@ -1183,6 +1189,24 @@ def test_fi25_redis_cluster_hash_slots_and_optional_real_cluster_e2e(local_redis
         assert cpq.ack("c_child", cl.lease_token) is True
         assert cpq.is_completed("c_child") is True
         assert cpq.coordinator.active_count() == 0
+
+        # Replay activation touches the failed record, staged payload and
+        # request progress keys atomically on the selected physical shard.
+        assert cpq.enqueue("failed", "{}")
+        failed, = cpq.claim("cw3")
+        assert cpq.nack("failed", failed.lease_token, force_dead=True) == 2
+        assert cpq.replay_dead_letter("failed")
+        replayed, = cpq.claim("cw4")
+        assert cpq.ack("failed", replayed.lease_token)
+        assert not cpq.has_unfinished_publications()
+
+        outbox = RedisEventOutboxStore(c_qid, redis_client=cluster_client)
+        ev = RuntimeEvent("deferred_child", "publish", {"child_id": "c"}, event_id="deferred")
+        outbox.stage_events([ev])
+        assert outbox.has_active_event_type("deferred_child")
+        entry, = outbox.claim_events(worker_id="dispatcher")
+        assert outbox.ack_event("deferred", entry.lease_token)
+        assert not outbox.has_active_event_type("deferred_child")
 
         # RunStore + RateLimiter on real Redis Cluster
         c_store = RedisRunStore(cluster_client, namespace=f"cls_{uuid.uuid4().hex[:8]}")

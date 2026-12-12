@@ -105,6 +105,24 @@ if mode == "replay" then
         end
     end
 
+    if ARGV[8] == "1" then
+        local staged_key = KEYS[10]
+        local epoch = tonumber(ARGV[7]) or 0
+        local old = redis.call("HGET", staged_key, request_id)
+        if old and (tonumber(cjson.decode(old).publish_epoch) or 0) >= epoch then return 0 end
+        local mraw = redis.call("HGET", meta_key, request_id)
+        local meta = mraw and cjson.decode(mraw) or {}
+        redis.call("HSET", staged_key, request_id, cjson.encode({
+            payload = redis.call("HGET", payload_key, request_id),
+            priority = meta.priority or 300, max_retries = meta.max_retries or 3,
+            attempts = meta.attempts or 0, last_error = meta.last_error,
+            available_at = now + delay_seconds, staged_at = now, publish_epoch = epoch,
+            replay = true, failed_at = dead_score, reset_attempts = reset_attempts
+        }))
+        if KEYS[11] and KEYS[11] ~= "" then redis.call("ZADD", KEYS[11], now, request_id) end
+        return 1
+    end
+
     redis.call("PERSIST", payload_key)
     redis.call("PERSIST", meta_key)
     redis.call("PERSIST", dead_key)

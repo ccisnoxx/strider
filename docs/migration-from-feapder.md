@@ -1,6 +1,6 @@
 # 从 Feapder 迁移到 Strider 指南
 
-Strider（`1.0.0a1`）衍生自 Feapder 并在运行时内核、传输层、队列状态机、控制面与安全边界上完成了全面重写。本文档面向已有 Feapder 项目或开发经验的工程师，汇总包名替换、存储/协议命名空间变更、行为差异与回滚策略。
+Strider（`1.0.0a2`）衍生自 Feapder 并在运行时内核、传输层、队列状态机、控制面与安全边界上完成了全面重写。本文档面向已有 Feapder 项目或开发经验的工程师，汇总包名替换、存储/协议命名空间变更、行为差异与回滚策略。
 
 ---
 
@@ -8,7 +8,7 @@ Strider（`1.0.0a1`）衍生自 Feapder 并在运行时内核、传输层、队�
 
 Strider 为完全独立的 Python 包与命令行工具（不提供 `feapder` 兼容转发包），迁移时需替换以下标识：
 
-| 类别 | 原 Feapder | Strider (`1.0.0a1`) |
+| 类别 | 原 Feapder | Strider (`1.0.0a2`) |
 |---|---|---|
 | PyPI / 包名与导入 | `feapder` / `import feapder` | `strider` / `import strider` |
 | CLI 命令 | `feapder create / shell / retry / zip` | `strider create / shell / retry / zip` |
@@ -25,7 +25,7 @@ Strider 为完全独立的 Python 包与命令行工具（不提供 `feapder` �
 
 ## 2. 环境与依赖变化
 
-| 项目 | Feapder 1.x | Strider (`1.0.0a1`) |
+| 项目 | Feapder 1.x | Strider (`1.0.0a2`) |
 |---|---|---|
 | Python 版本 | `>=3.9` | **`>=3.10`**（生产推荐锁定 **Python 3.11**） |
 | 默认 HTTP 依赖 | `requests` + `urllib3` | **`curl_cffi>=0.14.0`**（推荐锁定 `0.17.1`） |

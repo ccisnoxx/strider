@@ -573,6 +573,9 @@ def test_mysql8_concurrent_sibling_finish_under_repeatable_read_and_event_events
         assert st == "staged"
         loaded = store.get_dispatch(ev_rec.dispatch_id)
         assert loaded is not None and loaded.event_events == ev_rec.event_events
+        from test_review3_stage4_contracts import check_dispatch_contract
+
+        check_dispatch_contract(store)
 
         # 2. Real MySQL 8 REPEATABLE READ dual-connection barrier test for 9.1
         for case_label, outcomes, expected_action, expected_status in (
@@ -731,7 +734,11 @@ def test_mysql8_batch_epoch_fencing_and_atomic_open(mysql_test_cfg):
             for rec in c2:
                 assert src.ack_task(rec.task_id, lease_token=rec.lease_token, batch_epoch=2) is True
             assert src.task_counts(batch_epoch=2)["done"] == 4
-            assert coord.close_batch(b2.batch_id, total_count=4, done_count=4, fail_count=0) is True
+            from test_review3_stage1_tasks import check_mysql_admission
+
+            check_mysql_admission(src, coord, b2, task_table)
+            assert src.task_counts(batch_epoch=2)["done"] == 5
+            assert not coord.close_batch(b2.batch_id, total_count=4, done_count=4, fail_count=0)
         finally:
             src.close()
             coord.close()
@@ -741,4 +748,181 @@ def test_mysql8_batch_epoch_fencing_and_atomic_open(mysql_test_cfg):
                 db.execute(f"DROP TABLE IF EXISTS `{tbl}`")
             except Exception:
                 pass
+        db.close()
+
+
+def _wait_for_batch_lock(cursor, batch_table, contender):
+    """Prove the second transaction is blocked on the batch row, not just unscheduled."""
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        cursor.execute(
+            "SELECT l.INDEX_NAME, l.LOCK_TYPE, l.LOCK_MODE "
+            "FROM performance_schema.data_lock_waits w "
+            "JOIN performance_schema.data_locks l ON l.ENGINE_LOCK_ID=w.REQUESTING_ENGINE_LOCK_ID "
+            "JOIN performance_schema.threads t ON t.THREAD_ID=w.BLOCKING_THREAD_ID "
+            "WHERE l.OBJECT_SCHEMA=DATABASE() AND l.OBJECT_NAME=%s "
+            "AND t.PROCESSLIST_ID=CONNECTION_ID()",
+            (batch_table,),
+        )
+        waits = cursor.fetchall()
+        if any(
+            index == "PRIMARY" and kind == "RECORD" and mode.startswith("X")
+            for index, kind, mode in waits
+        ):
+            return
+        if contender.done():
+            pytest.fail(
+                f"Contender did not wait for the admission fence: {contender.result()!r}"
+            )
+        time.sleep(0.01)
+    pytest.fail("No exclusive InnoDB waiter on the batch primary key")
+
+
+def test_mysql8_review3_lock_append_and_close_in_both_orders(mysql_test_cfg):
+    """A4: hold the admission lock before inserting and again before committing closure."""
+    from unittest.mock import patch
+    from test_review3_stage1_tasks import make_t3
+
+    suffix = uuid.uuid4().hex[:10]
+    tasks, batches = f"it_tasks_{suffix}", f"it_batches_{suffix}"
+    db = _make_db(mysql_test_cfg)
+    runner = None
+    try:
+        db.execute(
+            f"CREATE TABLE `{tasks}` (id INT PRIMARY KEY AUTO_INCREMENT, "
+            "url VARCHAR(255) NOT NULL, state INT NOT NULL DEFAULT 0) ENGINE=InnoDB"
+        )
+        src = MysqlTaskSource(
+            tasks, ["id", "url"], mysqldb=db, auto_migrate_schema=True
+        )
+        coord = MysqlBatchCoordinator(batches, "cutover", mysqldb=db)
+        batch = coord.open_batch(task_source=src)
+        epoch = batch.batch_epoch
+        runner = make_t3(src, coord)
+        insert_sql = f"INSERT INTO `{tasks}` (url, batch_epoch) VALUES (%s,%s)"
+
+        def append():
+            with coord.batch_input(batch, task_source=src) as cur:
+                cur.execute(insert_sql, ("late", epoch))
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            # No task exists yet. An unlocked empty check would falsely close the batch.
+            with coord.batch_input(batch, task_source=src) as cur:
+                closing = pool.submit(runner._finish_batch, batch, epoch)
+                _wait_for_batch_lock(cur, batches, closing)
+                cur.execute(insert_sql, ("admitted", epoch))
+            assert closing.result(timeout=5) is False
+            assert src.task_counts(batch_epoch=epoch)["todo"] == 1
+
+            with pytest.raises(RuntimeError, match="abort input"):
+                with coord.batch_input(batch, task_source=src) as cur:
+                    cur.execute(insert_sql, ("rollback", epoch))
+                    raise RuntimeError("abort input")
+            (task,) = src.claim_tasks(batch_epoch=epoch)
+            assert task.data["url"] == "admitted"
+            assert src.ack_task(
+                task.task_id, lease_token=task.lease_token, batch_epoch=epoch
+            )
+
+            # Reverse the order. A writer already waiting at COMMIT must re-read is_done.
+            close_on_cursor = coord._close_on_cursor
+            writers = []
+
+            def hold_commit(cur, *args, **kwargs):
+                assert close_on_cursor(cur, *args, **kwargs)
+                writers.append(pool.submit(append))
+                _wait_for_batch_lock(cur, batches, writers[0])
+                return True
+
+            with patch.object(coord, "_close_on_cursor", side_effect=hold_commit):
+                assert runner._finish_batch(batch, epoch)
+            with pytest.raises(RuntimeError, match="closed"):
+                writers[0].result(timeout=5)
+
+        assert db.find(
+            f"SELECT is_done,total_count,done_count,fail_count FROM `{batches}`",
+            limit=1,
+        ) == (1, 1, 1, 0)
+        assert list(db.find(f"SELECT url,state FROM `{tasks}`")) == [("admitted", 1)]
+    finally:
+        if runner:
+            runner.context.close()
+        for table in (tasks, batches):
+            db.execute(f"DROP TABLE IF EXISTS `{table}`")
+        db.close()
+
+
+def test_mysql8_review3_round_source_and_intent_rollback(mysql_test_cfg):
+    """A1/E1: an exception after both SQL updates must roll both back, not just the task."""
+    from unittest.mock import patch
+    from strider.core.events import TaskStateEvent
+    from strider.core.task_dispatch import MysqlTaskDispatchStore
+    from strider.core.task_runtime import TaskBatchRunner
+
+    class NextPage(BaseParser):
+        def start_requests(self, task):
+            yield TaskStateEvent(task["id"], state=0, event_id="advance")
+
+    suffix = uuid.uuid4().hex[:10]
+    tasks, dispatch, tree, rounds = (
+        f"it_{key}_{suffix}" for key in ("tasks", "dispatch", "tree", "rounds")
+    )
+    db = _make_db(mysql_test_cfg)
+    runner = None
+    try:
+        db.execute(
+            f"CREATE TABLE `{tasks}` (id INT PRIMARY KEY AUTO_INCREMENT, "
+            "url VARCHAR(255) NOT NULL, state INT NOT NULL DEFAULT 0) ENGINE=InnoDB"
+        )
+        db.execute(f"INSERT INTO `{tasks}` (url) VALUES ('first')")
+        src = MysqlTaskSource(
+            tasks, ["id", "url"], mysqldb=db, auto_migrate_schema=True
+        )
+        store = MysqlTaskDispatchStore(
+            db,
+            task_table=tasks,
+            fenced_with_task_table=True,
+            dispatch_table=dispatch,
+            tree_table=tree,
+            requeue_epoch_table=rounds,
+        )
+        runner = TaskBatchRunner(
+            RuntimeConfig(spider_name="requeue"),
+            run_id="r",
+            task_source=src,
+            dispatch_store=store,
+            queue=InMemoryLeaseQueue(),
+            pipelines=[],
+            parser_registry=ParserRegistry([NextPage()]),
+        )
+        (task,) = src.claim_tasks()
+        runner._dispatch_task_record(task)
+        event = runner.context.event_outbox.get_event("advance").event
+        dispatch_id = event.payload["dispatch_id"]
+        intent = store.get_dispatch(dispatch_id).state_intent
+        assert intent
+        advance = store.advance_round_on_cursor
+
+        def fail_after_sql(cursor, did):
+            assert advance(cursor, did) == 1
+            raise RuntimeError("abort before commit")
+
+        with patch.object(store, "advance_round_on_cursor", side_effect=fail_after_sql):
+            with pytest.raises(RuntimeError, match="abort before commit"):
+                runner._handle_task_state_event(event)
+        assert src.get_task_lease_state(task.task_id)[:2] == (2, task.lease_token)
+        assert store.get_requeue_epoch("r", "", task.stable_key) == 0
+        rolled_back = store.get_dispatch(dispatch_id)
+        assert not rolled_back.source_settled and rolled_back.state_intent == intent
+        runner._handle_task_state_event(event)
+        runner._handle_task_state_event(event)
+        assert src.get_task_lease_state(task.task_id)[0] == 0
+        assert store.get_requeue_epoch("r", "", task.stable_key) == 1
+        assert store.get_dispatch(dispatch_id).source_settled
+    finally:
+        if runner:
+            runner._close_seed_parsers()
+            runner.context.close()
+        for table in (tasks, dispatch, tree, rounds):
+            db.execute(f"DROP TABLE IF EXISTS `{table}`")
         db.close()

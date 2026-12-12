@@ -337,6 +337,8 @@ def _execute_worker_detailed(
                 f"Run delivery {delivery_status} "
                 f"(succeeded={run_result_dict.get('succeeded', 0)}, "
                 f"dead={run_result_dict.get('dead', 0)}, "
+                f"source_succeeded={run_result_dict.get('source_succeeded', 0)}, "
+                f"source_failed={run_result_dict.get('source_failed', 0)}, "
                 f"uncertain={run_result_dict.get('uncertain', 0)}, "
                 f"pending_events={run_result_dict.get('pending_events', 0)}, "
                 f"failed_events={run_result_dict.get('failed_events', 0)}, "
