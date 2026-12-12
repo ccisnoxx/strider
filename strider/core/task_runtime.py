@@ -9,7 +9,7 @@ Queue V2 kernel without owning a separate legacy Scheduler or reading global
 
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Mapping
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 import datetime
 from enum import Enum
@@ -26,6 +26,7 @@ import warnings
 from strider.core.events import (
     EventHandlerRegistry,
     EventOutboxStore,
+    EventStatus,
     RuntimeEvent,
     TASK_STATE_EVENT_HANDLER,
     bind_runtime_event_with_task_context,
@@ -34,6 +35,7 @@ from strider.core.exceptions import MigrationError
 from strider.core.runtime import (
     MysqlConfig,
     RedisConfig,
+    RunResult,
     RuntimeConfig,
     RuntimeContext,
     RuntimeExecutor,
@@ -259,6 +261,15 @@ class TaskSource(ABC):
         """Return the current batch epoch stored on this task source (0 if unbatched)."""
         return 0
 
+    def get_task_lease_state(
+        self, task_id: str
+    ) -> Optional[Tuple[int, str, Optional[int]]]:
+        """
+        Optional state inspection returning `(state, lease_token, batch_epoch)` for
+        `task_id`, or None when unsupported or the task does not exist.
+        """
+        return None
+
     def pending_count(self) -> int:
         return int(self.task_counts().get("todo", 0))
 
@@ -365,6 +376,7 @@ class BatchCoordinator(ABC):
         total_count: int = 0,
         done_count: int = 0,
         fail_count: int = 0,
+        expected_batch_epoch: Optional[int] = None,
     ) -> bool:
         """Mark `batch_id` completed (is_done=1) and persist final counters."""
 
@@ -458,6 +470,20 @@ class InMemoryTaskSource(TaskSource):
         with self._lock:
             entry = self._tasks.get(str(task_id))
             return entry["state"] if entry is not None else None
+
+    def get_task_lease_state(
+        self, task_id: str
+    ) -> Optional[Tuple[int, str, Optional[int]]]:
+        with self._lock:
+            entry = self._tasks.get(str(task_id))
+            if entry is None:
+                return None
+            raw_ep = entry.get("batch_epoch")
+            return (
+                int(entry["state"]),
+                str(entry.get("lease_token") or ""),
+                int(raw_ep) if raw_ep is not None else None,
+            )
 
     def get_entry(self, task_id: Any) -> Optional[Dict[str, Any]]:
         with self._lock:
@@ -988,6 +1014,37 @@ class MysqlTaskSource(TaskSource):
             row = _fetch_one_drained(cursor)
             conn.commit()
             return int(row[0] or 0) if row else 0
+        finally:
+            self._db.close_connection(conn, cursor)
+
+    def get_task_lease_state(
+        self, task_id: str
+    ) -> Optional[Tuple[int, str, Optional[int]]]:
+        self._ensure_schema_validated()
+        cols = [f"`{self._task_state}`"]
+        if self._use_leased_sql:
+            cols.append("`claim_token`")
+        if self._has_batch_epoch_col:
+            cols.append("`batch_epoch`")
+        sql = f"SELECT {', '.join(cols)} FROM `{self._task_table}` WHERE `id` = %s"
+        conn, cursor = self._db.get_connection()
+        try:
+            cursor.execute(sql, (task_id,))
+            row = _fetch_one_drained(cursor)
+            conn.commit()
+            if row is None:
+                return None
+            idx = 0
+            st = int(row[idx] or 0)
+            idx += 1
+            tok = ""
+            if self._use_leased_sql:
+                tok = str(row[idx] or "")
+                idx += 1
+            bep: Optional[int] = None
+            if self._has_batch_epoch_col and len(row) > idx and row[idx] is not None:
+                bep = int(row[idx])
+            return st, tok, bep
         finally:
             self._db.close_connection(conn, cursor)
 
@@ -2067,6 +2124,43 @@ class RedisTaskSource(TaskSource):
         raw = self._redis.get(self._epoch_key)
         return int(raw) if raw is not None else 0
 
+    def get_task_lease_state(
+        self, task_id: str
+    ) -> Optional[Tuple[int, str, Optional[int]]]:
+        tid = str(task_id)
+        pipe = self._redis.pipeline(transaction=False)
+        pipe.zscore(self._leased_key, tid)
+        pipe.hget(self._meta_key, tid)
+        pipe.get(self._epoch_key)
+        pipe.zscore(self._zset_key, tid)
+        pipe.hexists(self._dead_key, tid)
+        pipe.zscore(self._done_key, tid)
+        leased_score, meta_raw, epoch_raw, todo_score, is_dead, done_score = (
+            pipe.execute()
+        )
+        cur_epoch = int(epoch_raw) if epoch_raw is not None else 0
+        if leased_score is not None:
+            tok = ""
+            if meta_raw:
+                try:
+                    raw_s = (
+                        meta_raw.decode("utf-8")
+                        if isinstance(meta_raw, bytes)
+                        else str(meta_raw)
+                    )
+                    meta = json.loads(raw_s)
+                    tok = str(meta.get("claim_token") or "")
+                except Exception:
+                    tok = ""
+            return 2, tok, cur_epoch
+        if is_dead:
+            return -1, "", cur_epoch
+        if done_score is not None:
+            return 1, "", cur_epoch
+        if todo_score is not None:
+            return 0, "", cur_epoch
+        return None
+
     def add_tasks(self, tasks: Iterable[Mapping[str, Any]], *, score: float = 0.0) -> int:
         entries: List[Tuple[str, str]] = []
         for task in tasks:
@@ -2548,12 +2642,19 @@ class InMemoryBatchCoordinator(BatchCoordinator):
         total_count: int = 0,
         done_count: int = 0,
         fail_count: int = 0,
+        expected_batch_epoch: Optional[int] = None,
     ) -> bool:
         with self._lock:
             if (
                 self._active is None
                 or self._active.batch_id != batch_id
                 or self._active.is_done
+                or self._active.opening_stage != BatchOpeningStage.READY.value
+            ):
+                return False
+            if (
+                expected_batch_epoch is not None
+                and int(self._active.batch_epoch) != int(expected_batch_epoch)
             ):
                 return False
             closed = BatchInfo(
@@ -2990,7 +3091,10 @@ class MysqlBatchCoordinator(BatchCoordinator):
                     bepoch,
                     bstage,
                 ) = self._unpack_latest_row(latest)
-                prev_epoch = max(int(bepoch or 0), int(bid or 0))
+                # B1: `_unpack_latest_row` already preserves valid persisted `batch_epoch`
+                # and falls back to `id` only for legacy rows lacking `batch_epoch`; never
+                # overwrite valid per-batch_name epoch with the shared table auto-increment `id`.
+                prev_epoch = int(bepoch or 0)
                 started = float(created_ts or ts)
                 if not int(is_done or 0):
                     if bstage == BatchOpeningStage.OPENING.value:
@@ -3203,31 +3307,37 @@ class MysqlBatchCoordinator(BatchCoordinator):
         total_count: int = 0,
         done_count: int = 0,
         fail_count: int = 0,
+        expected_batch_epoch: Optional[int] = None,
     ) -> bool:
         self._ensure_table()
         conn, cursor = self._db.get_connection()
         try:
             finished_sql = ", `finished_at` = NOW(6)" if self._has_finished_at_col else ""
+            where_clauses: List[str] = ["`id` = %s", "`is_done` = 0"]
+            params: List[Any] = [
+                int(total_count),
+                int(done_count),
+                int(fail_count),
+                int(batch_id),
+            ]
             if self._use_batch_name_col:
-                affected = cursor.execute(
-                    f"UPDATE `{self._table}` "
-                    f"SET `total_count` = %s, `done_count` = %s, `fail_count` = %s, `is_done` = 1{finished_sql} "
-                    "WHERE `id` = %s AND `batch_name` = %s AND `is_done` = 0",
-                    (
-                        int(total_count),
-                        int(done_count),
-                        int(fail_count),
-                        int(batch_id),
-                        self.batch_name,
-                    ),
+                where_clauses.append("`batch_name` = %s")
+                params.append(self.batch_name)
+            if expected_batch_epoch is not None and self._has_batch_epoch_col:
+                where_clauses.append(
+                    "(COALESCE(`batch_epoch`, 0) = %s "
+                    "OR (COALESCE(`batch_epoch`, 0) = 0 AND `id` = %s))"
                 )
-            else:
-                affected = cursor.execute(
-                    f"UPDATE `{self._table}` "
-                    f"SET `total_count` = %s, `done_count` = %s, `fail_count` = %s, `is_done` = 1{finished_sql} "
-                    "WHERE `id` = %s AND `is_done` = 0",
-                    (int(total_count), int(done_count), int(fail_count), int(batch_id)),
-                )
+                params.extend([int(expected_batch_epoch), int(expected_batch_epoch)])
+            if self._has_opening_stage_col:
+                where_clauses.append("(`opening_stage` IS NULL OR `opening_stage` = %s)")
+                params.append(BatchOpeningStage.READY.value)
+            affected = cursor.execute(
+                f"UPDATE `{self._table}` "
+                f"SET `total_count` = %s, `done_count` = %s, `fail_count` = %s, `is_done` = 1{finished_sql} "
+                f"WHERE {' AND '.join(where_clauses)}",
+                tuple(params),
+            )
             conn.commit()
             return bool(affected)
         except Exception:
@@ -3386,6 +3496,10 @@ class TaskBatchRunner:
         self._task_had_failure: Dict[str, Optional[str]] = {}
         self._explicitly_updated_tasks: Set[str] = set()
         self._explicitly_batch_updated_tasks: Set[str] = set()
+        self._explicit_staging_refs: Dict[str, int] = {}
+        self._explicit_newly_marked_dispatches: Set[str] = set()
+        self._explicit_committed_dispatches: Set[str] = set()
+        self._explicit_dispatch_locks: Dict[str, List[Any]] = {}
         self._task_id_aliases: Dict[str, str] = {}
         self._task_failure_keys: Dict[str, str] = {}
         self._pre_enqueued_new: Set[Tuple[str, str]] = set()
@@ -3431,6 +3545,8 @@ class TaskBatchRunner:
             on_task_finished=self._on_request_finished,
             resolve_task_context=self._resolve_task_context,
             on_task_state_event_staged=self._on_task_state_event_staged,
+            on_task_state_event_committed=self._on_task_state_event_committed,
+            on_task_state_event_rollback=self._on_task_state_event_rollback,
         )
         if TASK_STATE_EVENT_HANDLER not in self.context.event_handlers:
             self.context.register_event_handler(
@@ -3440,9 +3556,17 @@ class TaskBatchRunner:
             f"{self.context.run_id}:runner", "claim_owner", MAX_CLAIM_OWNER_LENGTH
         )
         self.executor = RuntimeExecutor(self.context)
+        self._user_stop_requested = False
+        self._early_result: Optional[RunResult] = None
         self.completed_batches: List[BatchInfo] = []
         self.batches_run = 0
         self.tasks_claimed = 0
+
+    @property
+    def result(self) -> Optional[RunResult]:
+        if self.executor.result is not None:
+            return self.executor.result
+        return self._early_result
 
     def _resolve_task_context(self, request_id: str) -> Optional[TaskExecutionContext]:
         return self.dispatch_store.get_request_context(self.context.run_id, request_id)
@@ -3525,21 +3649,74 @@ class TaskBatchRunner:
         batch = self.batch_coordinator.open_batch(now=now_arg)
         return batch, False
 
+    def _can_settle_after_rejected_update(
+        self,
+        task_id: str,
+        *,
+        claim_token: str,
+        expected_epoch: Optional[int],
+        target_state: int,
+    ) -> bool:
+        """
+        Verify TaskSource state when `ack_task`/`nack_task` returns False before
+        marking a dispatch `source_settled`. Never mark settled while the exact same
+        `claim_token` still holds an active lease in TaskSource.
+        """
+        lease_state = self.task_source.get_task_lease_state(task_id)
+        if lease_state is None:
+            return True
+        cur_state, cur_token, cur_epoch = lease_state
+        if cur_state == 2 and claim_token and cur_token == claim_token:
+            log.warning(
+                "Refusing to mark dispatch settled for task_id=%s: active lease_token still valid "
+                "(source_epoch=%s expected_epoch=%s target_state=%s)",
+                task_id,
+                cur_epoch,
+                expected_epoch,
+                target_state,
+            )
+            return False
+        return True
+
     def _apply_completion_decision(self, decision: TreeCompletionDecision) -> None:
         if decision.action not in ("ack", "nack_dead"):
             return
         with self._track_lock:
-            task_epoch = self._task_epochs.get(decision.task_id)
+            local_epoch = self._task_epochs.get(decision.task_id)
             fail_key, local_explicit, local_batch_explicit = (
                 self._clear_local_tracking_locked(decision.task_id)
             )
-        if task_epoch is None:
-            task_epoch = self._active_batch_epoch
+        task_epoch = (
+            decision.batch_epoch
+            if decision.batch_epoch is not None
+            else (
+                local_epoch if local_epoch is not None else self._active_batch_epoch
+            )
+        )
         self._dispatch_failures.pop(fail_key, None)
         is_explicit = decision.explicit_updated or local_explicit
         is_batch_explicit = decision.batch_explicit_updated or local_batch_explicit
-        if not is_explicit:
-            if decision.action == "nack_dead":
+
+        should_mark_settled = False
+        if is_explicit:
+            lease_state = self.task_source.get_task_lease_state(decision.task_id)
+            if lease_state is None:
+                should_mark_settled = True
+            else:
+                cur_state, cur_token, cur_epoch = lease_state
+                still_holding_lease = (
+                    cur_state == 2
+                    and bool(decision.claim_token)
+                    and cur_token == decision.claim_token
+                    and (
+                        task_epoch is None
+                        or cur_epoch is None
+                        or cur_epoch == task_epoch
+                    )
+                )
+                should_mark_settled = not still_holding_lease
+        elif decision.action == "nack_dead":
+            ok = bool(
                 self.task_source.nack_task(
                     decision.task_id,
                     **self._ts_kwargs_with_epoch(
@@ -3550,7 +3727,17 @@ class TaskBatchRunner:
                         permanent=True,
                     ),
                 )
-            elif not (is_batch_explicit and isinstance(self.task_source, MysqlTaskSource)):
+            )
+            should_mark_settled = ok or self._can_settle_after_rejected_update(
+                decision.task_id,
+                claim_token=decision.claim_token,
+                expected_epoch=task_epoch,
+                target_state=-1,
+            )
+        elif is_batch_explicit and isinstance(self.task_source, MysqlTaskSource):
+            should_mark_settled = True
+        else:
+            ok = bool(
                 self.task_source.ack_task(
                     decision.task_id,
                     **self._ts_kwargs_with_epoch(
@@ -3559,7 +3746,14 @@ class TaskBatchRunner:
                         lease_token=decision.claim_token,
                     ),
                 )
-        if decision.dispatch_id:
+            )
+            should_mark_settled = ok or self._can_settle_after_rejected_update(
+                decision.task_id,
+                claim_token=decision.claim_token,
+                expected_epoch=task_epoch,
+                target_state=1,
+            )
+        if should_mark_settled and decision.dispatch_id:
             self.dispatch_store.mark_source_settled(decision.dispatch_id)
 
     def _on_child_enqueuing(self, parent_req_id: str, child_req_id: str) -> None:
@@ -3641,19 +3835,119 @@ class TaskBatchRunner:
         if decision.action != "none":
             self._apply_completion_decision(decision)
 
-    def _mark_explicit_task(self, task_id: str, *, dispatch_id: str = "") -> None:
+    def _mark_explicit_task(self, task_id: str, *, dispatch_id: str = "") -> bool:
         tid = str(task_id)
         with self._track_lock:
             canonical = self._task_id_aliases.get(tid, tid)
             if not dispatch_id:
                 self._explicitly_updated_tasks.add(tid)
                 self._explicitly_updated_tasks.add(canonical)
-        self.dispatch_store.mark_explicit_updated(
-            self.context.run_id,
-            canonical,
-            batch_explicit=False,
-            dispatch_id=dispatch_id,
+        return bool(
+            self.dispatch_store.mark_explicit_updated(
+                self.context.run_id,
+                canonical,
+                batch_explicit=False,
+                dispatch_id=dispatch_id,
+            )
         )
+
+    @contextmanager
+    def _explicit_dispatch_guard(self, dispatch_id: str):
+        with self._track_lock:
+            entry = self._explicit_dispatch_locks.get(dispatch_id)
+            if entry is None:
+                entry = [threading.Lock(), 0]
+                self._explicit_dispatch_locks[dispatch_id] = entry
+            entry[1] += 1
+            lk = entry[0]
+        try:
+            with lk:
+                yield
+        finally:
+            with self._track_lock:
+                entry[1] -= 1
+                if (
+                    entry[1] <= 0
+                    and self._explicit_dispatch_locks.get(dispatch_id) is entry
+                ):
+                    self._explicit_dispatch_locks.pop(dispatch_id, None)
+
+    def _on_task_state_event_staged(
+        self, task_id: str, dispatch_id: str, state: int
+    ) -> bool:
+        """
+        Synchronously mark a dispatch as explicitly managed BEFORE caller ACKs/finalizes
+        its request tree so automatic tree convergence never overrides a pending TaskStateEvent.
+        """
+        if dispatch_id:
+            with self._explicit_dispatch_guard(dispatch_id):
+                newly_marked = self._mark_explicit_task(
+                    task_id, dispatch_id=dispatch_id
+                )
+                with self._track_lock:
+                    self._explicit_staging_refs[dispatch_id] = (
+                        self._explicit_staging_refs.get(dispatch_id, 0) + 1
+                    )
+                    if (
+                        newly_marked
+                        and dispatch_id not in self._explicit_committed_dispatches
+                    ):
+                        self._explicit_newly_marked_dispatches.add(dispatch_id)
+        else:
+            newly_marked = self._mark_explicit_task(task_id, dispatch_id=dispatch_id)
+        if int(state) == 0:
+            try:
+                self._bump_requeue_epoch(task_id, dispatch_id=dispatch_id)
+            except Exception:
+                if dispatch_id:
+                    try:
+                        self._on_task_state_event_rollback(task_id, dispatch_id)
+                    except Exception as rb_exc:
+                        log.warning(
+                            "TaskBatchRunner explicit rollback after requeue_epoch error failed "
+                            "task_id=%s dispatch_id=%s: %s",
+                            task_id,
+                            dispatch_id,
+                            redact_exception(rb_exc),
+                        )
+                raise
+        return newly_marked
+
+    def _on_task_state_event_committed(self, task_id: str, dispatch_id: str) -> None:
+        if not dispatch_id:
+            return
+        with self._track_lock:
+            self._explicit_committed_dispatches.add(dispatch_id)
+            self._explicit_newly_marked_dispatches.discard(dispatch_id)
+            rem = self._explicit_staging_refs.get(dispatch_id, 0) - 1
+            if rem > 0:
+                self._explicit_staging_refs[dispatch_id] = rem
+            else:
+                self._explicit_staging_refs.pop(dispatch_id, None)
+
+    def _on_task_state_event_rollback(self, task_id: str, dispatch_id: str) -> None:
+        if not dispatch_id:
+            return
+        with self._explicit_dispatch_guard(dispatch_id):
+            should_clear = False
+            with self._track_lock:
+                rem = self._explicit_staging_refs.get(dispatch_id, 0) - 1
+                if rem > 0:
+                    self._explicit_staging_refs[dispatch_id] = rem
+                else:
+                    self._explicit_staging_refs.pop(dispatch_id, None)
+                    if (
+                        dispatch_id in self._explicit_newly_marked_dispatches
+                        and dispatch_id not in self._explicit_committed_dispatches
+                    ):
+                        self._explicit_newly_marked_dispatches.discard(dispatch_id)
+                        should_clear = True
+            if should_clear:
+                self.dispatch_store.clear_explicit_updated(
+                    self.context.run_id,
+                    dispatch_id,
+                    batch_explicit=False,
+                )
 
     def _mark_explicit_batch_task(self, task_id: str, *, dispatch_id: str = "") -> None:
         tid = str(task_id)
@@ -3683,17 +3977,6 @@ class TaskBatchRunner:
             self.context.run_id, batch_str, stable_key
         )
 
-    def _on_task_state_event_staged(
-        self, task_id: str, dispatch_id: str, state: int
-    ) -> None:
-        """
-        Synchronously mark a dispatch as explicitly managed BEFORE caller ACKs/finalizes
-        its request tree so automatic tree convergence never overrides a pending TaskStateEvent.
-        """
-        self._mark_explicit_task(task_id, dispatch_id=dispatch_id)
-        if int(state) == 0:
-            self._bump_requeue_epoch(task_id, dispatch_id=dispatch_id)
-
     def _handle_task_state_event(self, event: RuntimeEvent) -> None:
         """Built-in durable Event Outbox handler for `TaskStateEvent` transitions."""
         payload = event.payload or {}
@@ -3705,9 +3988,13 @@ class TaskBatchRunner:
         reason = str(payload.get("reason") or "")
         lease_token = str(payload.get("lease_token") or "")
         dispatch_id = str(payload.get("dispatch_id") or "")
+        raw_ev_epoch = payload.get("batch_epoch")
+        task_epoch: Optional[int] = (
+            int(raw_ev_epoch) if raw_ev_epoch not in (None, "") else None
+        )
         canonical_tid = tid
 
-        if (not lease_token or not dispatch_id) and event.request_id:
+        if (not lease_token or not dispatch_id or task_epoch is None) and event.request_id:
             ctx = self._resolve_task_context(event.request_id)
             if ctx is not None and (
                 ctx.task_id == tid
@@ -3716,6 +4003,8 @@ class TaskBatchRunner:
                 canonical_tid = ctx.task_id
                 lease_token = lease_token or ctx.lease_token
                 dispatch_id = dispatch_id or ctx.dispatch_id
+                if task_epoch is None and ctx.batch_epoch is not None:
+                    task_epoch = ctx.batch_epoch
 
         use_unguarded = False
         if not lease_token:
@@ -3730,8 +4019,13 @@ class TaskBatchRunner:
             self._mark_explicit_task(canonical_tid, dispatch_id=dispatch_id)
             if state == 0:
                 self._bump_requeue_epoch(canonical_tid, dispatch_id=dispatch_id)
+            if task_epoch is None:
+                disp_for_epoch = self.dispatch_store.get_dispatch(dispatch_id)
+                if disp_for_epoch is not None and disp_for_epoch.batch_epoch is not None:
+                    task_epoch = disp_for_epoch.batch_epoch
 
-        task_epoch = self._resolve_task_epoch(canonical_tid)
+        if task_epoch is None:
+            task_epoch = self._resolve_task_epoch(canonical_tid)
         if state == 1:
             ok = bool(
                 self.task_source.ack_task(
@@ -3901,6 +4195,31 @@ class TaskBatchRunner:
             invoke_pre_to_db=bool(items and buckets is None),
         )
 
+    def _record_task_nack_evidence(
+        self,
+        task_id: str,
+        *,
+        permanent: bool,
+        is_uncertainty_pause: bool = False,
+        run_id: Optional[str] = None,
+    ) -> None:
+        if permanent:
+            if is_uncertainty_pause:
+                self.context.record_uncertain(
+                    f"{run_id or self.context.run_id}:task:{task_id}"
+                )
+            else:
+                self.context.record_anonymous_dead(1)
+            return
+        # Even when runner computed permanent=False, TaskSource may have exhausted its
+        # own max_attempts / max_retries and permanently dead-lettered the task (-1).
+        try:
+            state_info = self.task_source.get_task_lease_state(task_id)
+        except Exception:
+            state_info = None
+        if state_info is not None and int(state_info[0]) == -1:
+            self.context.record_anonymous_dead(1)
+
     def _publish_dispatch(
         self,
         dispatch: TaskDispatchRecord,
@@ -3949,10 +4268,13 @@ class TaskBatchRunner:
             with self._track_lock:
                 pending_set = self._task_pending_reqs.setdefault(dispatch.task_id, set())
                 self._task_tokens[dispatch.task_id] = dispatch.claim_token
-                if self._active_batch_epoch is not None:
-                    self._task_epochs.setdefault(
-                        dispatch.task_id, self._active_batch_epoch
-                    )
+                disp_epoch = (
+                    dispatch.batch_epoch
+                    if dispatch.batch_epoch is not None
+                    else self._active_batch_epoch
+                )
+                if disp_epoch is not None:
+                    self._task_epochs[dispatch.task_id] = disp_epoch
                 self._task_failure_keys[dispatch.task_id] = fail_key
                 for ev in dispatch.request_events:
                     rid = str(ev["request_id"])
@@ -4066,7 +4388,23 @@ class TaskBatchRunner:
                     seen_eids.add(ev_obj.event_id)
                     merged_events.append(ev_obj)
             if merged_events:
-                self.context.stage_runtime_events(merged_events)
+                if dispatch.explicit_updated:
+                    for ev_obj in merged_events:
+                        if (
+                            ev_obj.event_type == "task_state"
+                            and int((ev_obj.payload or {}).get("state", 1)) == 0
+                            and str((ev_obj.payload or {}).get("dispatch_id") or "")
+                            == dispatch.dispatch_id
+                        ):
+                            self._bump_requeue_epoch(
+                                dispatch.task_id, dispatch_id=dispatch.dispatch_id
+                            )
+                self.context.stage_runtime_events(
+                    merged_events,
+                    pre_marked_dispatch_ids=(
+                        (dispatch.dispatch_id,) if dispatch.explicit_updated else ()
+                    ),
+                )
 
             # 5. Atomically mark PUBLISHED and converge if zero pending nodes remain
             decision = self.dispatch_store.mark_published(
@@ -4152,16 +4490,27 @@ class TaskBatchRunner:
             )
             if permanent:
                 self._dispatch_failures.pop(fail_key, None)
-            self.task_source.nack_task(
+            nacked = self.task_source.nack_task(
                 dispatch.task_id,
                 **self._ts_kwargs_with_epoch(
                     "nack_task",
-                    self._resolve_task_epoch(dispatch.task_id),
+                    (
+                        dispatch.batch_epoch
+                        if dispatch.batch_epoch is not None
+                        else self._resolve_task_epoch(dispatch.task_id)
+                    ),
                     lease_token=dispatch.claim_token,
                     error=redacted,
                     permanent=permanent,
                 ),
             )
+            if nacked is not False:
+                self._record_task_nack_evidence(
+                    dispatch.task_id,
+                    permanent=permanent,
+                    is_uncertainty_pause=is_uncertainty_pause,
+                    run_id=dispatch.run_id,
+                )
             return enqueued
 
     def _dispatch_task_record(
@@ -4182,7 +4531,7 @@ class TaskBatchRunner:
             target_names.extend(names)
 
         if not target_names:
-            self.task_source.nack_task(
+            nacked = self.task_source.nack_task(
                 record.task_id,
                 **self._ts_kwargs_with_epoch(
                     "nack_task",
@@ -4192,6 +4541,8 @@ class TaskBatchRunner:
                     permanent=True,
                 ),
             )
+            if nacked is not False:
+                self.context.record_anonymous_dead(1)
             return 0
 
         task_stable_key = record.stable_key or make_bounded_stable_key(
@@ -4228,6 +4579,9 @@ class TaskBatchRunner:
                 targets.append((pname, parser, shared_lock))
 
             now_ev_ts = float(self._clock())
+            requeue_epoch = self.dispatch_store.get_requeue_epoch(
+                self.context.run_id, batch_str, task_stable_key
+            )
             dispatch_id = compute_deterministic_dispatch_id(
                 self.context.run_id, batch_id, task_stable_key, record.lease_token
             )
@@ -4237,6 +4591,10 @@ class TaskBatchRunner:
                 lease_token=record.lease_token,
                 dispatch_id=dispatch_id,
                 user_task_id=user_id_str,
+                batch_id=batch_str,
+                batch_epoch=rec_epoch,
+                task_stable_key=task_stable_key,
+                requeue_epoch=requeue_epoch,
             )
             with task_execution_context(
                 run_id=self.context.run_id,
@@ -4244,6 +4602,10 @@ class TaskBatchRunner:
                 lease_token=record.lease_token,
                 dispatch_id=dispatch_id,
                 user_task_id=user_id_str,
+                batch_id=batch_str,
+                batch_epoch=rec_epoch,
+                task_stable_key=task_stable_key,
+                requeue_epoch=requeue_epoch,
             ):
                 for pname, parser, shared_lock in targets:
                     lock_ctx = shared_lock if shared_lock is not None else nullcontext()
@@ -4304,9 +4666,6 @@ class TaskBatchRunner:
             else:
                 item_events, has_custom_pipelines = [], False
 
-            requeue_epoch = self.dispatch_store.get_requeue_epoch(
-                self.context.run_id, batch_str, task_stable_key
-            )
             request_events: List[Dict[str, Any]] = []
             for logical_idx, (pname, req) in enumerate(spawned_requests):
                 explicit_id = getattr(req, "request_id", None)
@@ -4340,6 +4699,19 @@ class TaskBatchRunner:
                     }
                 )
 
+            has_seed_explicit_state = any(
+                ev.event_type == "task_state"
+                and (
+                    str((ev.payload or {}).get("dispatch_id") or "") == dispatch_id
+                    or str((ev.payload or {}).get("task_id") or "")
+                    in {
+                        record.task_id,
+                        *([user_id_str] if user_id_str is not None else []),
+                    }
+                )
+                for ev in spawned_events
+            )
+
             dispatch_rec = TaskDispatchRecord(
                 dispatch_id=dispatch_id,
                 run_id=self.context.run_id,
@@ -4351,9 +4723,12 @@ class TaskBatchRunner:
                 request_events=tuple(request_events),
                 item_events=tuple(item_events),
                 event_events=tuple(ev.to_dict() for ev in spawned_events),
+                explicit_updated=has_seed_explicit_state,
                 created_at=float(self._clock()),
                 updated_at=float(self._clock()),
                 user_task_id=user_id_str,
+                batch_epoch=rec_epoch,
+                requeue_epoch=requeue_epoch,
             )
             stage_status, stored = self.dispatch_store.stage_dispatch(dispatch_rec)
             if stage_status == "stale":
@@ -4385,7 +4760,7 @@ class TaskBatchRunner:
             )
             if permanent:
                 self._dispatch_failures.pop(task_stable_key, None)
-            self.task_source.nack_task(
+            nacked = self.task_source.nack_task(
                 record.task_id,
                 **self._ts_kwargs_with_epoch(
                     "nack_task",
@@ -4395,6 +4770,11 @@ class TaskBatchRunner:
                     permanent=permanent,
                 ),
             )
+            if nacked is not False:
+                self._record_task_nack_evidence(
+                    record.task_id,
+                    permanent=permanent,
+                )
             return 0
 
         return self._publish_dispatch(
@@ -4414,6 +4794,19 @@ class TaskBatchRunner:
         """
         recovered = 0
         for disp in self.dispatch_store.list_unsettled_dispatches(self.context.run_id):
+            if (
+                self._active_batch_epoch is not None
+                and disp.batch_epoch is not None
+            ):
+                if int(disp.batch_epoch) > int(self._active_batch_epoch):
+                    # Strictly newer batch epoch: never touch!
+                    continue
+                if int(disp.batch_epoch) < int(self._active_batch_epoch):
+                    # Strictly superseded older batch epoch: mark settled so it cannot
+                    # permanently deadlock newer batches.
+                    self.dispatch_store.mark_source_settled(disp.dispatch_id)
+                    recovered += 1
+                    continue
             action = (
                 "nack_dead"
                 if disp.status == TaskDispatchStatus.FAILED
@@ -4428,17 +4821,54 @@ class TaskBatchRunner:
                     error=disp.last_error,
                     explicit_updated=disp.explicit_updated,
                     batch_explicit_updated=disp.batch_explicit_updated,
+                    batch_epoch=disp.batch_epoch,
                 )
             )
             recovered += 1
 
         for disp in self.dispatch_store.list_active_dispatches(self.context.run_id):
+            if (
+                self._active_batch_epoch is not None
+                and disp.batch_epoch is not None
+            ):
+                if int(disp.batch_epoch) > int(self._active_batch_epoch):
+                    # Strictly newer batch epoch: never touch!
+                    continue
+                if int(disp.batch_epoch) < int(self._active_batch_epoch):
+                    # Strictly superseded older batch epoch: verify stale with source and abort
+                    # so obsolete leftovers cannot permanently deadlock newer batches.
+                    still_valid = bool(
+                        disp.claim_token
+                        and self.task_source.renew_task(
+                            disp.task_id,
+                            **self._ts_kwargs_with_epoch(
+                                "renew_task",
+                                disp.batch_epoch,
+                                lease_token=disp.claim_token,
+                                lease_seconds=self._task_lease_seconds,
+                            ),
+                        )
+                    )
+                    if not still_valid:
+                        self.dispatch_store.abort_dispatch(
+                            disp.dispatch_id,
+                            claim_token=disp.claim_token,
+                            reason="superseded by newer batch_epoch",
+                            abort_pending_nodes=True,
+                        )
+                        recovered += 1
+                    continue
             if disp.status in (TaskDispatchStatus.STAGED, TaskDispatchStatus.PUBLISHING):
+                disp_epoch = (
+                    disp.batch_epoch
+                    if disp.batch_epoch is not None
+                    else self._resolve_task_epoch(disp.task_id)
+                )
                 if disp.claim_token and not self.task_source.renew_task(
                     disp.task_id,
                     **self._ts_kwargs_with_epoch(
                         "renew_task",
-                        self._resolve_task_epoch(disp.task_id),
+                        disp_epoch,
                         lease_token=disp.claim_token,
                         lease_seconds=self._task_lease_seconds,
                     ),
@@ -4447,6 +4877,7 @@ class TaskBatchRunner:
                         disp.dispatch_id,
                         claim_token=disp.claim_token,
                         reason="task lease expired before unfinished dispatch recovery",
+                        abort_pending_nodes=False,
                     )
                     continue
                 self._publish_dispatch(disp, resumed=True)
@@ -4479,6 +4910,45 @@ class TaskBatchRunner:
                 self._on_request_finished(req_id, "succeeded")
                 resolved += 1
             elif q_state is None:
+                # P0: Never prune or dead-letter a child actively awaiting capacity in EventOutbox.
+                if self.context.is_deferred_child_pending(req_id):
+                    continue
+                # P1: Close TOCTOU where EventOutboxDispatcher enqueues req_id and marks the
+                # deferred event SUCCEEDED between our initial get_request_state(None) and
+                # is_deferred_child_pending(False) — re-check queue state before pruning.
+                q_state_recheck = q.get_request_state(req_id)
+                if q_state_recheck == QueueState.DEAD:
+                    self._on_request_finished(
+                        req_id, "dead", "Request expired and moved to dead-letter by reaper"
+                    )
+                    resolved += 1
+                    continue
+                if q_state_recheck == QueueState.UNCERTAIN:
+                    self._on_request_finished(
+                        req_id, "dead", "Request parked in sink commit uncertainty"
+                    )
+                    resolved += 1
+                    continue
+                if q_state_recheck == QueueState.SUCCEEDED:
+                    self._on_request_finished(req_id, "succeeded")
+                    resolved += 1
+                    continue
+                if q_state_recheck is not None:
+                    continue
+                # If a durable deferred_child publish event already dead-lettered in Outbox
+                # (e.g. crash before dead callback), propagate DEAD instead of pruning!
+                def_status_fn = getattr(
+                    self.context, "get_deferred_child_event_status", None
+                )
+                def_status = def_status_fn(req_id) if callable(def_status_fn) else None
+                if def_status in (EventStatus.PENDING, EventStatus.LEASED):
+                    continue
+                if def_status == EventStatus.DEAD:
+                    self._on_request_finished(
+                        req_id, "dead", "Deferred child publish event dead-lettered"
+                    )
+                    resolved += 1
+                    continue
                 parent_id = self.dispatch_store.get_node_parent(
                     self.context.run_id, req_id
                 )
@@ -4530,21 +5000,45 @@ class TaskBatchRunner:
                         break
                     if not disp.claim_token:
                         continue
+                    # B2: Never renew, abort, or settle a dispatch belonging to a NEWER batch epoch.
+                    # Strictly older superseded batch epochs are checked via their own batch_epoch
+                    # and cleaned up if no longer valid so they cannot permanently deadlock newer batches.
+                    is_superseded_epoch = False
+                    if (
+                        self._active_batch_epoch is not None
+                        and disp.batch_epoch is not None
+                    ):
+                        if int(disp.batch_epoch) > int(self._active_batch_epoch):
+                            continue
+                        if int(disp.batch_epoch) < int(self._active_batch_epoch):
+                            is_superseded_epoch = True
+                    disp_epoch = (
+                        disp.batch_epoch
+                        if disp.batch_epoch is not None
+                        else self._resolve_task_epoch(disp.task_id)
+                    )
                     ok = self.task_source.renew_task(
                         disp.task_id,
                         **self._ts_kwargs_with_epoch(
                             "renew_task",
-                            self._resolve_task_epoch(disp.task_id),
+                            disp_epoch,
                             lease_token=disp.claim_token,
                             lease_seconds=self._task_lease_seconds,
                         ),
                     )
                     if not ok:
                         if disp.status.is_active:
+                            # T1: Revoke publisher authority without aborting PENDING nodes
+                            # (except for strictly superseded older batch epochs).
                             aborted = self.dispatch_store.abort_dispatch(
                                 disp.dispatch_id,
                                 claim_token=disp.claim_token,
-                                reason="task lease lost during renewal",
+                                reason=(
+                                    "superseded by newer batch_epoch"
+                                    if is_superseded_epoch
+                                    else "task lease lost during renewal"
+                                ),
+                                abort_pending_nodes=is_superseded_epoch,
                             )
                             if aborted:
                                 log.warning(
@@ -4556,15 +5050,26 @@ class TaskBatchRunner:
                                     if self._task_tokens.get(disp.task_id) == disp.claim_token:
                                         self._clear_local_tracking_locked(disp.task_id)
                         elif not disp.source_settled:
-                            # Already terminal & lease gone; mark settled so it never wedges
-                            self.dispatch_store.mark_source_settled(disp.dispatch_id)
+                            if is_superseded_epoch or self._can_settle_after_rejected_update(
+                                disp.task_id,
+                                claim_token=disp.claim_token,
+                                expected_epoch=disp_epoch,
+                                target_state=(
+                                    -1
+                                    if disp.status == TaskDispatchStatus.FAILED
+                                    else 1
+                                ),
+                            ):
+                                self.dispatch_store.mark_source_settled(disp.dispatch_id)
             except Exception as exc:
                 log.warning("TaskLeaseRenewer transient error: %s", redact_exception(exc))
 
     def _task_source_reaper_loop(self) -> None:
         while not self._bg_stop_event.wait(self._task_reap_interval_seconds):
             try:
-                self.task_source.reap_expired_tasks()
+                _, reaped_dead = self.task_source.reap_expired_tasks()
+                if int(reaped_dead or 0) > 0:
+                    self.context.record_anonymous_dead(int(reaped_dead))
                 if self.dispatch_store.count_unsettled_dispatches(self.context.run_id) > 0:
                     self.recover_unfinished_dispatches()
                 if self._dispatch_retention_seconds is not None:
@@ -4597,6 +5102,9 @@ class TaskBatchRunner:
         with self._track_lock:
             self._explicitly_updated_tasks.clear()
             self._explicitly_batch_updated_tasks.clear()
+            self._explicit_staging_refs.clear()
+            self._explicit_newly_marked_dispatches.clear()
+            self._explicit_committed_dispatches.clear()
             self._task_id_aliases.clear()
             self._task_failure_keys.clear()
             self._task_epochs.clear()
@@ -4646,14 +5154,28 @@ class TaskBatchRunner:
                 )
 
             if attempted_claim and not claimed:
+                has_deferred = self.context.has_pending_deferred_children()
+                if has_deferred:
+                    self.context.wake_event_outbox()
                 stats_after = self.context.queue.stats()
-                if stats_after.active == 0 and self._workers_all_idle():
-                    self._reconcile_orphaned_tracked_requests()
-                active_dispatches = self.dispatch_store.count_active_dispatches(
-                    self.context.run_id
-                )
                 if (
                     stats_after.active == 0
+                    and not has_deferred
+                    and self._workers_all_idle()
+                ):
+                    self._reconcile_orphaned_tracked_requests()
+                try:
+                    active_dispatches = self.dispatch_store.count_active_dispatches(
+                        self.context.run_id, batch_epoch=batch_epoch
+                    )
+                except TypeError:
+                    active_dispatches = self.dispatch_store.count_active_dispatches(
+                        self.context.run_id
+                    )
+                if (
+                    stats_after.active == 0
+                    and not has_deferred
+                    and not self.context.has_pending_deferred_children()
                     and active_dispatches == 0
                     and self._workers_all_idle()
                 ):
@@ -4661,7 +5183,9 @@ class TaskBatchRunner:
                         **self._ts_kwargs_with_epoch("task_counts", batch_epoch)
                     )
                     if int(tc_check.get("doing", 0)) > 0:
-                        self.task_source.reap_expired_tasks()
+                        _, reaped_dead = self.task_source.reap_expired_tasks()
+                        if int(reaped_dead or 0) > 0:
+                            self.context.record_anonymous_dead(int(reaped_dead))
                         tc_check = self.task_source.task_counts(
                             **self._ts_kwargs_with_epoch("task_counts", batch_epoch)
                         )
@@ -4680,11 +5204,18 @@ class TaskBatchRunner:
             tc = self.task_source.task_counts(
                 **self._ts_kwargs_with_epoch("task_counts", batch_epoch)
             )
+            close_kwargs: Dict[str, Any] = {
+                "total_count": tc.get("total", 0),
+                "done_count": tc.get("done", 0),
+                "fail_count": tc.get("failed", 0),
+            }
+            if batch_epoch is not None and _supports_kwarg(
+                self.batch_coordinator.close_batch, "expected_batch_epoch"
+            ):
+                close_kwargs["expected_batch_epoch"] = batch_epoch
             closed = self.batch_coordinator.close_batch(
                 batch.batch_id,
-                total_count=tc.get("total", 0),
-                done_count=tc.get("done", 0),
-                fail_count=tc.get("failed", 0),
+                **close_kwargs,
             )
             if closed:
                 self.completed_batches.append(
@@ -4723,6 +5254,14 @@ class TaskBatchRunner:
             if self.batch_coordinator is not None:
                 initial_batch, initial_reset_done = self._open_batch_atomic()
                 if initial_batch is None and not self.config.keep_alive:
+                    self._early_result = RunResult(
+                        execution_status=(
+                            "stopped" if self._user_stop_requested else "succeeded"
+                        ),
+                        delivery_status=(
+                            "incomplete" if self._user_stop_requested else "complete"
+                        ),
+                    )
                     self._close_seed_parsers()
                     self._close_owned_dispatch_store()
                     self.context.close()
@@ -4735,13 +5274,26 @@ class TaskBatchRunner:
             # parser executes so `run_state` and `_v2_batch_date` are both initialized.
             self.executor.ensure_parsers_started()
             self._invoke_add_task_hooks(include_shared=False, include_non_shared=True)
-        except BaseException:
-            self._close_seed_parsers()
-            self._close_owned_dispatch_store()
-            self.executor._finalize_run_resources()
+        except BaseException as exc:
+            with self.executor._state_lock:
+                if isinstance(exc, Exception):
+                    if self.executor.error is None:
+                        self.executor.error = exc
+                    self.executor._execution_status = "failed"
+                else:
+                    self.executor._stop_requested = True
+                    self.executor._execution_status = "stopped"
+            try:
+                self._close_seed_parsers()
+            finally:
+                try:
+                    self.executor._finalize_run_resources()
+                finally:
+                    self._close_owned_dispatch_store()
             raise
 
         handle = None
+        runner_failed = False
         try:
             handle = self.executor.start_run(seed=False)
             # Wait briefly until executor workers are up (or failed during start_callback)
@@ -4800,33 +5352,72 @@ class TaskBatchRunner:
                     )
                     if next_at is not None and not self.config.keep_alive:
                         break
+        except BaseException as exc:
+            runner_failed = True
+            with self.executor._state_lock:
+                if isinstance(exc, Exception):
+                    if self.executor.error is None:
+                        self.executor.error = exc
+                    if handle is None:
+                        self.executor._execution_status = "failed"
+                else:
+                    self.executor._stop_requested = True
+                    if handle is None:
+                        self.executor._execution_status = "stopped"
+            raise
         finally:
             self._stop_event.set()
-            # P1-5: Close seed parsers BEFORE executor stops/runs RunParser.finish(run_state)
-            # so seed parser close() still sees live run_state while no further dispatches occur.
-            self._close_seed_parsers()
-            # Keep _task_renewer_thread alive while executor gracefully drains in-flight requests!
-            if handle is not None:
-                self.executor.stop(graceful=True)
-                handle.join(timeout=max(5.0, self.config.grace_period_seconds + 2.0))
-            else:
-                self.executor._finalize_run_resources()
-            self._bg_stop_event.set()
-            for t in (self._task_renewer_thread, self._task_reaper_thread):
-                if t is not None and t.is_alive():
-                    t.join(timeout=2.0)
-            if handle is None or not handle.is_alive():
-                self._close_owned_dispatch_store()
-            else:
-                log.error(
-                    "TaskBatchRunner shutdown grace period expired with live executor thread; "
-                    "deferring dispatch_store.close() until executor finalization completes"
-                )
-                self.executor.add_finalized_callback(self._close_owned_dispatch_store)
+            try:
+                # P1-5: Close seed parsers BEFORE executor stops/runs RunParser.finish(run_state)
+                # so seed parser close() still sees live run_state while no further dispatches occur.
+                self._close_seed_parsers()
+                # Keep _task_renewer_thread alive while executor gracefully drains in-flight requests!
+                if handle is not None:
+                    join_timeout = max(5.0, self.config.grace_period_seconds + 2.0)
+                    if (
+                        not self._user_stop_requested
+                        and not runner_failed
+                        and self.executor.error is None
+                    ):
+                        # C1: Signal normal input exhaustion rather than cancellation so
+                        # clean TaskBatchRunner completion produces `succeeded`/`complete`.
+                        self.executor.finish_input()
+                        handle.join(timeout=join_timeout)
+                        if handle.is_alive():
+                            self.executor.stop(graceful=True)
+                            handle.join(timeout=max(2.0, self.config.grace_period_seconds))
+                    else:
+                        self.executor.stop(graceful=True)
+                        handle.join(timeout=join_timeout)
+                else:
+                    self.executor._finalize_run_resources()
+            finally:
+                if handle is not None and handle.is_alive():
+                    try:
+                        self.executor.stop(graceful=True)
+                    except Exception:
+                        pass
+                self._bg_stop_event.set()
+                try:
+                    for t in (self._task_renewer_thread, self._task_reaper_thread):
+                        if t is not None and t.is_alive():
+                            t.join(timeout=2.0)
+                finally:
+                    if handle is None or not handle.is_alive():
+                        self._close_owned_dispatch_store()
+                    else:
+                        log.error(
+                            "TaskBatchRunner shutdown grace period expired with live executor thread; "
+                            "deferring dispatch_store.close() until executor finalization completes"
+                        )
+                        self.executor.add_finalized_callback(
+                            self._close_owned_dispatch_store
+                        )
 
         if self.executor.error is not None:
             raise self.executor.error
 
     def stop(self, *, graceful: bool = True) -> None:
+        self._user_stop_requested = True
         self._stop_event.set()
         self.executor.stop(graceful=graceful)

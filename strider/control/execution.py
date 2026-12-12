@@ -146,6 +146,20 @@ class ExecutionBackend(ABC):
     def supports_remote_termination(self) -> bool:
         """True iff this backend can probe & terminate runs originally started on another host."""
 
+    def prepare_execution_ref(
+        self,
+        *,
+        run_id: str,
+        owner_epoch: int,
+        host_id: Optional[str] = None,
+    ) -> Optional[str]:
+        """
+        Return the deterministic remote `execution_ref` BEFORE `spawn()` is invoked so
+        the Supervisor can durably persist launch intent (`ActivationStage.SPAWNED`) and
+        prevent duplicate remote job creation if the supervisor crashes mid-spawn.
+        """
+        return None
+
     @abstractmethod
     def spawn(
         self,
@@ -709,6 +723,32 @@ class DockerExecutionBackend(ExecutionBackend):
     def supports_remote_termination(self) -> bool:
         return True
 
+    def _explicit_container_name(self) -> Optional[str]:
+        args = self.extra_run_args
+        for idx, tok in enumerate(args):
+            if tok == "--name" and idx + 1 < len(args):
+                return str(args[idx + 1]).strip() or None
+            if tok.startswith("--name="):
+                return tok.split("=", 1)[1].strip() or None
+        return None
+
+    def _deterministic_container_name(self, run_id: str, owner_epoch: int) -> str:
+        explicit = self._explicit_container_name()
+        if explicit:
+            return explicit
+        return _sanitize_k8s_job_name("strider-run-", run_id, owner_epoch)
+
+    def prepare_execution_ref(
+        self,
+        *,
+        run_id: str,
+        owner_epoch: int,
+        host_id: Optional[str] = None,
+    ) -> Optional[str]:
+        if self._explicit_container_name() is not None:
+            return None
+        return f"docker:{self._deterministic_container_name(run_id, owner_epoch)}"
+
     @staticmethod
     def _container_id_from_ref(ref: Optional[str]) -> Optional[str]:
         if not ref:
@@ -732,11 +772,17 @@ class DockerExecutionBackend(ExecutionBackend):
             self.docker_bin,
             "run",
             "--detach",
-            "--label",
-            f"strider.run_id={run_id}",
-            "--label",
-            f"strider.owner_epoch={owner_epoch}",
         ]
+        if self._explicit_container_name() is None:
+            cmd.extend(["--name", self._deterministic_container_name(run_id, owner_epoch)])
+        cmd.extend(
+            [
+                "--label",
+                f"strider.run_id={run_id}",
+                "--label",
+                f"strider.owner_epoch={owner_epoch}",
+            ]
+        )
         for k, v in _filter_container_env(env).items():
             cmd.extend(["-e", f"{k}={v}"])
         cmd.extend(self.extra_run_args)
@@ -981,6 +1027,16 @@ class KubernetesJobExecutionBackend(ExecutionBackend):
     @property
     def supports_remote_termination(self) -> bool:
         return True
+
+    def prepare_execution_ref(
+        self,
+        *,
+        run_id: str,
+        owner_epoch: int,
+        host_id: Optional[str] = None,
+    ) -> Optional[str]:
+        job_name = _sanitize_k8s_job_name(self.job_name_prefix, run_id, owner_epoch)
+        return f"k8s:{self.namespace}/{job_name}"
 
     def _parse_ref(self, ref: Optional[str]) -> Tuple[str, Optional[str]]:
         if not ref:
@@ -1469,6 +1525,17 @@ class HostAgentExecutionBackend(ExecutionBackend):
     def supports_remote_termination(self) -> bool:
         return True
 
+    def prepare_execution_ref(
+        self,
+        *,
+        run_id: str,
+        owner_epoch: int,
+        host_id: Optional[str] = None,
+    ) -> Optional[str]:
+        if not self._resolve_base_url(host_id):
+            return None
+        return f"agent:{run_id}:{int(owner_epoch)}"
+
     def _resolve_base_url(self, host_id: Optional[str]) -> Optional[str]:
         if self._host_resolver is not None:
             resolved = self._host_resolver(host_id)
@@ -1524,6 +1591,14 @@ class HostAgentExecutionBackend(ExecutionBackend):
             raise RuntimeError(
                 f"No HostAgent endpoint URL resolved for host_id={host_id!r}"
             )
+        planned_ref = (
+            self.prepare_execution_ref(
+                run_id=run_id,
+                owner_epoch=owner_epoch,
+                host_id=host_id,
+            )
+            or f"agent:{run_id}:{int(owner_epoch)}"
+        )
         status_code, data = self._signed_request(
             base_url,
             "POST",
@@ -1532,6 +1607,7 @@ class HostAgentExecutionBackend(ExecutionBackend):
                 "run_id": run_id,
                 "target": target,
                 "owner_epoch": owner_epoch,
+                "execution_ref": planned_ref,
                 "activation_token": activation_token,
                 "bootstrap": bootstrap_envelope,
                 "env": env,
@@ -1542,7 +1618,7 @@ class HostAgentExecutionBackend(ExecutionBackend):
             raise RuntimeError(
                 f"HostAgent spawn failed (HTTP {status_code}): {data.get('error') or data}"
             )
-        ref = str(data.get("execution_ref") or f"agent:{run_id}:{owner_epoch}")
+        ref = str(data.get("execution_ref") or planned_ref)
         raw_pid = data.get("pid")
         pid = int(raw_pid) if raw_pid is not None else None
         raw_bt = data.get("process_birth_time")

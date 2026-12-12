@@ -413,17 +413,38 @@ class FakeMysqlCursor:
                         affected += 1
                 return affected
             is_close = "`is_done` = 1" in sql
+            idx = 0
+            tot, done, fail, bid = params[0], params[1], params[2], params[3]
+            idx = 4
+            bname = None
             if "`batch_name` = %s" in sql:
-                tot, done, fail, bid, bname = params
-            else:
-                tot, done, fail, bid = params
-                bname = None
+                bname = params[idx]
+                idx += 1
+            expected_epoch = None
+            if "COALESCE(`batch_epoch`, 0) = %s" in sql:
+                expected_epoch = params[idx]
+                idx += 2  # expected_batch_epoch, batch_id
+            expected_stage = None
+            if "`opening_stage` = %s" in sql:
+                expected_stage = params[idx]
+                idx += 1
             affected = 0
             for r in self.db.batch_rows:
+                row_epoch = int(r.get("batch_epoch") or 0)
+                epoch_ok = expected_epoch is None or (
+                    row_epoch == int(expected_epoch)
+                    or (row_epoch == 0 and r["id"] == int(expected_epoch))
+                )
+                row_stage = r.get("opening_stage")
+                stage_ok = expected_stage is None or (
+                    row_stage is None or row_stage == expected_stage
+                )
                 if (
                     r["id"] == bid
                     and (bname is None or r["batch_name"] == bname)
                     and (not r["is_done"] or "`is_done` = 0" not in sql)
+                    and epoch_ok
+                    and stage_ok
                 ):
                     r["total_count"] = tot
                     r["done_count"] = done

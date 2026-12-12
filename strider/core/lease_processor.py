@@ -26,6 +26,7 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 import warnings
 
 from strider.core.events import (
+    DEFERRED_CHILD_PUBLISH_HANDLER,
     RuntimeEvent,
     bind_runtime_event_with_task_context,
 )
@@ -44,6 +45,10 @@ from strider.core.serialization import (
     safe_dumps,
     safe_loads,
     serialize_request_v2,
+)
+from strider.core.task_dispatch import (
+    TaskDispatchDuplicateConflictError,
+    compute_scoped_filtered_child_request_id,
 )
 from strider.network.downloader.errors import InvalidRequestError
 from strider.network.item import Item
@@ -90,6 +95,7 @@ _NON_RETRYABLE_ERRORS = (
     SerializationError,
     DeserializationError,
     TaskResultConflictError,
+    TaskDispatchDuplicateConflictError,
     RunIdMismatchError,
     MigrationError,
     QueueResetConflictError,
@@ -130,6 +136,7 @@ class ChildPublishStatus(str, Enum):
     ALREADY_EXISTS = "already_exists"
     STALE = "stale"
     SELF_SKIPPED = "self_skipped"
+    DEFERRED = "deferred"
 
 
 @dataclass
@@ -540,7 +547,19 @@ class TaskResultManager:
                     if cfg.enable_request_filter and bool(
                         getattr(child, "filter_repeat", True)
                     ):
-                        child_id = f"fp_{child.compute_fingerprint()}"
+                        fp = child.compute_fingerprint()
+                        if task_ctx is not None:
+                            child_id = compute_scoped_filtered_child_request_id(
+                                self.context.run_id,
+                                getattr(task_ctx, "batch_id", ""),
+                                getattr(task_ctx, "task_stable_key", "")
+                                or getattr(task_ctx, "task_id", ""),
+                                int(getattr(task_ctx, "requeue_epoch", 0) or 0),
+                                fp,
+                                batch_epoch=getattr(task_ctx, "batch_epoch", None),
+                            )
+                        else:
+                            child_id = f"fp_{fp}"
                     else:
                         child_id = compute_deterministic_child_request_id(
                             self.context.run_id,
@@ -836,7 +855,7 @@ class ChildRequestPublisher:
         elif q_state == QueueState.UNCERTAIN:
             self.context.notify_task_finished(
                 child_id,
-                "dead",
+                "uncertain",
                 "Request parked in sink commit uncertainty",
             )
         elif q_state == QueueState.SUCCEEDED:
@@ -853,11 +872,12 @@ class ChildRequestPublisher:
         enqueued_children: Optional[Set[str]] = None,
         use_non_atomic_fallback: bool = False,
         compensation_mode: bool = False,
+        defer_on_full: bool = False,
     ) -> ChildPublishStatus:
         queue = self.context.queue
         if child_id == lease.request_id:
-            if enqueued_children is not None:
-                enqueued_children.add(child_id)
+            # Never pollute enqueued_children with parent's own ID (would consume max_children_per_task quota).
+            self.context.record_enqueue(inserted=False)
             return ChildPublishStatus.SELF_SKIPPED
 
         if enqueued_children is not None and child_id in enqueued_children:
@@ -924,6 +944,15 @@ class ChildRequestPublisher:
                     priority=priority,
                     max_retries=max_retries,
                 )
+        except QueueFullError:
+            if defer_on_full:
+                # R1: Keep TaskDispatchStore child node PENDING so parent ACK never
+                # settles the task prematurely; caller will durably stage deferred publish
+                # in EventOutbox before releasing the parent slot.
+                return ChildPublishStatus.DEFERRED
+            if self.child_confirmed_absent_from_queue(queue, child_id):
+                self.context.notify_child_enqueue_aborted(lease.request_id, child_id)
+            raise
         except _DETERMINISTIC_CHILD_REJECT_ERRORS:
             if self.child_confirmed_absent_from_queue(queue, child_id):
                 self.context.notify_child_enqueue_aborted(lease.request_id, child_id)
@@ -942,6 +971,7 @@ class ChildRequestPublisher:
 
         if enqueued_children is not None:
             enqueued_children.add(child_id)
+        self.context.record_enqueue(inserted=(enqueue_status == 1))
         self.context.notify_child_enqueued(lease.request_id, child_id)
         if enqueue_status != 1:
             self.sync_existing_child_terminal_state(queue, child_id)
@@ -980,45 +1010,115 @@ class CommitCoordinator:
             and cfg.require_atomic_child_enqueue is False
             and not queue.capabilities.coordinated_child_enqueue
         )
+        has_dispatcher_fn = getattr(self.context, "has_active_event_dispatcher", None)
+        can_defer_children = bool(
+            callable(getattr(self.context, "stage_deferred_children", None))
+            and callable(has_dispatcher_fn)
+            and has_dispatcher_fn()
+        )
+        deferred_children: List[Dict[str, Any]] = []
+        deferred_child_ids: Set[str] = set()
+        raw_max_children = getattr(
+            getattr(queue, "governance", None), "max_children_per_task", None
+        )
+        max_children_limit = (
+            int(raw_max_children)
+            if raw_max_children is not None and int(raw_max_children) > 0
+            else 0
+        )
+
+        def _abort_unstaged_deferred_if_lease_valid() -> None:
+            # P0: Never delete shared TaskDispatchStore nodes once this lease is stale or
+            # unverified — a newer lease owner may have already staged the same deferred child.
+            if not deferred_children or lease.is_stale:
+                return
+            if queue.capabilities.fencing:
+                try:
+                    if not queue.verify_lease(lease.request_id, lease.lease_token):
+                        lease.is_stale = True
+                        return
+                except Exception:
+                    return
+            for item in deferred_children:
+                cid = str(item["child_id"])
+                if self.context.is_deferred_child_pending(cid):
+                    continue
+                if self.child_publisher.child_confirmed_absent_from_queue(queue, cid):
+                    self.context.notify_child_enqueue_aborted(lease.request_id, cid)
+
+        initial_enqueued_children = frozenset(prepared.enqueued_children)
+        seen_in_commit: Set[str] = set()
         for child_entry in prepared.child_entries:
             if lease.is_stale:
                 self.context.record_stale()
                 return CommitOutcome(status="stale")
-            pub_status = self.child_publisher.publish_child(
-                lease,
-                child_entry["child_id"],
-                child_entry["payload_json"],
-                priority=int(child_entry.get("priority", 300)),
-                max_retries=cfg.retry.max_retries,
-                enqueued_children=prepared.enqueued_children,
-                use_non_atomic_fallback=use_non_atomic_child_fallback,
-                compensation_mode=False,
-            )
+            cid = str(child_entry["child_id"])
+            if cid in seen_in_commit:
+                if cid not in initial_enqueued_children:
+                    self.context.record_enqueue(inserted=False)
+                continue
+            seen_in_commit.add(cid)
+            if (
+                max_children_limit > 0
+                and cid != lease.request_id
+                and cid not in prepared.enqueued_children
+                and cid not in deferred_child_ids
+                and len(prepared.enqueued_children | deferred_child_ids)
+                >= max_children_limit
+            ):
+                _abort_unstaged_deferred_if_lease_valid()
+                raise QueueLimitError(
+                    f"Parent task {lease.request_id!r} exceeded "
+                    f"max_children_per_task={max_children_limit}"
+                )
+            try:
+                pub_status = self.child_publisher.publish_child(
+                    lease,
+                    cid,
+                    child_entry["payload_json"],
+                    priority=int(child_entry.get("priority", 300)),
+                    max_retries=cfg.retry.max_retries,
+                    enqueued_children=prepared.enqueued_children,
+                    use_non_atomic_fallback=use_non_atomic_child_fallback,
+                    compensation_mode=False,
+                    defer_on_full=can_defer_children,
+                )
+            except Exception:
+                _abort_unstaged_deferred_if_lease_valid()
+                raise
             if pub_status == ChildPublishStatus.STALE:
                 self.context.record_stale()
                 return CommitOutcome(status="stale")
+            if pub_status == ChildPublishStatus.DEFERRED:
+                deferred_children.append(child_entry)
+                deferred_child_ids.add(cid)
 
         if lease.is_stale:
             self.context.record_stale()
             return CommitOutcome(status="stale")
 
-        committed = self._commit_items(
-            [],
-            request_id=lease.request_id,
-            lease_token=lease.lease_token,
-            committed_pipelines=prepared.committed_pipelines,
-            lease=lease,
-            buckets=prepared.buckets,
-            result_digest=prepared.result_digest,
-            invoke_pre_to_db=False,
-        )
+        try:
+            committed = self._commit_items(
+                [],
+                request_id=lease.request_id,
+                lease_token=lease.lease_token,
+                committed_pipelines=prepared.committed_pipelines,
+                lease=lease,
+                buckets=prepared.buckets,
+                result_digest=prepared.result_digest,
+                invoke_pre_to_db=False,
+            )
+        except Exception:
+            _abort_unstaged_deferred_if_lease_valid()
+            raise
         if lease.is_stale:
             self.context.record_stale()
             return CommitOutcome(status="stale")
         if not committed:
+            _abort_unstaged_deferred_if_lease_valid()
             raise RuntimeError("Pipeline commit returned False")
 
-        if prepared.bound_events:
+        if prepared.bound_events or deferred_children:
             if lease.is_stale or (
                 queue.capabilities.fencing
                 and not queue.verify_lease(lease.request_id, lease.lease_token)
@@ -1026,13 +1126,53 @@ class CommitCoordinator:
                 lease.is_stale = True
                 self.context.record_stale()
                 return CommitOutcome(status="stale")
-            self.context.stage_runtime_events(prepared.bound_events)
+            if prepared.bound_events:
+                try:
+                    self.context.stage_runtime_events(prepared.bound_events)
+                except Exception:
+                    _abort_unstaged_deferred_if_lease_valid()
+                    raise
+            if deferred_children:
+                deferred_events = []
+                for entry in deferred_children:
+                    c_id = str(entry["child_id"])
+                    idem_key = f"{self.context.run_id}:deferred_child:{c_id}"
+                    ev_id = (
+                        f"ev_def_{hashlib.sha256(idem_key.encode('utf-8')).hexdigest()[:24]}"
+                    )
+                    deferred_events.append(
+                        RuntimeEvent(
+                            event_id=ev_id,
+                            event_type="deferred_child",
+                            handler_name=DEFERRED_CHILD_PUBLISH_HANDLER,
+                            payload={
+                                "parent_request_id": lease.request_id,
+                                "child_id": c_id,
+                                "payload_json": str(entry["payload_json"]),
+                                "priority": int(entry.get("priority", 300)),
+                                "max_retries": int(cfg.retry.max_retries),
+                            },
+                            idempotency_key=idem_key,
+                            max_attempts=max(3, int(cfg.retry.max_retries) + 1),
+                            run_id=self.context.run_id,
+                            request_id=lease.request_id,
+                            parser_name=task.parser_name,
+                        )
+                    )
+                try:
+                    self.context.stage_deferred_children(deferred_events)
+                except Exception:
+                    _abort_unstaged_deferred_if_lease_valid()
+                    raise
 
         acked = queue.ack(lease.request_id, lease.lease_token)
         if not acked:
             lease.is_stale = True
             self.context.record_stale()
             return CommitOutcome(status="stale")
+        wake_fn = getattr(self.context, "wake_event_outbox", None)
+        if callable(wake_fn):
+            wake_fn()
 
         for cb in prepared.callbacks:
             cb_name = getattr(cb, "__name__", type(cb).__name__)
@@ -1205,10 +1345,10 @@ class LeaseFailureHandler:
                     if delay > 0:
                         self._stop_event.wait(timeout=delay)
         if parked:
-            self.context.record_uncertain()
+            self.context.record_uncertain(request_id=lease.request_id)
             self.context.notify_task_finished(
                 lease.request_id,
-                "dead",
+                "uncertain",
                 f"sink_commit_uncertainty: {redacted_u}",
             )
         elif park_error is not None:
@@ -1221,7 +1361,7 @@ class LeaseFailureHandler:
                 u_record.to_dict(),
                 redact_exception(park_error),
             )
-            self.context.record_uncertain()
+            self.context.record_uncertain(request_id=lease.request_id)
         else:
             self.context.record_stale()
 

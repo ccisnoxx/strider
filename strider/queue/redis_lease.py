@@ -100,10 +100,12 @@ local delayed_key = KEYS[3]
 local dead_key = KEYS[4]
 local completed_key = KEYS[5]
 local uncertain_key = KEYS[6]
+local staged_key = KEYS[7]
 
 local req_id = ARGV[1]
 local dead_ttl = tonumber(ARGV[2]) or 0
 local comp_ttl = tonumber(ARGV[3]) or 0
+local include_staged = ARGV[4] == '1'
 
 if redis.call('ZSCORE', processing_key, req_id) then
     return 'leased'
@@ -137,6 +139,16 @@ if comp_ttl > 0 then
             return 'succeeded'
         end
         redis.call('ZREM', completed_key, req_id)
+    end
+end
+if include_staged and staged_key and staged_key ~= '' then
+    local staged_raw = redis.call('HGET', staged_key, req_id)
+    if staged_raw then
+        local ok, obj = pcall(cjson.decode, staged_raw)
+        if ok and type(obj) == 'table' and obj.publish_epoch ~= nil then
+            return 'staged:' .. tostring(obj.publish_epoch)
+        end
+        return 'staged:0'
     end
 end
 return ''
@@ -272,6 +284,10 @@ end
 
 if max_q > 0 then
     local active = redis.call('ZCARD', ready_key) + redis.call('ZCARD', delayed_key) + redis.call('ZCARD', processing_key)
+    local staged_key = KEYS[14] or ''
+    if staged_key ~= '' then
+        active = active + (tonumber(redis.call('HLEN', staged_key)) or 0)
+    end
     if active >= max_q then
         return -1
     end
@@ -298,6 +314,454 @@ return 1
 """
 
 
+# Two-phase staged publish Lua scripts (single hash-tag `{queue_id}` slot)
+# KEYS: [1] ready, [2] delayed, [3] payload, [4] processing, [5] completed, [6] staged
+# ARGV: [1] request_id, [2] payload_json, [3] priority, [4] delay_seconds, [5] max_retries,
+#       [6] max_queue_size, [7] tombstone_ttl, [8] publish_epoch
+_REDIS_STAGE_ENQUEUE_LUA = """
+if redis.replicate_commands then
+    pcall(redis.replicate_commands)
+end
+local ready_key = KEYS[1]
+local delayed_key = KEYS[2]
+local payload_key = KEYS[3]
+local processing_key = KEYS[4]
+local completed_key = KEYS[5]
+local staged_key = KEYS[6]
+
+local request_id = ARGV[1]
+local payload_json = ARGV[2]
+local priority = tonumber(ARGV[3]) or 300
+local delay_seconds = tonumber(ARGV[4]) or 0
+local max_retries = tonumber(ARGV[5]) or 3
+local max_queue_size = tonumber(ARGV[6]) or 0
+local tombstone_ttl = tonumber(ARGV[7]) or 0
+local publish_epoch = tonumber(ARGV[8]) or 0
+
+local t = redis.call("TIME")
+local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
+
+if redis.call("HEXISTS", payload_key, request_id) == 1 then
+    return 0
+end
+if tombstone_ttl > 0 and completed_key and completed_key ~= "" then
+    local completed_at = redis.call("ZSCORE", completed_key, request_id)
+    if completed_at then
+        if (now - tonumber(completed_at)) < tombstone_ttl then
+            return 0
+        end
+        redis.call("ZREM", completed_key, request_id)
+    end
+end
+
+local existing_raw = redis.call("HGET", staged_key, request_id)
+if existing_raw then
+    local existing_obj = cjson.decode(existing_raw)
+    local existing_ep = tonumber(existing_obj.publish_epoch or 0) or 0
+    if existing_ep >= publish_epoch then
+        return 0
+    end
+elseif max_queue_size > 0 then
+    local active = tonumber(redis.call("ZCARD", ready_key))
+        + tonumber(redis.call("ZCARD", delayed_key))
+        + tonumber(redis.call("ZCARD", processing_key))
+        + tonumber(redis.call("HLEN", staged_key))
+    if active >= max_queue_size then
+        return -1
+    end
+end
+
+local staged_obj = {
+    payload = payload_json,
+    priority = priority,
+    delay_seconds = delay_seconds,
+    available_at = now + delay_seconds,
+    max_retries = max_retries,
+    publish_epoch = publish_epoch,
+    staged_at = now
+}
+redis.call("HSET", staged_key, request_id, cjson.encode(staged_obj))
+local staged_ts_key = KEYS[7] or ""
+if staged_ts_key ~= "" then
+    redis.call("ZADD", staged_ts_key, now, request_id)
+end
+return 1
+"""
+
+# KEYS: [1] ready, [2] delayed, [3] payload, [4] meta, [5] processing, [6] completed,
+#       [7] dead, [8] staged, [9] lease, [10] parent_children
+# ARGV: [1] request_id, [2] publish_epoch, [3] max_queue_size, [4] tombstone_ttl,
+#       [5] parent_request_id, [6] parent_lease_token, [7] max_children, [8] progress_ttl
+_REDIS_ACTIVATE_STAGED_LUA = """
+if redis.replicate_commands then
+    pcall(redis.replicate_commands)
+end
+local ready_key = KEYS[1]
+local delayed_key = KEYS[2]
+local payload_key = KEYS[3]
+local meta_key = KEYS[4]
+local processing_key = KEYS[5]
+local completed_key = KEYS[6]
+local dead_key = KEYS[7]
+local staged_key = KEYS[8]
+local lease_key = KEYS[9]
+local parent_children_key = KEYS[10]
+local staged_ts_key = KEYS[11] or ""
+
+local request_id = ARGV[1]
+local publish_epoch = tonumber(ARGV[2]) or 0
+local max_queue_size = tonumber(ARGV[3]) or 0
+local tombstone_ttl = tonumber(ARGV[4]) or 0
+local parent_request_id = ARGV[5] or ""
+local parent_lease_token = ARGV[6] or ""
+local max_children = tonumber(ARGV[7]) or 0
+local progress_ttl = tonumber(ARGV[8]) or 0
+
+local function del_staged()
+    redis.call("HDEL", staged_key, request_id)
+    if staged_ts_key ~= "" then
+        redis.call("ZREM", staged_ts_key, request_id)
+    end
+end
+
+local staged_raw = redis.call("HGET", staged_key, request_id)
+if not staged_raw then
+    -- Idempotent activation if already activated for this exact publish_epoch
+    if publish_epoch > 0 then
+        local mraw = redis.call("HGET", meta_key, request_id)
+        if mraw then
+            local mobj = cjson.decode(mraw)
+            if (tonumber(mobj.publish_epoch or 0) or 0) == publish_epoch then
+                if parent_request_id ~= "" then
+                    if parent_lease_token ~= "" then
+                        local lease_raw = redis.call("HGET", lease_key, parent_request_id)
+                        if not lease_raw then
+                            return 0
+                        end
+                        local lease_obj = cjson.decode(lease_raw)
+                        if tostring(lease_obj.lease_token or "") ~= parent_lease_token then
+                            return 0
+                        end
+                    end
+                    redis.call("SADD", parent_children_key, request_id)
+                    if progress_ttl > 0 then
+                        redis.call("PEXPIRE", parent_children_key, math.max(1, math.ceil(progress_ttl * 1000)))
+                    end
+                end
+                return 1
+            end
+        end
+    end
+    if parent_request_id ~= "" then
+        if parent_lease_token ~= "" then
+            local lease_raw = redis.call("HGET", lease_key, parent_request_id)
+            if not lease_raw then
+                return 0
+            end
+            local lease_obj = cjson.decode(lease_raw)
+            if tostring(lease_obj.lease_token or "") ~= parent_lease_token then
+                return 0
+            end
+        end
+        if redis.call("SISMEMBER", parent_children_key, request_id) == 1 then
+            return 1
+        end
+    end
+    return 0
+end
+local staged = cjson.decode(staged_raw)
+if (tonumber(staged.publish_epoch or 0) or 0) ~= publish_epoch then
+    return 0
+end
+
+local progress_ttl_ms = 0
+if progress_ttl > 0 then
+    progress_ttl_ms = math.max(1, math.ceil(progress_ttl * 1000))
+end
+
+local eff_parent_id = parent_request_id
+if eff_parent_id == "" and staged.parent_request_id and staged.parent_request_id ~= cjson.null then
+    eff_parent_id = tostring(staged.parent_request_id)
+end
+if eff_parent_id ~= "" and parent_request_id ~= eff_parent_id then
+    -- Caller did not bind the real per-parent progress key (Redis Cluster single-slot safety);
+    -- ask Python caller to resolve parent_request_id from staged and retry atomically.
+    return -4
+end
+local eff_parent_token = parent_lease_token
+if eff_parent_token == "" and staged.parent_lease_token and staged.parent_lease_token ~= cjson.null then
+    eff_parent_token = tostring(staged.parent_lease_token)
+end
+
+if eff_parent_id ~= "" and eff_parent_token ~= "" then
+    local lease_raw = redis.call("HGET", lease_key, eff_parent_id)
+    if not lease_raw then
+        -- Keep staged payload intact until coordinator releases 'P' first.
+        return -3
+    end
+    local lease_obj = cjson.decode(lease_raw)
+    if tostring(lease_obj.lease_token or "") ~= eff_parent_token then
+        -- Keep staged payload intact until coordinator releases 'P' first.
+        return -3
+    end
+end
+
+if parent_request_id ~= "" then
+    if redis.call("SISMEMBER", parent_children_key, request_id) == 1 then
+        del_staged()
+        if progress_ttl_ms > 0 then
+            redis.call("PEXPIRE", parent_children_key, progress_ttl_ms)
+        end
+        return 2
+    end
+    if max_children > 0 and tonumber(redis.call("SCARD", parent_children_key)) >= max_children then
+        -- Keep staged payload intact until coordinator releases 'P' first.
+        return -2
+    end
+end
+
+local t = redis.call("TIME")
+local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
+
+local already_exists = redis.call("HEXISTS", payload_key, request_id) == 1
+if not already_exists and tombstone_ttl > 0 and completed_key and completed_key ~= "" then
+    local completed_at = redis.call("ZSCORE", completed_key, request_id)
+    if completed_at then
+        if (now - tonumber(completed_at)) < tombstone_ttl then
+            already_exists = true
+        else
+            redis.call("ZREM", completed_key, request_id)
+        end
+    end
+end
+
+if already_exists then
+    del_staged()
+    if parent_request_id ~= "" then
+        redis.call("SADD", parent_children_key, request_id)
+        if progress_ttl_ms > 0 then
+            redis.call("PEXPIRE", parent_children_key, progress_ttl_ms)
+        end
+    end
+    return 2
+end
+
+if max_queue_size > 0 then
+    local active = tonumber(redis.call("ZCARD", ready_key))
+        + tonumber(redis.call("ZCARD", delayed_key))
+        + tonumber(redis.call("ZCARD", processing_key))
+    if active >= max_queue_size then
+        -- Keep staged payload intact so coordinator 'P' entries are never turned into phantom SUCCEEDED tombstones.
+        return -1
+    end
+end
+
+del_staged()
+redis.call("PERSIST", payload_key)
+redis.call("PERSIST", meta_key)
+if dead_key and dead_key ~= "" then
+    redis.call("PERSIST", dead_key)
+end
+
+local priority = tonumber(staged.priority or 300) or 300
+local max_retries = tonumber(staged.max_retries or 3) or 3
+local available_at = tonumber(staged.available_at or 0) or 0
+local meta_obj = {
+    priority = priority,
+    attempts = 0,
+    max_retries = max_retries,
+    last_error = cjson.null,
+    publish_epoch = publish_epoch
+}
+redis.call("HSET", payload_key, request_id, tostring(staged.payload or ""))
+redis.call("HSET", meta_key, request_id, cjson.encode(meta_obj))
+if available_at > now then
+    redis.call("ZADD", delayed_key, available_at, request_id)
+else
+    redis.call("ZADD", ready_key, priority, request_id)
+end
+
+if parent_request_id ~= "" then
+    redis.call("SADD", parent_children_key, request_id)
+    if progress_ttl_ms > 0 then
+        redis.call("PEXPIRE", parent_children_key, progress_ttl_ms)
+    end
+end
+return 1
+"""
+
+# KEYS: [1] staged, [2] staged_ts
+# ARGV: [1] request_id, [2] publish_epoch (0 = unconditional)
+_REDIS_ABORT_STAGED_LUA = """
+local staged_key = KEYS[1]
+local staged_ts_key = KEYS[2] or ""
+local request_id = ARGV[1]
+local publish_epoch = tonumber(ARGV[2]) or 0
+local raw = redis.call("HGET", staged_key, request_id)
+if not raw then
+    if staged_ts_key ~= "" then
+        redis.call("ZREM", staged_ts_key, request_id)
+    end
+    return 0
+end
+if publish_epoch > 0 then
+    local obj = cjson.decode(raw)
+    if (tonumber(obj.publish_epoch or 0) or 0) ~= publish_epoch then
+        return 0
+    end
+end
+redis.call("HDEL", staged_key, request_id)
+if staged_ts_key ~= "" then
+    redis.call("ZREM", staged_ts_key, request_id)
+end
+return 1
+"""
+
+# KEYS: [1] staged, [2] staged_ts
+# ARGV: [1] max_age_seconds, [2] limit
+_REDIS_PURGE_EXPIRED_STAGED_LUA = """
+if redis.replicate_commands then
+    pcall(redis.replicate_commands)
+end
+local staged_key = KEYS[1]
+local staged_ts_key = KEYS[2]
+local max_age = tonumber(ARGV[1]) or 0
+local limit = tonumber(ARGV[2]) or 100
+if max_age <= 0 or limit <= 0 then
+    return 0
+end
+local t = redis.call("TIME")
+local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
+local cutoff = now - max_age
+local expired = redis.call("ZRANGEBYSCORE", staged_ts_key, "-inf", cutoff, "LIMIT", 0, limit)
+local purged = 0
+for _, rid in ipairs(expired) do
+    redis.call("ZREM", staged_ts_key, rid)
+    if redis.call("HDEL", staged_key, rid) == 1 then
+        purged = purged + 1
+    end
+end
+return purged
+"""
+
+
+# KEYS: [1] ready, [2] delayed, [3] payload, [4] processing, [5] completed, [6] staged,
+#       [7] lease, [8] parent_children
+# ARGV: [1] parent_request_id, [2] parent_lease_token, [3] child_request_id,
+#       [4] child_payload_json, [5] priority, [6] delay_seconds, [7] max_retries,
+#       [8] max_queue_size, [9] max_children, [10] tombstone_ttl, [11] progress_ttl,
+#       [12] publish_epoch
+_REDIS_STAGE_ENQUEUE_CHILD_LUA = """
+if redis.replicate_commands then
+    pcall(redis.replicate_commands)
+end
+local ready_key = KEYS[1]
+local delayed_key = KEYS[2]
+local payload_key = KEYS[3]
+local processing_key = KEYS[4]
+local completed_key = KEYS[5]
+local staged_key = KEYS[6]
+local lease_key = KEYS[7]
+local parent_children_key = KEYS[8]
+
+local parent_request_id = ARGV[1]
+local supplied_token = ARGV[2] or ""
+local child_request_id = ARGV[3]
+local child_payload_json = ARGV[4]
+local priority = tonumber(ARGV[5]) or 300
+local delay_seconds = tonumber(ARGV[6]) or 0
+local max_retries = tonumber(ARGV[7]) or 3
+local max_queue_size = tonumber(ARGV[8]) or 0
+local max_children = tonumber(ARGV[9]) or 0
+local tombstone_ttl = tonumber(ARGV[10]) or 0
+local progress_ttl = tonumber(ARGV[11]) or 0
+local publish_epoch = tonumber(ARGV[12]) or 0
+
+if supplied_token ~= "" then
+    local lease_raw = redis.call("HGET", lease_key, parent_request_id)
+    if not lease_raw then
+        return 0
+    end
+    local lease_obj = cjson.decode(lease_raw)
+    if tostring(lease_obj.lease_token or "") ~= supplied_token then
+        return 0
+    end
+end
+
+local progress_ttl_ms = 0
+if progress_ttl > 0 then
+    progress_ttl_ms = math.max(1, math.ceil(progress_ttl * 1000))
+end
+
+if redis.call("SISMEMBER", parent_children_key, child_request_id) == 1 then
+    if progress_ttl_ms > 0 then
+        redis.call("PEXPIRE", parent_children_key, progress_ttl_ms)
+    end
+    return 2
+end
+if max_children > 0 and tonumber(redis.call("SCARD", parent_children_key)) >= max_children then
+    return -2
+end
+
+local t = redis.call("TIME")
+local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
+
+local already_exists = redis.call("HEXISTS", payload_key, child_request_id) == 1
+if not already_exists and tombstone_ttl > 0 and completed_key and completed_key ~= "" then
+    local completed_at = redis.call("ZSCORE", completed_key, child_request_id)
+    if completed_at then
+        if (now - tonumber(completed_at)) < tombstone_ttl then
+            already_exists = true
+        else
+            redis.call("ZREM", completed_key, child_request_id)
+        end
+    end
+end
+if already_exists then
+    redis.call("SADD", parent_children_key, child_request_id)
+    if progress_ttl_ms > 0 then
+        redis.call("PEXPIRE", parent_children_key, progress_ttl_ms)
+    end
+    return 2
+end
+
+local existing_raw = redis.call("HGET", staged_key, child_request_id)
+if existing_raw then
+    local existing_obj = cjson.decode(existing_raw)
+    local existing_ep = tonumber(existing_obj.publish_epoch or 0) or 0
+    if existing_ep >= publish_epoch then
+        return 2
+    end
+elseif max_queue_size > 0 then
+    local active = tonumber(redis.call("ZCARD", ready_key))
+        + tonumber(redis.call("ZCARD", delayed_key))
+        + tonumber(redis.call("ZCARD", processing_key))
+        + tonumber(redis.call("HLEN", staged_key))
+    if active >= max_queue_size then
+        return -1
+    end
+end
+
+local staged_obj = {
+    payload = child_payload_json,
+    priority = priority,
+    delay_seconds = delay_seconds,
+    available_at = now + delay_seconds,
+    max_retries = max_retries,
+    publish_epoch = publish_epoch,
+    staged_at = now,
+    parent_request_id = parent_request_id,
+    parent_lease_token = supplied_token
+}
+redis.call("HSET", staged_key, child_request_id, cjson.encode(staged_obj))
+local staged_ts_key = KEYS[9] or ""
+if staged_ts_key ~= "" then
+    redis.call("ZADD", staged_ts_key, now, child_request_id)
+end
+return 1
+"""
+
+
 class RedisLeaseQueue(QueueBackend):
     """
     Queue V2 backed by Redis + atomic Lua scripts.
@@ -317,6 +781,7 @@ class RedisLeaseQueue(QueueBackend):
         dead_letter_replay=True,
         distributed=True,
     )
+    _supports_staged_publish: bool = True
 
     @property
     def capabilities(self) -> QueueCapabilities:
@@ -390,6 +855,8 @@ class RedisLeaseQueue(QueueBackend):
         self.key_progress = f"{prefix}:progress"
         self.key_completed = f"{prefix}:completed"
         self.key_tombstone_evictions = f"{prefix}:tombstone_evictions"
+        self.key_staged = f"{prefix}:staged"
+        self.key_staged_ts = f"{prefix}:staged_ts"
 
         self._script_enqueue = self._redis.register_script(_load_lua("enqueue.lua"))
         self._script_enqueue_child = self._redis.register_script(
@@ -422,6 +889,21 @@ class RedisLeaseQueue(QueueBackend):
         )
         self._script_purge_dead_progress = self._redis.register_script(
             _PURGE_DEAD_PROGRESS_LUA
+        )
+        self._script_stage_enqueue = self._redis.register_script(
+            _REDIS_STAGE_ENQUEUE_LUA
+        )
+        self._script_activate_staged = self._redis.register_script(
+            _REDIS_ACTIVATE_STAGED_LUA
+        )
+        self._script_abort_staged = self._redis.register_script(
+            _REDIS_ABORT_STAGED_LUA
+        )
+        self._script_purge_expired_staged = self._redis.register_script(
+            _REDIS_PURGE_EXPIRED_STAGED_LUA
+        )
+        self._script_stage_enqueue_child = self._redis.register_script(
+            _REDIS_STAGE_ENQUEUE_CHILD_LUA
         )
 
     def get_shared_redis_client(self) -> Optional[Any]:
@@ -522,6 +1004,17 @@ class RedisLeaseQueue(QueueBackend):
         return int(res) == 1
 
     def get_request_state(self, request_id: str) -> Optional[QueueState]:
+        st, _ = self._inspect_state_lua(request_id, include_staged=False)
+        return st
+
+    def inspect_shard_state(
+        self, request_id: str
+    ) -> Tuple[Optional[QueueState], Optional[int]]:
+        return self._inspect_state_lua(request_id, include_staged=True)
+
+    def _inspect_state_lua(
+        self, request_id: str, *, include_staged: bool
+    ) -> Tuple[Optional[QueueState], Optional[int]]:
         self._validate_identifier(request_id, "request_id")
         res = self._call_redis(
             self._script_get_request_state,
@@ -532,20 +1025,27 @@ class RedisLeaseQueue(QueueBackend):
                 self.key_dead,
                 self.key_completed,
                 self.key_uncertain,
+                self.key_staged,
             ],
             args=[
                 request_id,
                 self._dead_letter_ttl_arg(),
                 self._tombstone_ttl_arg(),
+                "1" if include_staged else "0",
             ],
         )
         state_str = _to_str(res) if res else ""
         if state_str == "dead_expired":
             self.delete_dead_letter(request_id)
-            return None
+            return None, None
         if not state_str:
-            return None
-        return QueueState(state_str)
+            return None, None
+        if state_str.startswith("staged:"):
+            try:
+                return None, int(state_str.split(":", 1)[1])
+            except (ValueError, TypeError):
+                return None, 0
+        return QueueState(state_str), None
 
     def enqueue(
         self,
@@ -555,6 +1055,8 @@ class RedisLeaseQueue(QueueBackend):
         priority: int = 300,
         delay_seconds: float = 0.0,
         max_retries: int = 3,
+        _publish_epoch: Optional[int] = None,
+        _staged: bool = False,
     ) -> bool:
         self._validate_identifier(request_id, "request_id")
         self._validate_payload_size(payload_json)
@@ -562,6 +1064,35 @@ class RedisLeaseQueue(QueueBackend):
         validated_delay = self._validate_delay_seconds(delay_seconds)
         validated_retries = self._validate_max_retries(max_retries)
         max_q = int(self.governance.max_queue_size or 0)
+        if _staged:
+            res = self._call_redis(
+                self._script_stage_enqueue,
+                keys=[
+                    self.key_ready,
+                    self.key_delayed,
+                    self.key_payload,
+                    self.key_processing,
+                    self.key_completed,
+                    self.key_staged,
+                    self.key_staged_ts,
+                ],
+                args=[
+                    request_id,
+                    payload_json,
+                    validated_priority,
+                    validated_delay,
+                    validated_retries,
+                    max_q,
+                    self._tombstone_ttl_arg(),
+                    int(_publish_epoch or 0),
+                ],
+            )
+            code = int(res)
+            if code == -1:
+                raise QueueFullError(
+                    f"Redis queue {self.queue_id!r} backlog reached max_queue_size={max_q}"
+                )
+            return code == 1
         res = self._call_redis(
             self._script_enqueue,
             keys=[
@@ -572,6 +1103,8 @@ class RedisLeaseQueue(QueueBackend):
                 self.key_processing,
                 self.key_completed,
                 self.key_dead,
+                self.key_staged,
+                self.key_staged_ts,
             ],
             args=[
                 request_id,
@@ -590,6 +1123,168 @@ class RedisLeaseQueue(QueueBackend):
             )
         return code == 1
 
+    def _peek_staged_parent_id(
+        self, request_id: str, *, publish_epoch: int
+    ) -> Optional[str]:
+        raw = self._call_redis(self._redis.hget, self.key_staged, request_id)
+        if not raw:
+            return None
+        try:
+            obj = json.loads(_to_str(raw))
+        except (ValueError, TypeError):
+            return None
+        if not isinstance(obj, dict):
+            return None
+        if int(obj.get("publish_epoch") or 0) != int(publish_epoch):
+            return None
+        pid = obj.get("parent_request_id")
+        return str(pid) if pid else None
+
+    def activate_staged_publish(
+        self,
+        request_id: str,
+        *,
+        publish_epoch: int,
+        parent_request_id: Optional[str] = None,
+        parent_lease_token: Optional[str] = None,
+    ) -> int:
+        self._validate_identifier(request_id, "request_id")
+        eff_parent_id = parent_request_id
+        if eff_parent_id is not None:
+            self._validate_identifier(eff_parent_id, "parent_request_id")
+        else:
+            eff_parent_id = self._peek_staged_parent_id(
+                request_id, publish_epoch=int(publish_epoch)
+            )
+            if eff_parent_id is not None:
+                self._validate_identifier(eff_parent_id, "parent_request_id")
+        max_q = int(self.governance.max_queue_size or 0)
+        max_children = int(self.governance.max_children_per_task or 0)
+        code = 0
+        for _ in range(2):
+            parent_children_key = (
+                self._key_progress_children(eff_parent_id)
+                if eff_parent_id is not None
+                else self.key_progress
+            )
+            res = self._call_redis(
+                self._script_activate_staged,
+                keys=[
+                    self.key_ready,
+                    self.key_delayed,
+                    self.key_payload,
+                    self.key_meta,
+                    self.key_processing,
+                    self.key_completed,
+                    self.key_dead,
+                    self.key_staged,
+                    self.key_lease,
+                    parent_children_key,
+                    self.key_staged_ts,
+                ],
+                args=[
+                    request_id,
+                    int(publish_epoch),
+                    max_q,
+                    self._tombstone_ttl_arg(),
+                    eff_parent_id or "",
+                    parent_lease_token or "",
+                    max_children,
+                    self._progress_ttl_arg(),
+                ],
+            )
+            code = int(res or 0)
+            if code == -4:
+                resolved = self._peek_staged_parent_id(
+                    request_id, publish_epoch=int(publish_epoch)
+                )
+                if resolved and resolved != eff_parent_id:
+                    self._validate_identifier(resolved, "parent_request_id")
+                    eff_parent_id = resolved
+                    continue
+                return 0
+            break
+        if code == -1:
+            raise QueueFullError(
+                f"Redis queue {self.queue_id!r} backlog reached max_queue_size={max_q}"
+            )
+        if code == -2:
+            raise QueueLimitError(
+                f"Parent task {eff_parent_id!r} exceeded max_children_per_task={max_children}"
+            )
+        return code
+
+    def abort_staged_publish(self, request_id: str, *, publish_epoch: int) -> bool:
+        self._validate_identifier(request_id, "request_id")
+        res = self._call_redis(
+            self._script_abort_staged,
+            keys=[self.key_staged, self.key_staged_ts],
+            args=[request_id, int(publish_epoch or 0)],
+        )
+        return int(res or 0) == 1
+
+    def _redis_server_now(self) -> float:
+        raw_t = self._call_redis(self._redis.time)
+        if isinstance(raw_t, dict):
+            raw_t = next(iter(raw_t.values()))
+        sec, usec = raw_t
+        return float(sec) + float(usec) / 1_000_000.0
+
+    def list_expired_staged_publishes(
+        self, *, max_age_seconds: float, limit: int = 100
+    ) -> List[Tuple[str, int]]:
+        if max_age_seconds <= 0 or limit <= 0:
+            return []
+        cutoff = self._redis_server_now() - float(max_age_seconds)
+        raw_ids = self._call_redis(
+            self._redis.zrangebyscore,
+            self.key_staged_ts,
+            "-inf",
+            cutoff,
+            start=0,
+            num=int(limit),
+        )
+        if not raw_ids:
+            return []
+        rids = [_to_str(rid) for rid in raw_ids]
+        raw_vals = self._call_redis(self._redis.hmget, self.key_staged, rids)
+        out: List[Tuple[str, int]] = []
+        orphan_ts_ids: List[str] = []
+        for rid, raw in zip(rids, raw_vals or []):
+            if not raw:
+                orphan_ts_ids.append(rid)
+                continue
+            try:
+                obj = json.loads(_to_str(raw))
+                ep = int(obj.get("publish_epoch") or 0) if isinstance(obj, dict) else 0
+            except (ValueError, TypeError):
+                ep = 0
+            out.append((rid, ep))
+        if orphan_ts_ids:
+            self._call_redis(self._redis.zrem, self.key_staged_ts, *orphan_ts_ids)
+        return out
+
+    def touch_staged_publish(self, request_id: str, *, publish_epoch: int) -> bool:
+        self._validate_identifier(request_id, "request_id")
+        if self.get_staged_publish_epoch(request_id) != int(publish_epoch):
+            return False
+        now = self._redis_server_now()
+        self._call_redis(self._redis.zadd, self.key_staged_ts, {request_id: now}, xx=True)
+        return True
+
+    def get_staged_publish_epoch(self, request_id: str) -> Optional[int]:
+        self._validate_identifier(request_id, "request_id")
+        raw = self._call_redis(self._redis.hget, self.key_staged, request_id)
+        if not raw:
+            return None
+        try:
+            obj = json.loads(_to_str(raw))
+            if isinstance(obj, dict) and obj.get("publish_epoch") is not None:
+                return int(obj["publish_epoch"])
+        except (ValueError, TypeError):
+            return None
+        return None
+
     def enqueue_child_with_progress(
         self,
         parent_request_id: str,
@@ -600,6 +1295,8 @@ class RedisLeaseQueue(QueueBackend):
         priority: int = 300,
         delay_seconds: float = 0.0,
         max_retries: int = 3,
+        _publish_epoch: Optional[int] = None,
+        _staged: bool = False,
     ) -> int:
         self._validate_identifier(parent_request_id, "parent_request_id")
         self._validate_identifier(child_request_id, "child_request_id")
@@ -609,6 +1306,45 @@ class RedisLeaseQueue(QueueBackend):
         validated_retries = self._validate_max_retries(max_retries)
         max_q = int(self.governance.max_queue_size or 0)
         max_children = int(self.governance.max_children_per_task or 0)
+        if _staged:
+            res = self._call_redis(
+                self._script_stage_enqueue_child,
+                keys=[
+                    self.key_ready,
+                    self.key_delayed,
+                    self.key_payload,
+                    self.key_processing,
+                    self.key_completed,
+                    self.key_staged,
+                    self.key_lease,
+                    self._key_progress_children(parent_request_id),
+                    self.key_staged_ts,
+                ],
+                args=[
+                    parent_request_id,
+                    lease_token or "",
+                    child_request_id,
+                    child_payload_json,
+                    validated_priority,
+                    validated_delay,
+                    validated_retries,
+                    max_q,
+                    max_children,
+                    self._tombstone_ttl_arg(),
+                    self._progress_ttl_arg(),
+                    int(_publish_epoch or 0),
+                ],
+            )
+            code = int(res)
+            if code == -1:
+                raise QueueFullError(
+                    f"Redis queue {self.queue_id!r} backlog reached max_queue_size={max_q}"
+                )
+            if code == -2:
+                raise QueueLimitError(
+                    f"Parent task {parent_request_id!r} exceeded max_children_per_task={max_children}"
+                )
+            return code
         res = self._call_redis(
             self._script_enqueue_child,
             keys=[
@@ -621,6 +1357,8 @@ class RedisLeaseQueue(QueueBackend):
                 self.key_dead,
                 self.key_lease,
                 self._key_progress_children(parent_request_id),
+                self.key_staged,
+                self.key_staged_ts,
             ],
             args=[
                 parent_request_id,
@@ -780,6 +1518,7 @@ class RedisLeaseQueue(QueueBackend):
         *,
         retry_delay_seconds: float = 0.0,
         limit: int = 100,
+        _purge_staged: bool = True,
     ) -> Tuple[int, int, List[str]]:
         validated_delay = self._validate_delay_seconds(retry_delay_seconds)
         validated_limit = self._validate_count(
@@ -803,6 +1542,15 @@ class RedisLeaseQueue(QueueBackend):
         )
         raw_dead_ids = res[2] if (res and len(res) > 2 and res[2]) else []
         dead_ids = [_to_str(rid) for rid in raw_dead_ids]
+        staged_ttl = float(
+            getattr(self.governance, "staged_publish_ttl_seconds", 0.0) or 0.0
+        )
+        if _purge_staged and staged_ttl > 0:
+            self._call_redis(
+                self._script_purge_expired_staged,
+                keys=[self.key_staged, self.key_staged_ts],
+                args=[staged_ttl, validated_limit],
+            )
         return int(res[0]), int(res[1]), dead_ids
 
     def reap_expired(
@@ -1071,6 +1819,7 @@ class RedisLeaseQueue(QueueBackend):
                 self._key_progress_children(request_id),
                 self._key_progress_sinks(request_id),
                 self._key_progress_result(request_id),
+                self.key_staged,
             ],
             args=[
                 "replay",
@@ -1263,6 +2012,7 @@ class RedisLeaseQueue(QueueBackend):
                 self._key_progress_result(request_id),
                 self.key_dead,
                 self.key_tombstone_evictions,
+                self.key_staged,
             ],
             args=[
                 action,

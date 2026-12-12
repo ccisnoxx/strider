@@ -107,6 +107,7 @@ class QueueGovernanceConfig:
     progress_ttl_seconds: float = 86400.0 * 7  # 7 days
     completed_tombstone_ttl_seconds: Optional[float] = 86400.0  # 24 hours
     max_completed_tombstones: int = 100_000
+    staged_publish_ttl_seconds: float = 300.0
 
 
 @dataclass(frozen=True)
@@ -513,6 +514,35 @@ class QueueBackend(ABC):
     def close(self) -> None:
         pass
 
+    # Optional two-phase staged publish protocol used by PartitionedQueueBackend to
+    # fence stale writers (publish_epoch) before making items claimable.
+    _supports_staged_publish: bool = False
+
+    def activate_staged_publish(
+        self,
+        request_id: str,
+        *,
+        publish_epoch: int,
+        parent_request_id: Optional[str] = None,
+        parent_lease_token: Optional[str] = None,
+    ) -> int:
+        return 0
+
+    def abort_staged_publish(self, request_id: str, *, publish_epoch: int) -> bool:
+        return False
+
+    def get_staged_publish_epoch(self, request_id: str) -> Optional[int]:
+        return None
+
+    def inspect_shard_state(
+        self, request_id: str
+    ) -> Tuple[Optional[QueueState], Optional[int]]:
+        """Atomically inspect (QueueState, staged_publish_epoch) where supported."""
+        st = self.get_request_state(request_id)
+        if st is not None:
+            return st, None
+        return None, self.get_staged_publish_epoch(request_id)
+
     def get_task_progress(self, request_id: str) -> Dict[str, List[str]]:
         """Return persisted per-task commit progress (`children` and `pipelines`)."""
         self._require_capability_or_degraded("durable_progress", "get_task_progress")
@@ -769,7 +799,7 @@ class QueueBackend(ABC):
         """Purge dead-lettered entries older than `max_age_seconds` (or governance TTL)."""
         return 0
 
-    def enqueue_request(
+    def enqueue_request_with_status(
         self,
         request,
         *,
@@ -779,7 +809,8 @@ class QueueBackend(ABC):
         max_retries: int = 3,
         raise_on_duplicate: bool = False,
         log_duplicate: bool = True,
-    ) -> str:
+    ) -> Tuple[str, bool]:
+        """Serialize and enqueue `request`, returning `(request_id, inserted)`."""
         req_id = request_id or getattr(request, "request_id", None) or f"req_{uuid.uuid4().hex}"
         if getattr(request, "request_id", None) != req_id:
             try:
@@ -792,12 +823,14 @@ class QueueBackend(ABC):
             run_id=run_id,
             field_encryptor=self.field_encryptor,
         )
-        inserted = self.enqueue(
-            req_id,
-            payload,
-            priority=self._validate_priority(getattr(request, "priority", 300)),
-            delay_seconds=delay_seconds,
-            max_retries=max_retries,
+        inserted = bool(
+            self.enqueue(
+                req_id,
+                payload,
+                priority=self._validate_priority(getattr(request, "priority", 300)),
+                delay_seconds=delay_seconds,
+                max_retries=max_retries,
+            )
         )
         if not inserted:
             msg = f"Duplicate active request_id skipped on enqueue: {req_id!r}"
@@ -805,6 +838,28 @@ class QueueBackend(ABC):
                 raise QueueDuplicateError(msg)
             if log_duplicate:
                 log.warning(msg)
+        return req_id, inserted
+
+    def enqueue_request(
+        self,
+        request,
+        *,
+        request_id: Optional[str] = None,
+        run_id: Optional[str] = None,
+        delay_seconds: float = 0.0,
+        max_retries: int = 3,
+        raise_on_duplicate: bool = False,
+        log_duplicate: bool = True,
+    ) -> str:
+        req_id, _ = self.enqueue_request_with_status(
+            request,
+            request_id=request_id,
+            run_id=run_id,
+            delay_seconds=delay_seconds,
+            max_retries=max_retries,
+            raise_on_duplicate=raise_on_duplicate,
+            log_duplicate=log_duplicate,
+        )
         return req_id
 
     def claim_requests(
@@ -992,6 +1047,7 @@ class InMemoryLeaseQueue(QueueBackend):
         dead_letter_replay=True,
         distributed=False,
     )
+    _supports_staged_publish: bool = True
 
     @property
     def capabilities(self) -> QueueCapabilities:
@@ -1016,6 +1072,7 @@ class InMemoryLeaseQueue(QueueBackend):
         self._meta: Dict[str, Dict] = {}
         self._dead: Dict[str, float] = {}
         self._uncertain: Dict[str, UncertaintyRecord] = {}
+        self._staged: Dict[str, Dict[str, Any]] = {}
         self._progress_children: Dict[str, Set[str]] = {}
         self._progress_sinks: Dict[str, Set[str]] = {}
         self._progress_result: Dict[str, str] = {}
@@ -1128,6 +1185,8 @@ class InMemoryLeaseQueue(QueueBackend):
         priority: int = 300,
         delay_seconds: float = 0.0,
         max_retries: int = 3,
+        _publish_epoch: Optional[int] = None,
+        _staged: bool = False,
     ) -> bool:
         self._validate_identifier(request_id, "request_id")
         self._validate_payload_size(payload_json)
@@ -1139,13 +1198,49 @@ class InMemoryLeaseQueue(QueueBackend):
         with self._lock:
             if request_id in self._payload or self._is_completed_locked(request_id, now):
                 return False
+            if _staged:
+                epoch = int(_publish_epoch or 0)
+                existing_staged = self._staged.get(request_id)
+                if existing_staged is not None and int(existing_staged.get("publish_epoch", 0)) >= epoch:
+                    return False
+                max_q = self.governance.max_queue_size
+                if max_q is not None and max_q > 0 and existing_staged is None:
+                    active = (
+                        len(self._ready)
+                        + len(self._delayed)
+                        + len(self._processing)
+                        + len(self._staged)
+                    )
+                    if active >= max_q:
+                        raise QueueFullError(
+                            f"Queue backlog reached max_queue_size={max_q}"
+                        )
+                self._staged[request_id] = {
+                    "payload": payload_json,
+                    "priority": validated_priority,
+                    "delay_seconds": validated_delay,
+                    "available_at": available_at,
+                    "max_retries": validated_retries,
+                    "publish_epoch": epoch,
+                    "staged_at": now,
+                }
+                return True
             max_q = self.governance.max_queue_size
             if max_q is not None and max_q > 0:
-                active = len(self._ready) + len(self._delayed) + len(self._processing)
+                staged_delta = 0 if request_id in self._staged else len(self._staged)
+                if request_id in self._staged:
+                    staged_delta = max(0, len(self._staged) - 1)
+                active = (
+                    len(self._ready)
+                    + len(self._delayed)
+                    + len(self._processing)
+                    + staged_delta
+                )
                 if active >= max_q:
                     raise QueueFullError(
                         f"Queue backlog reached max_queue_size={max_q}"
                     )
+            self._staged.pop(request_id, None)
             self._payload[request_id] = payload_json
             self._meta[request_id] = {
                 "priority": validated_priority,
@@ -1158,6 +1253,159 @@ class InMemoryLeaseQueue(QueueBackend):
             else:
                 self._ready[request_id] = validated_priority
             return True
+
+    def activate_staged_publish(
+        self,
+        request_id: str,
+        *,
+        publish_epoch: int,
+        parent_request_id: Optional[str] = None,
+        parent_lease_token: Optional[str] = None,
+    ) -> int:
+        self._validate_identifier(request_id, "request_id")
+        if parent_request_id is not None:
+            self._validate_identifier(parent_request_id, "parent_request_id")
+        now = self._clock()
+        with self._lock:
+            staged = self._staged.get(request_id)
+            if staged is None:
+                # Idempotent activation if already activated for this exact publish_epoch
+                meta = self._meta.get(request_id)
+                if (
+                    meta is not None
+                    and int(meta.get("publish_epoch", 0) or 0) == int(publish_epoch)
+                    and int(publish_epoch) > 0
+                ):
+                    if parent_request_id is not None:
+                        if parent_lease_token is not None and parent_lease_token != "":
+                            lease = self._lease.get(parent_request_id)
+                            if lease is None or lease.lease_token != parent_lease_token:
+                                return 0
+                        self._progress_children.setdefault(parent_request_id, set()).add(
+                            request_id
+                        )
+                    return 1
+                if parent_request_id is not None:
+                    if parent_lease_token is not None and parent_lease_token != "":
+                        lease = self._lease.get(parent_request_id)
+                        if lease is None or lease.lease_token != parent_lease_token:
+                            return 0
+                    if request_id in self._progress_children.get(parent_request_id, ()):
+                        return 1
+                return 0
+            if int(staged.get("publish_epoch", 0)) != int(publish_epoch):
+                return 0
+            eff_parent_id = (
+                parent_request_id
+                if parent_request_id is not None
+                else staged.get("parent_request_id")
+            )
+            eff_parent_token = (
+                parent_lease_token
+                if parent_lease_token is not None
+                else staged.get("parent_lease_token")
+            )
+            if eff_parent_id is not None and eff_parent_id != "":
+                if eff_parent_token is not None and eff_parent_token != "":
+                    lease = self._lease.get(eff_parent_id)
+                    if lease is None or lease.lease_token != eff_parent_token:
+                        # Keep staged payload intact until coordinator releases 'P' first.
+                        return -3
+                children = self._progress_children.setdefault(eff_parent_id, set())
+                if request_id in children:
+                    self._staged.pop(request_id, None)
+                    return 2
+                max_children = self.governance.max_children_per_task
+                if max_children and max_children > 0 and len(children) >= max_children:
+                    # Keep staged payload intact until coordinator releases 'P' first.
+                    raise QueueLimitError(
+                        f"Parent task {eff_parent_id!r} exceeded max_children_per_task={max_children}"
+                    )
+            if request_id in self._payload or self._is_completed_locked(request_id, now):
+                self._staged.pop(request_id, None)
+                if eff_parent_id is not None and eff_parent_id != "":
+                    self._progress_children.setdefault(eff_parent_id, set()).add(
+                        request_id
+                    )
+                return 2
+            max_q = self.governance.max_queue_size
+            if max_q is not None and max_q > 0:
+                active = len(self._ready) + len(self._delayed) + len(self._processing)
+                if active >= max_q:
+                    # Keep staged payload intact so coordinator 'P' entries are never orphaned
+                    # into phantom SUCCEEDED tombstones on transient replay/capacity pressure.
+                    raise QueueFullError(
+                        f"Queue backlog reached max_queue_size={max_q}"
+                    )
+            self._staged.pop(request_id, None)
+            self._payload[request_id] = str(staged["payload"])
+            self._meta[request_id] = {
+                "priority": int(staged["priority"]),
+                "attempts": 0,
+                "max_retries": int(staged["max_retries"]),
+                "last_error": None,
+                "publish_epoch": int(publish_epoch),
+            }
+            available_at = float(staged["available_at"])
+            if available_at > now:
+                self._delayed[request_id] = available_at
+            else:
+                self._ready[request_id] = int(staged["priority"])
+            if eff_parent_id is not None and eff_parent_id != "":
+                self._progress_children.setdefault(eff_parent_id, set()).add(
+                    request_id
+                )
+            return 1
+
+    def abort_staged_publish(self, request_id: str, *, publish_epoch: int) -> bool:
+        self._validate_identifier(request_id, "request_id")
+        with self._lock:
+            staged = self._staged.get(request_id)
+            if staged is None:
+                return False
+            if publish_epoch > 0 and int(staged.get("publish_epoch", 0)) != int(publish_epoch):
+                return False
+            self._staged.pop(request_id, None)
+            return True
+
+    def get_staged_publish_epoch(self, request_id: str) -> Optional[int]:
+        self._validate_identifier(request_id, "request_id")
+        with self._lock:
+            staged = self._staged.get(request_id)
+            if staged is None:
+                return None
+            return int(staged.get("publish_epoch", 0))
+
+    def inspect_shard_state(
+        self, request_id: str
+    ) -> Tuple[Optional[QueueState], Optional[int]]:
+        self._validate_identifier(request_id, "request_id")
+        now = self._clock()
+        with self._lock:
+            if request_id in self._processing:
+                return QueueState.LEASED, None
+            if request_id in self._ready:
+                return QueueState.READY, None
+            if request_id in self._delayed:
+                return QueueState.DELAYED, None
+            if request_id in self._uncertain:
+                return QueueState.UNCERTAIN, None
+            failed_at = self._dead.get(request_id)
+            if failed_at is not None:
+                ttl = self.governance.dead_letter_ttl_seconds
+                if ttl is not None and ttl > 0 and (now - failed_at) >= ttl:
+                    self._dead.pop(request_id, None)
+                    self._payload.pop(request_id, None)
+                    self._meta.pop(request_id, None)
+                    self._clear_progress_locked(request_id)
+                else:
+                    return QueueState.DEAD, None
+            if self._is_completed_locked(request_id, now):
+                return QueueState.SUCCEEDED, None
+            staged = self._staged.get(request_id)
+            if staged is not None:
+                return None, int(staged.get("publish_epoch", 0))
+            return None, None
 
     def claim(
         self,
@@ -1282,11 +1530,39 @@ class InMemoryLeaseQueue(QueueBackend):
                 self._ready[request_id] = int(meta["priority"])
             return 1
 
+    def list_expired_staged_publishes(
+        self, *, max_age_seconds: float, limit: int = 100
+    ) -> List[Tuple[str, int]]:
+        if max_age_seconds <= 0 or limit <= 0:
+            return []
+        cutoff = self._clock() - float(max_age_seconds)
+        out: List[Tuple[str, int]] = []
+        with self._lock:
+            for rid, info in self._staged.items():
+                if float(info.get("staged_at", 0.0) or 0.0) <= cutoff:
+                    out.append((rid, int(info.get("publish_epoch", 0) or 0)))
+                    if len(out) >= limit:
+                        break
+        return out
+
+    def touch_staged_publish(self, request_id: str, *, publish_epoch: int) -> bool:
+        self._validate_identifier(request_id, "request_id")
+        now = self._clock()
+        with self._lock:
+            staged = self._staged.get(request_id)
+            if staged is None:
+                return False
+            if int(staged.get("publish_epoch", 0) or 0) != int(publish_epoch):
+                return False
+            staged["staged_at"] = now
+            return True
+
     def _reap_expired_detailed(
         self,
         *,
         retry_delay_seconds: float = 0.0,
         limit: int = 100,
+        _purge_staged: bool = True,
     ) -> Tuple[int, int, List[str]]:
         validated_delay = self._validate_delay_seconds(retry_delay_seconds)
         validated_limit = self._validate_count(
@@ -1319,6 +1595,18 @@ class InMemoryLeaseQueue(QueueBackend):
                 else:
                     self._ready[rid] = int(meta["priority"])
                     requeued += 1
+            staged_ttl = float(
+                getattr(self.governance, "staged_publish_ttl_seconds", 0.0) or 0.0
+            )
+            if _purge_staged and staged_ttl > 0 and self._staged:
+                cutoff = now - staged_ttl
+                expired_staged = [
+                    rid
+                    for rid, info in self._staged.items()
+                    if float(info.get("staged_at", 0.0) or 0.0) <= cutoff
+                ][:validated_limit]
+                for rid in expired_staged:
+                    self._staged.pop(rid, None)
         return requeued, dead, dead_ids
 
     def reap_expired(
@@ -1469,6 +1757,8 @@ class InMemoryLeaseQueue(QueueBackend):
         priority: int = 300,
         delay_seconds: float = 0.0,
         max_retries: int = 3,
+        _publish_epoch: Optional[int] = None,
+        _staged: bool = False,
     ) -> int:
         self._validate_identifier(parent_request_id, "parent_request_id")
         self._validate_identifier(child_request_id, "child_request_id")
@@ -1496,13 +1786,56 @@ class InMemoryLeaseQueue(QueueBackend):
             ):
                 children.add(child_request_id)
                 return 2
+            if _staged:
+                epoch = int(_publish_epoch or 0)
+                existing_staged = self._staged.get(child_request_id)
+                if (
+                    existing_staged is not None
+                    and int(existing_staged.get("publish_epoch", 0)) >= epoch
+                ):
+                    return 2
+                max_q = self.governance.max_queue_size
+                if max_q is not None and max_q > 0 and existing_staged is None:
+                    active = (
+                        len(self._ready)
+                        + len(self._delayed)
+                        + len(self._processing)
+                        + len(self._staged)
+                    )
+                    if active >= max_q:
+                        raise QueueFullError(
+                            f"Queue backlog reached max_queue_size={max_q}"
+                        )
+                self._staged[child_request_id] = {
+                    "payload": child_payload_json,
+                    "priority": validated_priority,
+                    "delay_seconds": validated_delay,
+                    "available_at": available_at,
+                    "max_retries": validated_retries,
+                    "publish_epoch": epoch,
+                    "staged_at": now,
+                    "parent_request_id": parent_request_id,
+                    "parent_lease_token": lease_token or "",
+                }
+                return 1
             max_q = self.governance.max_queue_size
             if max_q is not None and max_q > 0:
-                active = len(self._ready) + len(self._delayed) + len(self._processing)
+                staged_delta = (
+                    max(0, len(self._staged) - 1)
+                    if child_request_id in self._staged
+                    else len(self._staged)
+                )
+                active = (
+                    len(self._ready)
+                    + len(self._delayed)
+                    + len(self._processing)
+                    + staged_delta
+                )
                 if active >= max_q:
                     raise QueueFullError(
                         f"Queue backlog reached max_queue_size={max_q}"
                     )
+            self._staged.pop(child_request_id, None)
             self._payload[child_request_id] = child_payload_json
             self._meta[child_request_id] = {
                 "priority": validated_priority,
@@ -1592,7 +1925,12 @@ class InMemoryLeaseQueue(QueueBackend):
                 return False
             max_q = self.governance.max_queue_size
             if max_q is not None and max_q > 0:
-                active = len(self._ready) + len(self._delayed) + len(self._processing)
+                active = (
+                    len(self._ready)
+                    + len(self._delayed)
+                    + len(self._processing)
+                    + len(self._staged)
+                )
                 if active >= max_q:
                     raise QueueFullError(
                         f"Queue backlog reached max_queue_size={max_q}"
@@ -1749,7 +2087,12 @@ class InMemoryLeaseQueue(QueueBackend):
                 return False
             max_q = self.governance.max_queue_size
             if max_q is not None and max_q > 0:
-                active = len(self._ready) + len(self._delayed) + len(self._processing)
+                active = (
+                    len(self._ready)
+                    + len(self._delayed)
+                    + len(self._processing)
+                    + len(self._staged)
+                )
                 if active >= max_q:
                     raise QueueFullError(
                         f"Queue backlog reached max_queue_size={max_q}"

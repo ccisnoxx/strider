@@ -67,6 +67,30 @@ def _unwrap_raw_mysql_connection(conn: Any) -> Any:
     return conn
 
 
+def _extract_mysql_client_flag(conn: Any, cursor: Any) -> Optional[int]:
+    """Read PyMySQL `client_flag` across DBUtils pooled/steady wrappers."""
+    candidates = [
+        _unwrap_raw_mysql_connection(conn),
+        conn,
+        getattr(cursor, "connection", None),
+    ]
+    seen: set = set()
+    for start in candidates:
+        cur = start
+        for _ in range(6):
+            if cur is None or id(cur) in seen:
+                break
+            seen.add(id(cur))
+            flag = getattr(cur, "client_flag", None)
+            if isinstance(flag, int):
+                return flag
+            nxt = getattr(cur, "_con", None)
+            if nxt is None or nxt is cur:
+                break
+            cur = nxt
+    return None
+
+
 def _force_discard_mysql_connection(raw_conn: Any) -> None:
     """Force-close a timed-out or desynchronized MySQL socket so PooledDB never reuses it."""
     force_close = getattr(raw_conn, "_force_close", None)
@@ -291,6 +315,7 @@ class MysqlPipeline(TransactionalPipeline):
         dml_metrics: Dict[str, Optional[int]] = {
             "affected_rows": None,
             "warning_count": 0,
+            "client_found_rows": 0,
         }
 
         def _business_fn(conn: Any, cursor: Any, reserved_indices: List[int]) -> None:
@@ -314,6 +339,10 @@ class MysqlPipeline(TransactionalPipeline):
             dml_metrics["affected_rows"] = affected
             warn_cnt = _extract_non_negative_int(getattr(cursor, "warning_count", None))
             dml_metrics["warning_count"] = warn_cnt or 0
+            client_flag = _extract_mysql_client_flag(conn, cursor)
+            dml_metrics["client_found_rows"] = (
+                1 if (isinstance(client_flag, int) and bool(client_flag & 2)) else 0
+            )
 
         try:
             status, reserved = receipt_store.execute_batch_in_transaction(
@@ -352,44 +381,90 @@ class MysqlPipeline(TransactionalPipeline):
         receipt_dups = max(0, len(items) - n_reserved)
         affected = dml_metrics["affected_rows"]
         warning_count = int(dml_metrics["warning_count"] or 0)
+        client_found_rows = bool(dml_metrics["client_found_rows"])
         is_upsert = operation == "update" or self.insert_policy == InsertPolicy.UPSERT
+        breakdown_ambiguous = False
+        has_guaranteed_ignored = False
+        inserted_count: Optional[int]
+        updated_count: Optional[int]
+        ignored_count: Optional[int]
 
         if affected is None:
-            inserted_count = 0 if is_upsert else n_reserved
-            updated_count = n_reserved if is_upsert else 0
+            if is_upsert:
+                inserted_count = None
+                updated_count = None
+                ignored_count = None
+                breakdown_ambiguous = n_reserved > 0
+            else:
+                inserted_count = n_reserved
+                updated_count = 0
+                ignored_count = 0
             committed_count = n_reserved
-            ignored_count = 0
         elif is_upsert:
-            # MySQL ON DUPLICATE KEY UPDATE returns 1 per insert, 2 per update, 0 per unchanged row.
-            updated_count = max(0, min(n_reserved, affected - n_reserved))
-            inserted_count = max(0, min(n_reserved, affected) - updated_count)
-            committed_count = min(n_reserved, inserted_count + updated_count)
-            ignored_count = max(0, n_reserved - committed_count)
+            # MySQL ON DUPLICATE KEY UPDATE returns 1 per insert, 2 per changed update,
+            # and 0 per unchanged duplicate (unless CLIENT_FOUND_ROWS is active, which
+            # makes unchanged rows report 1). I + 2U = affected with I + U + Z = n
+            # only has a unique integer solution when min_u == max_u (and CLIENT_FOUND_ROWS
+            # is inactive); otherwise report raw affected_rows and mark breakdown ambiguous.
+            if n_reserved == 0:
+                inserted_count = 0
+                updated_count = 0
+                ignored_count = 0
+                committed_count = 0
+            elif client_found_rows or affected > 2 * n_reserved:
+                inserted_count = None
+                updated_count = None
+                ignored_count = None
+                committed_count = n_reserved
+                breakdown_ambiguous = True
+            else:
+                min_u = max(0, affected - n_reserved)
+                max_u = min(n_reserved, affected // 2)
+                if min_u == max_u:
+                    updated_count = min_u
+                    inserted_count = affected - 2 * min_u
+                    committed_count = inserted_count + updated_count
+                    ignored_count = n_reserved - committed_count
+                else:
+                    inserted_count = None
+                    updated_count = None
+                    ignored_count = None
+                    breakdown_ambiguous = True
+                    if affected < n_reserved:
+                        # At least (n_reserved - affected) rows were unchanged duplicates;
+                        # never inflate committed_count to n_reserved or hide partial_ignored.
+                        committed_count = min(n_reserved, affected)
+                        has_guaranteed_ignored = True
+                    else:
+                        committed_count = n_reserved
         else:
             inserted_count = min(n_reserved, affected)
             updated_count = 0
             committed_count = inserted_count
             ignored_count = max(0, n_reserved - inserted_count)
 
-        if n_reserved > 0 and committed_count == 0 and ignored_count > 0:
+        ignored_for_status = ignored_count or 0
+        if n_reserved > 0 and committed_count == 0 and ignored_for_status > 0:
             result_status = "ignored"
-        elif ignored_count > 0:
+        elif ignored_for_status > 0 or has_guaranteed_ignored:
             result_status = "partial_ignored"
         else:
             result_status = "committed"
 
-        if ignored_count > 0 or warning_count > 0:
+        if ignored_for_status > 0 or has_guaranteed_ignored or warning_count > 0:
             log.warning(
                 "MysqlPipeline transactional %s table=%s policy=%s reserved=%d committed=%d "
-                "inserted=%d updated=%d ignored=%d warnings=%d",
+                "affected_rows=%s inserted=%s updated=%s ignored=%s ambiguous=%s warnings=%d",
                 operation,
                 table,
                 self.insert_policy.value,
                 n_reserved,
                 committed_count,
+                affected,
                 inserted_count,
                 updated_count,
                 ignored_count,
+                breakdown_ambiguous,
                 warning_count,
             )
 
@@ -403,6 +478,8 @@ class MysqlPipeline(TransactionalPipeline):
             updated_count=updated_count,
             ignored_count=ignored_count,
             warning_count=warning_count,
+            affected_rows=affected,
+            breakdown_ambiguous=breakdown_ambiguous,
         )
 
     @classmethod

@@ -69,6 +69,7 @@ class RunRecord:
     execution_ref: Optional[str] = None
     termination_unverified: bool = False
     activation_stage: str = ActivationStage.UNCLAIMED.value
+    termination_fenced_epoch: int = 0
 
     def __post_init__(self) -> None:
         raw_stage = (
@@ -118,6 +119,7 @@ class RunRecord:
             "activation_stage": str(
                 self.activation_stage or ActivationStage.UNCLAIMED.value
             ),
+            "termination_fenced_epoch": int(self.termination_fenced_epoch or 0),
         }
 
     def to_public_dict(self) -> Dict[str, Any]:
@@ -214,6 +216,7 @@ class RunRecord:
             activation_stage=str(
                 data.get("activation_stage") or ActivationStage.UNCLAIMED.value
             ),
+            termination_fenced_epoch=int(data.get("termination_fenced_epoch", 0) or 0),
         )
 
 

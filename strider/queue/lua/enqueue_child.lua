@@ -25,6 +25,8 @@ local completed_key = KEYS[6]
 local dead_key = KEYS[7]
 local lease_key = KEYS[8]
 local parent_children_key = KEYS[9]
+local staged_key = KEYS[10] or ""
+local staged_ts_key = KEYS[11] or ""
 
 local parent_request_id = ARGV[1]
 local supplied_token = ARGV[2] or ""
@@ -96,9 +98,23 @@ if max_queue_size > 0 then
     local active = tonumber(redis.call("ZCARD", ready_key))
         + tonumber(redis.call("ZCARD", delayed_key))
         + tonumber(redis.call("ZCARD", processing_key))
+    if staged_key ~= "" then
+        local staged_n = tonumber(redis.call("HLEN", staged_key)) or 0
+        if redis.call("HEXISTS", staged_key, child_request_id) == 1 then
+            staged_n = math.max(0, staged_n - 1)
+        end
+        active = active + staged_n
+    end
     if active >= max_queue_size then
         return -1
     end
+end
+
+if staged_key ~= "" then
+    redis.call("HDEL", staged_key, child_request_id)
+end
+if staged_ts_key ~= "" then
+    redis.call("ZREM", staged_ts_key, child_request_id)
 end
 
 redis.call("PERSIST", payload_key)
