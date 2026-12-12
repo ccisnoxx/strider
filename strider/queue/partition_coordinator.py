@@ -87,10 +87,10 @@ def _parse_route_value(
 class AdmissionResult:
     """Result of an atomic admission + routing registration attempt."""
 
-    status: str  # "admitted" | "duplicate" | "reserved" | "full" | "route_inactive"
+    status: str  # "admitted" | "duplicate" | "reserved" | "full" | "route_inactive" | "already_active"
     route: Optional[Tuple[int, str]] = None
     admitted_at: float = 0.0
-    state: str = ""  # "R" | "P" | ""
+    state: str = ""  # "R" (enqueue reserved) | "L" (replay reserved) | "P" (published) | ""
     epoch: int = 0
 
 
@@ -153,7 +153,7 @@ local existing_route = redis.call("HGET", route_key, req_id)
 if existing_route then
     if redis.call("SISMEMBER", active_key, req_id) == 1 then
         local _, _, _, st, _ = parse_route(existing_route)
-        if st == "R" then
+        if st == "R" or st == "L" then
             return {"reserved", existing_route}
         end
         return {"duplicate", existing_route}
@@ -327,7 +327,13 @@ if not is_active then
     return 1
 end
 
-if allow_unconfirmed and st == "R" then
+-- P0: NEVER evict an already-confirmed PUBLISHED ("P") active entry; only unconfirmed
+-- reservations ("R" or "L") are eligible for stale-route eviction.
+if st ~= "R" and st ~= "L" then
+    return 0
+end
+
+if allow_unconfirmed then
     redis.call("SREM", active_key, req_id)
     redis.call("HDEL", route_key, req_id)
     redis.call("ZREM", reserved_key, req_id)
@@ -442,11 +448,15 @@ return released
 
 # KEYS: [1] key_route, [2] key_active, [3] key_epoch, [4] key_reserved
 # ARGV: [1] req_id, [2] partition, [3] band, [4] max_queue_size,
-#       [5] strict_global ("1"|"0"), [6] allow_resync ("1"|"0")
-_COORD_READMIT_LUA = """
+#       [5] strict_global ("1"|"0"), [6] allow_resync ("1"|"0"), [7] expected_epoch (0 = unconditional)
+_COORD_READMIT_LUA = (
+    """
 if redis.replicate_commands then
     pcall(redis.replicate_commands)
 end
+"""
+    + _LUA_PARSE_ROUTE_HELPER
+    + """
 local route_key = KEYS[1]
 local active_key = KEYS[2]
 local epoch_key = KEYS[3]
@@ -458,28 +468,39 @@ local target_band = ARGV[3]
 local max_q = tonumber(ARGV[4]) or 0
 local strict_global = ARGV[5] == "1"
 local allow_resync = ARGV[6] == "1"
+local expected_epoch = tonumber(ARGV[7]) or 0
 
 local already_member = redis.call("SISMEMBER", active_key, req_id) == 1
-if already_member and (not allow_resync) then
-    return "already_active"
+if already_member then
+    local existing = redis.call("HGET", route_key, req_id) or ""
+    if not allow_resync then
+        return {"already_active", existing}
+    end
+    if expected_epoch > 0 then
+        local _, _, _, _, cur_ep = parse_route(existing)
+        if cur_ep ~= expected_epoch then
+            return {"already_active", existing}
+        end
+    end
 end
 
 if (not already_member) and strict_global and max_q > 0 then
     local active_n = tonumber(redis.call("SCARD", active_key)) or 0
     if active_n >= max_q then
-        return "full"
+        return {"full", ""}
     end
 end
 
 local t = redis.call("TIME")
 local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
 local epoch = redis.call("INCR", epoch_key)
-local route_val = target_p .. ":" .. target_band .. ":" .. string.format("%.6f", now) .. ":R:" .. tostring(epoch)
+local route_val = target_p .. ":" .. target_band .. ":" .. string.format("%.6f", now) .. ":L:" .. tostring(epoch)
 redis.call("HSET", route_key, req_id, route_val)
 redis.call("SADD", active_key, req_id)
 redis.call("ZADD", reserved_key, now, req_id)
-return "admitted"
+return {"admitted", route_val}
 """
+)
 
 # KEYS: [1] key_completed
 # ARGV: [1] req_id, [2] comp_ttl_seconds
@@ -611,9 +632,45 @@ class PartitionCoordinator(ABC):
     ) -> str:
         """Re-admit a DEAD or UNCERTAIN task back into active capacity on replay."""
 
+    def re_admit_active_with_epoch(
+        self,
+        request_id: str,
+        *,
+        partition: int,
+        band: str,
+        max_queue_size: Optional[int],
+        strict_global: bool,
+        allow_resync: bool = False,
+        expected_epoch: int = 0,
+    ) -> AdmissionResult:
+        """Re-admit a DEAD or UNCERTAIN task and return structured AdmissionResult (with epoch)."""
+        status = self.re_admit_active(
+            request_id,
+            partition=partition,
+            band=band,
+            max_queue_size=max_queue_size,
+            strict_global=strict_global,
+            allow_resync=allow_resync,
+        )
+        return AdmissionResult(
+            status=status,
+            route=(partition, band) if status == "admitted" else None,
+            state="L" if status == "admitted" else "",
+            epoch=0,
+        )
+
     @abstractmethod
     def lookup_route(self, request_id: str) -> Optional[Tuple[int, str]]:
         """Look up persistent (partition, band) routing for request_id."""
+
+    def inspect_route(
+        self, request_id: str
+    ) -> Optional[Tuple[Tuple[int, str], str, int, bool]]:
+        """Return (route, state, epoch, is_active) for request_id if routed, else None."""
+        route = self.lookup_route(request_id)
+        if route is None:
+            return None
+        return (route, "P", 0, False)
 
     @abstractmethod
     def is_completed(self, request_id: str, *, completed_ttl: float) -> bool:
@@ -711,7 +768,7 @@ class InMemoryPartitionCoordinator(PartitionCoordinator):
             if existing is not None:
                 route = (existing[0], existing[1])
                 if request_id in self._active:
-                    st_label = "reserved" if existing[3] == "R" else "duplicate"
+                    st_label = "reserved" if existing[3] in ("R", "L") else "duplicate"
                     return AdmissionResult(
                         status=st_label,
                         route=route,
@@ -836,12 +893,14 @@ class InMemoryPartitionCoordinator(PartitionCoordinator):
                 self._routes.pop(request_id, None)
                 self._reserved.pop(request_id, None)
                 return True
-            if allow_unconfirmed_evict and existing[3] == "R":
+            if existing[3] not in ("R", "L"):
+                return False
+            if allow_unconfirmed_evict:
                 self._active.discard(request_id)
                 self._routes.pop(request_id, None)
                 self._reserved.pop(request_id, None)
                 return True
-            if min_age_seconds > 0 and (now_ts - existing[2]) >= min_age_seconds:
+            if min_age_seconds > 0 and existing[2] > 0 and (now_ts - existing[2]) >= min_age_seconds:
                 self._active.discard(request_id)
                 self._routes.pop(request_id, None)
                 self._reserved.pop(request_id, None)
@@ -908,6 +967,56 @@ class InMemoryPartitionCoordinator(PartitionCoordinator):
                         released += 1
         return released
 
+    def re_admit_active_with_epoch(
+        self,
+        request_id: str,
+        *,
+        partition: int,
+        band: str,
+        max_queue_size: Optional[int],
+        strict_global: bool,
+        allow_resync: bool = False,
+        expected_epoch: int = 0,
+    ) -> AdmissionResult:
+        now_ts = self.now()
+        with self._lock:
+            already_member = request_id in self._active
+            if already_member:
+                existing = self._routes.get(request_id)
+                if not allow_resync or (
+                    expected_epoch > 0
+                    and (existing is None or existing[4] != expected_epoch)
+                ):
+                    if existing is not None:
+                        return AdmissionResult(
+                            status="already_active",
+                            route=(existing[0], existing[1]),
+                            admitted_at=existing[2],
+                            state=existing[3],
+                            epoch=existing[4],
+                        )
+                    return AdmissionResult(status="already_active")
+            if (
+                not already_member
+                and strict_global
+                and max_queue_size is not None
+                and max_queue_size > 0
+            ):
+                if len(self._active) >= max_queue_size:
+                    return AdmissionResult(status="full")
+            self._epoch += 1
+            epoch = self._epoch
+            self._routes[request_id] = (partition, band, now_ts, "L", epoch)
+            self._active.add(request_id)
+            self._reserved[request_id] = now_ts
+            return AdmissionResult(
+                status="admitted",
+                route=(partition, band),
+                admitted_at=now_ts,
+                state="L",
+                epoch=epoch,
+            )
+
     def re_admit_active(
         self,
         request_id: str,
@@ -918,25 +1027,14 @@ class InMemoryPartitionCoordinator(PartitionCoordinator):
         strict_global: bool,
         allow_resync: bool = False,
     ) -> str:
-        now_ts = self.now()
-        with self._lock:
-            already_member = request_id in self._active
-            if already_member and not allow_resync:
-                return "already_active"
-            if (
-                not already_member
-                and strict_global
-                and max_queue_size is not None
-                and max_queue_size > 0
-            ):
-                if len(self._active) >= max_queue_size:
-                    return "full"
-            self._epoch += 1
-            epoch = self._epoch
-            self._routes[request_id] = (partition, band, now_ts, "R", epoch)
-            self._active.add(request_id)
-            self._reserved[request_id] = now_ts
-            return "admitted"
+        return self.re_admit_active_with_epoch(
+            request_id,
+            partition=partition,
+            band=band,
+            max_queue_size=max_queue_size,
+            strict_global=strict_global,
+            allow_resync=allow_resync,
+        ).status
 
     def list_expired_reservations(
         self, *, min_age_seconds: float, limit: int = 64
@@ -949,7 +1047,7 @@ class InMemoryPartitionCoordinator(PartitionCoordinator):
                 if ts > cutoff:
                     continue
                 entry = self._routes.get(rid)
-                if entry is None or rid not in self._active or entry[3] != "R":
+                if entry is None or rid not in self._active or entry[3] not in ("R", "L"):
                     self._reserved.pop(rid, None)
                     continue
                 out.append((rid, (entry[0], entry[1]), entry[2], entry[4]))
@@ -988,6 +1086,20 @@ class InMemoryPartitionCoordinator(PartitionCoordinator):
             if existing is None:
                 return None
             return (existing[0], existing[1])
+
+    def inspect_route(
+        self, request_id: str
+    ) -> Optional[Tuple[Tuple[int, str], str, int, bool]]:
+        with self._lock:
+            existing = self._routes.get(request_id)
+            if existing is None:
+                return None
+            return (
+                (existing[0], existing[1]),
+                existing[3],
+                int(existing[4]),
+                request_id in self._active,
+            )
 
     def is_completed(self, request_id: str, *, completed_ttl: float) -> bool:
         now_ts = self.now()
@@ -1255,7 +1367,7 @@ class RedisPartitionCoordinator(PartitionCoordinator):
             total += int(res or 0)
         return total
 
-    def re_admit_active(
+    def re_admit_active_with_epoch(
         self,
         request_id: str,
         *,
@@ -1264,7 +1376,8 @@ class RedisPartitionCoordinator(PartitionCoordinator):
         max_queue_size: Optional[int],
         strict_global: bool,
         allow_resync: bool = False,
-    ) -> str:
+        expected_epoch: int = 0,
+    ) -> AdmissionResult:
         res = self._call_redis(
             self._script_readmit,
             keys=[self.key_route, self.key_active, self.key_epoch, self.key_reserved],
@@ -1275,9 +1388,42 @@ class RedisPartitionCoordinator(PartitionCoordinator):
                 int(max_queue_size or 0),
                 "1" if strict_global else "0",
                 "1" if allow_resync else "0",
+                int(expected_epoch or 0),
             ],
         )
-        return _to_str(res) if res else "full"
+        if not res:
+            return AdmissionResult(status="full")
+        if isinstance(res, (list, tuple)):
+            status = _to_str(res[0])
+            raw_route = _to_str(res[1]) if (len(res) > 1 and res[1]) else ""
+            route, admitted_at, state, epoch = _parse_route_value(raw_route)
+            return AdmissionResult(
+                status=status,
+                route=route,
+                admitted_at=admitted_at,
+                state=state,
+                epoch=epoch,
+            )
+        return AdmissionResult(status=_to_str(res))
+
+    def re_admit_active(
+        self,
+        request_id: str,
+        *,
+        partition: int,
+        band: str,
+        max_queue_size: Optional[int],
+        strict_global: bool,
+        allow_resync: bool = False,
+    ) -> str:
+        return self.re_admit_active_with_epoch(
+            request_id,
+            partition=partition,
+            band=band,
+            max_queue_size=max_queue_size,
+            strict_global=strict_global,
+            allow_resync=allow_resync,
+        ).status
 
     def list_expired_reservations(
         self, *, min_age_seconds: float, limit: int = 64
@@ -1306,7 +1452,7 @@ class RedisPartitionCoordinator(PartitionCoordinator):
                 stale_zrem.append(rid)
                 continue
             route, admitted_at, state, epoch = _parse_route_value(_to_str(raw_r))
-            if route is None or state != "R":
+            if route is None or state not in ("R", "L"):
                 stale_zrem.append(rid)
                 continue
             out.append((rid, route, admitted_at, epoch))
@@ -1357,6 +1503,20 @@ class RedisPartitionCoordinator(PartitionCoordinator):
             return None
         route, _, _, _ = _parse_route_value(_to_str(raw))
         return route
+
+    def inspect_route(
+        self, request_id: str
+    ) -> Optional[Tuple[Tuple[int, str], str, int, bool]]:
+        raw = self._call_redis(self._redis.hget, self.key_route, request_id)
+        if not raw:
+            return None
+        route, _, state, epoch = _parse_route_value(_to_str(raw))
+        if route is None:
+            return None
+        is_act = bool(
+            self._call_redis(self._redis.sismember, self.key_active, request_id)
+        )
+        return (route, state or "P", int(epoch), is_act)
 
     def is_completed(self, request_id: str, *, completed_ttl: float) -> bool:
         if completed_ttl <= 0:

@@ -15,6 +15,8 @@ local meta_key = KEYS[4]
 local processing_key = KEYS[5]
 local completed_key = KEYS[6]
 local dead_key = KEYS[7]
+local staged_key = KEYS[8] or ""
+local staged_ts_key = KEYS[9] or ""
 
 local request_id = ARGV[1]
 local payload_json = ARGV[2]
@@ -50,9 +52,23 @@ if max_queue_size > 0 then
     if processing_key and processing_key ~= "" then
         active = active + tonumber(redis.call("ZCARD", processing_key))
     end
+    if staged_key ~= "" then
+        local staged_n = tonumber(redis.call("HLEN", staged_key)) or 0
+        if redis.call("HEXISTS", staged_key, request_id) == 1 then
+            staged_n = math.max(0, staged_n - 1)
+        end
+        active = active + staged_n
+    end
     if active >= max_queue_size then
         return -1
     end
+end
+
+if staged_key ~= "" then
+    redis.call("HDEL", staged_key, request_id)
+end
+if staged_ts_key ~= "" then
+    redis.call("ZREM", staged_ts_key, request_id)
 end
 
 -- Clear any idle dead-letter TTL on shared storage keys now that active work is enqueued

@@ -96,6 +96,10 @@ if mode == "replay" then
         if processing_key and processing_key ~= "" then
             active = active + tonumber(redis.call("ZCARD", processing_key))
         end
+        local staged_key = KEYS[10] or ""
+        if staged_key ~= "" then
+            active = active + (tonumber(redis.call("HLEN", staged_key)) or 0)
+        end
         if active >= max_queue_size then
             return -1
         end
