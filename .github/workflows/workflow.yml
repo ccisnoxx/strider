@@ -189,6 +189,13 @@ jobs:
             tests/test_phase3_core_review_fixes.py \
             tests/test_phase4_core_review_fixes.py \
             tests/test_batch_epoch_fencing.py \
+            tests/test_review2_stage1_fixes.py \
+            tests/test_review2_stage2_fixes.py \
+            tests/test_review2_stage3_fixes.py \
+            tests/test_review2_p0_p1_hardening.py \
+            tests/test_review2_p2_p3_hardening.py \
+            tests/test_review2_v2_p0_p1_fixes.py \
+            tests/test_review2_v2_p2_p3_fixes.py \
             scripts/benchmark_phase4.py
 
       - name: Build wheel and sdist and verify clean-install in isolated venvs
