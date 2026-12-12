@@ -235,6 +235,7 @@ class RunStore(ABC):
             rec.process_started_at = None
             rec.worker_heartbeat_at = None
             rec.terminal_receipt = None
+            rec.execution_exit_code = None
             rec.execution_ref = None
             rec.termination_unverified = False
             rec.termination_fenced_epoch = 0
@@ -329,6 +330,8 @@ class RunStore(ABC):
             if int(rec.owner_epoch or 0) != int(expected_owner_epoch):
                 return False
             if expected_execution_ref is not None and rec.execution_ref != expected_execution_ref:
+                return False
+            if rec.execution_exit_code is not None:
                 return False
             same_owner_stop = bool(
                 terminator_id
@@ -444,6 +447,16 @@ class RunStore(ABC):
         )
         return rec, bool(changed and renewed[0])
 
+    @staticmethod
+    def _apply_receipt(rec: RunRecord, receipt: Dict[str, Any], now: float) -> None:
+        """A same-epoch receipt is one outcome; never splice in a process exit code."""
+        rec.launch_pending = False
+        rec.termination_unverified = False
+        rec.exit_code = int(receipt["exit_code"]) if receipt.get("exit_code") is not None else None
+        rec.status = rec.receipt_status(receipt)
+        rec.error = receipt.get("error")
+        rec.finished_at = float(receipt["finished_at"]) if receipt.get("finished_at") is not None else now
+
     def release_owner(
         self,
         run_id: str,
@@ -471,6 +484,9 @@ class RunStore(ABC):
                     rec.exit_code = int(exit_code)
                 if error is not None:
                     rec.error = error
+                receipt = rec.matching_receipt()
+                if receipt is not None:
+                    self._apply_receipt(rec, receipt, now)
                 released[0] = True
                 return True
             return False
@@ -528,7 +544,8 @@ class RunStore(ABC):
         def _updater(rec: RunRecord) -> Any:
             ok[0] = False
             if (
-                rec.activation_token == activation_token
+                not rec.status.is_terminal
+                and rec.activation_token == activation_token
                 and int(rec.owner_epoch or 0) == int(owner_epoch)
             ):
                 rec.worker_heartbeat_at = now
@@ -590,14 +607,8 @@ class RunStore(ABC):
                 and float(rec.owner_lease_expires_at) > now
             ):
                 return False
-            receipt = rec.terminal_receipt if isinstance(rec.terminal_receipt, dict) else None
-            valid_receipt = (
-                receipt is not None
-                and (
-                    receipt.get("owner_epoch") is None
-                    or int(receipt.get("owner_epoch", 0)) == int(rec.owner_epoch or 0)
-                )
-            )
+            receipt = rec.matching_receipt()
+            valid_receipt = receipt is not None
             if not valid_receipt and (
                 rec.launch_pending
                 or (termination_unverified and rec.status == RunStatus.STOPPING)
@@ -625,25 +636,7 @@ class RunStore(ABC):
                     rec.exit_code = int(verified_exit_code)
             elif valid_receipt:
                 assert receipt is not None
-                try:
-                    term_st = RunStatus(receipt["status"])
-                    if not term_st.is_terminal:
-                        term_st = RunStatus.FAILED
-                except Exception:
-                    term_st = (
-                        RunStatus.SUCCEEDED
-                        if int(receipt.get("exit_code", 1)) == 0
-                        else RunStatus.FAILED
-                    )
-                rec.status = term_st
-                if receipt.get("exit_code") is not None:
-                    rec.exit_code = int(receipt["exit_code"])
-                rec.error = receipt.get("error")
-                rec.finished_at = (
-                    float(receipt["finished_at"])
-                    if receipt.get("finished_at") is not None
-                    else now
-                )
+                self._apply_receipt(rec, receipt, now)
             elif verified_exit_code is not None:
                 rc_val = int(verified_exit_code)
                 rec.exit_code = rc_val
@@ -744,9 +737,14 @@ class RunCommandQueue(ABC):
         return None
 
 
-# Each store resumes in its existing index order. The in-memory index
-# breaks ties by creation time; Redis uses the member's binary ordering.
+# Queued runs sort by (creation time, id). For equal lease expiries only
+# memory uses creation time before id; Redis uses binary member order.
+QueuedCursor = Tuple[float, str]
 ExpiryCursor = Tuple[float, float, str]
+
+
+def _queued_key(rec: RunRecord) -> QueuedCursor:
+    return float(rec.created_at or 0.0), rec.run_id
 
 
 def _expiry_key(rec: RunRecord) -> ExpiryCursor:
@@ -853,20 +851,25 @@ class InMemoryRunStore(RunStore):
         eff_limit = max(0, int(limit))
         if eff_limit == 0:
             return []
-        cutoff = None if created_before is None else float(created_before)
+        cutoff = float("inf") if created_before is None else float(created_before)
+        return self.scan_queued_runs(now=cutoff, limit=eff_limit, offset=eff_offset)[0]
+
+    def scan_queued_runs(
+        self, *, now: float, limit: int, after: Optional[QueuedCursor] = None, offset: int = 0,
+    ) -> Tuple[List[RunRecord], Optional[QueuedCursor]]:
+        if limit <= 0:
+            return [], None
         with self._lock:
-            queued: List[RunRecord] = []
-            for rid in self._status_index.get(RunStatus.QUEUED, set()):
-                rec = self._runs.get(rid)
-                if rec is None:
-                    continue
-                if cutoff is not None and float(rec.created_at or 0.0) > cutoff:
-                    continue
-                queued.append(rec)
-            queued.sort(key=lambda r: (float(r.created_at or 0.0), r.run_id))
-            return [
-                self._clone(r) for r in queued[eff_offset : eff_offset + eff_limit]
+            queued = [
+                self._runs[rid] for rid in self._status_index[RunStatus.QUEUED]
+                if self._runs[rid].created_at <= now
             ]
+            queued.sort(key=_queued_key)
+            start = bisect_right(queued, after, key=_queued_key) if after else offset
+            end = start + limit
+            page = [self._clone(r) for r in queued[start:end]]
+            cursor = _queued_key(page[-1]) if page and end < len(queued) else None
+            return page, cursor
 
     def list_runs(
         self,
@@ -964,6 +967,7 @@ class InMemoryRunStore(RunStore):
             current.process_started_at = None
             current.worker_heartbeat_at = None
             current.terminal_receipt = None
+            current.execution_exit_code = None
             current.execution_ref = None
             current.termination_unverified = False
             current.termination_fenced_epoch = 0
@@ -1636,6 +1640,7 @@ rec.process_birth_time = cjson.null
 rec.process_started_at = cjson.null
 rec.worker_heartbeat_at = cjson.null
 rec.terminal_receipt = cjson.null
+rec.execution_exit_code = cjson.null
 rec.execution_ref = cjson.null
 rec.termination_unverified = false
 rec.termination_fenced_epoch = 0
@@ -1777,6 +1782,9 @@ end
 if expected_ref ~= "" and tostring(rec.execution_ref or "") ~= expected_ref then
     return { "rejected", raw }
 end
+if tonumber(rec.execution_exit_code) ~= nil then
+    return { "rejected", raw }
+end
 
 local t = redis.call("TIME")
 local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
@@ -1850,7 +1858,28 @@ end
 return { "renewed", encoded }
 """
 
-_RUN_RELEASE_OWNER_LUA = """
+_APPLY_RECEIPT_LUA = """
+local function apply_receipt(rec, receipt, now)
+    local final_status
+    local st = tostring(receipt.status or "")
+    if st == "succeeded" or st == "failed" or st == "stopped" then
+        final_status = st
+    elseif st == "queued" or st == "running" or st == "stopping" then
+        final_status = "failed"
+    else
+        final_status = tonumber(receipt.exit_code) == 0 and "succeeded" or "failed"
+    end
+    rec.status = final_status
+    rec.exit_code = tonumber(receipt.exit_code) or cjson.null
+    rec.error = receipt.error or cjson.null
+    rec.finished_at = tonumber(receipt.finished_at) or now
+    rec.launch_pending = false
+    rec.termination_unverified = false
+    return final_status
+end
+"""
+
+_RUN_RELEASE_OWNER_LUA = _APPLY_RECEIPT_LUA + """
 if redis.replicate_commands then
     pcall(redis.replicate_commands)
 end
@@ -1894,6 +1923,11 @@ if exit_code_str ~= "" then
 end
 if error_str ~= "" then
     rec.error = error_str
+end
+local receipt = rec.terminal_receipt
+if type(receipt) == "table" and (receipt.owner_epoch == nil
+    or receipt.owner_epoch == cjson.null or tonumber(receipt.owner_epoch) == owner_epoch) then
+    final_status = apply_receipt(rec, receipt, now)
 end
 
 local encoded = cjson.encode(rec)
@@ -1950,6 +1984,9 @@ if mode == "heartbeat" then
 end
 
 if mode == "terminal" then
+    if rec.status == "succeeded" or rec.status == "failed" or rec.status == "stopped" then
+        return { "terminal", raw }
+    end
     local term_status = ARGV[4]
     local exit_code = tonumber(ARGV[5]) or 0
     local error_str = ARGV[6] or ""
@@ -1998,7 +2035,7 @@ end
 return { raw, active, tostring(now) }
 """
 
-_RUN_RECONCILE_EXPIRED_LUA = """
+_RUN_RECONCILE_EXPIRED_LUA = _APPLY_RECEIPT_LUA + """
 if redis.replicate_commands then
     pcall(redis.replicate_commands)
 end
@@ -2084,30 +2121,7 @@ if not valid_receipt and (force_stopped or rec.status == "stopping") then
         rec.exit_code = tonumber(verified_exit_code_str)
     end
 elseif valid_receipt then
-    local st = tostring(receipt.status or "")
-    if st == "succeeded" or st == "failed" or st == "stopped" then
-        final_status = st
-    else
-        if tonumber(receipt.exit_code or 1) == 0 then
-            final_status = "succeeded"
-        else
-            final_status = "failed"
-        end
-    end
-    rec.status = final_status
-    if receipt.exit_code ~= nil and receipt.exit_code ~= cjson.null then
-        rec.exit_code = tonumber(receipt.exit_code)
-    end
-    if receipt.error ~= nil and receipt.error ~= cjson.null then
-        rec.error = receipt.error
-    else
-        rec.error = cjson.null
-    end
-    if receipt.finished_at ~= nil and receipt.finished_at ~= cjson.null then
-        rec.finished_at = tonumber(receipt.finished_at)
-    else
-        rec.finished_at = now
-    end
+    final_status = apply_receipt(rec, receipt, now)
 elseif verified_exit_code_str ~= "" then
     local rc_val = tonumber(verified_exit_code_str) or 1
     rec.exit_code = rc_val
@@ -2288,7 +2302,7 @@ class RedisRunStore(RunStore):
             _RUN_CREATE_AND_PUBLISH_LUA
         )
         self._script_save = self._redis.register_script(_RUN_SAVE_LUA)
-        self._script_expired_page = self._redis.register_script(DUE_PAGE_LUA)
+        self._script_due_page = self._redis.register_script(DUE_PAGE_LUA)
         self._script_claim_owner = self._redis.register_script(_RUN_CLAIM_OWNER_LUA)
         self._script_confirm_activation = self._redis.register_script(
             _RUN_CONFIRM_ACTIVATION_LUA
@@ -2571,7 +2585,7 @@ class RedisRunStore(RunStore):
         if limit <= 0:
             return [], None
         self._maybe_backfill_active_indexes()
-        rows = self._script_expired_page(
+        rows = self._script_due_page(
             keys=[self._lease_exp_key],
             args=[now, limit, after[0] if after else "", after[2] if after else ""],
         )
@@ -2629,6 +2643,24 @@ class RedisRunStore(RunStore):
             )
             or ()
         )
+        return self._read_queued_runs(raw_ids)
+
+    def scan_queued_runs(
+        self, *, now: float, limit: int, after: Optional[QueuedCursor] = None,
+    ) -> Tuple[List[RunRecord], Optional[QueuedCursor]]:
+        if limit <= 0:
+            return [], None
+        self._maybe_backfill_active_indexes()
+        rows = self._script_due_page(
+            keys=[self._queued_key],
+            args=[now, limit, after[0] if after else "", after[1] if after else ""],
+        )
+        cursor = None
+        if len(rows) > 2 * limit:
+            cursor = (float(rows[2 * limit - 1]), _decode_str(rows[2 * limit - 2]))
+        return self._read_queued_runs(rows[:2 * limit:2]), cursor
+
+    def _read_queued_runs(self, raw_ids: Collection[Any]) -> List[RunRecord]:
         if not raw_ids:
             return []
         id_list = [_decode_str(rid) for rid in raw_ids]

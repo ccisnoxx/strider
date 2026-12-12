@@ -12,6 +12,8 @@ Eliminates eval() and untrusted pickle deserialization:
 import ast
 import base64
 from collections.abc import Mapping
+from datetime import date, datetime
+from decimal import Decimal, InvalidOperation
 import functools
 import hashlib
 import http.cookiejar as cookiejar
@@ -558,11 +560,46 @@ def download_midware(func: Callable) -> Callable:
     return func
 
 
+def item_scalar_tag(value: Any, *, path: str = "root") -> Optional[str]:
+    """Canonical Item-only scalars. Keep the UTC offset, not a process-local tzinfo."""
+    if isinstance(value, datetime):
+        suffix = ";fold=1" if value.fold else ""
+        return "datetime:" + value.isoformat(" ") + suffix
+    if isinstance(value, date):
+        return "date:" + value.isoformat()
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            raise SerializationError(f"Non-finite Decimal is not permitted at {path!r}")
+        # Retain exponent, sign and scale regardless of the decimal context's capitals.
+        return "Decimal:" + str(value).replace("e", "E")
+    return None
+
+
+def _restore_item_scalar(tag: str) -> Any:
+    kind, _, text = tag.partition(":")
+    try:
+        if kind == "datetime":
+            fold = int(text.endswith(";fold=1"))
+            value: Any = datetime.fromisoformat(text.removesuffix(";fold=1")).replace(fold=fold)
+        elif kind == "date":
+            value = date.fromisoformat(text)
+        elif kind == "Decimal":
+            value = Decimal(text)
+        else:
+            raise DeserializationError("Unknown Item scalar type")
+        if item_scalar_tag(value) == tag:
+            return value
+    except (ValueError, InvalidOperation) as exc:
+        raise DeserializationError("Invalid Item scalar envelope") from exc
+    raise DeserializationError("Non-canonical Item scalar envelope")
+
+
 def ensure_json_safe(
     value: Any,
     *,
     path: str = "root",
     allow_bytes_envelope: bool = False,
+    allow_item_types: bool = False,
     max_depth: int = DEFAULT_MAX_JSON_DEPTH,
     max_nodes: int = DEFAULT_MAX_JSON_NODES,
 ) -> Any:
@@ -589,7 +626,7 @@ def ensure_json_safe(
                 )
             return val
         if isinstance(val, (bytes, bytearray)):
-            if allow_bytes_envelope:
+            if allow_bytes_envelope or allow_item_types:
                 return {
                     _BYTES_ENVELOPE_KEY: base64.b64encode(bytes(val)).decode("ascii")
                 }
@@ -622,11 +659,17 @@ def ensure_json_safe(
                     )
                 seen_raw_keys[key_str] = k
                 result[key_str] = _walk(v, f"{cur_path}.{key_str}", depth + 1)
-            if allow_bytes_envelope and len(result) == 1 and (
+            if (allow_bytes_envelope or allow_item_types) and len(result) == 1 and (
                 _BYTES_ENVELOPE_KEY in result or _ESCAPED_ENVELOPE_KEY in result
             ):
                 return {_ESCAPED_ENVELOPE_KEY: result}
             return result
+        if allow_item_types:
+            tag = item_scalar_tag(val, path=cur_path)
+            if tag is not None:
+                # Old escaped envelopes always contain a mapping. A string here
+                # cannot alias an old user dictionary, even inside another escape.
+                return {_ESCAPED_ENVELOPE_KEY: _walk(tag, cur_path, depth + 1)}
         raise SerializationError(
             f"Unsupported non-JSON-serializable value of type {type(val).__name__} at {cur_path!r}"
         )
@@ -677,6 +720,7 @@ def _validate_loaded_structure(
 def _restore_bytes_envelopes(
     value: Any,
     *,
+    restore_item_types: bool = False,
     max_depth: int = DEFAULT_MAX_JSON_DEPTH,
     max_nodes: int = DEFAULT_MAX_JSON_NODES,
 ) -> Any:
@@ -697,6 +741,8 @@ def _restore_bytes_envelopes(
         if isinstance(val, dict):
             if len(val) == 1 and _ESCAPED_ENVELOPE_KEY in val:
                 inner = val[_ESCAPED_ENVELOPE_KEY]
+                if restore_item_types and isinstance(inner, str):
+                    return _restore_item_scalar(inner)
                 if not isinstance(inner, dict):
                     raise DeserializationError("Invalid escaped envelope")
                 return {k: _walk(v, depth + 1) for k, v in inner.items()}
@@ -720,6 +766,7 @@ def safe_dumps(
     data: Any,
     *,
     allow_bytes_envelope: bool = False,
+    allow_item_types: bool = False,
     max_depth: int = DEFAULT_MAX_JSON_DEPTH,
     max_nodes: int = DEFAULT_MAX_JSON_NODES,
     sort_keys: bool = True,
@@ -728,6 +775,7 @@ def safe_dumps(
     normalized = ensure_json_safe(
         data,
         allow_bytes_envelope=allow_bytes_envelope,
+        allow_item_types=allow_item_types,
         max_depth=max_depth,
         max_nodes=max_nodes,
     )
@@ -745,6 +793,7 @@ def safe_loads(
     *,
     allow_legacy_literal: bool = True,
     restore_bytes: bool = False,
+    restore_item_types: bool = False,
     max_depth: int = DEFAULT_MAX_JSON_DEPTH,
     max_nodes: int = DEFAULT_MAX_JSON_NODES,
 ) -> Any:
@@ -783,9 +832,9 @@ def safe_loads(
             ) from lit_exc
 
     _validate_loaded_structure(parsed, max_depth=max_depth, max_nodes=max_nodes)
-    if restore_bytes:
+    if restore_bytes or restore_item_types:
         parsed = _restore_bytes_envelopes(
-            parsed, max_depth=max_depth, max_nodes=max_nodes
+            parsed, restore_item_types=restore_item_types, max_depth=max_depth, max_nodes=max_nodes
         )
     return parsed
 

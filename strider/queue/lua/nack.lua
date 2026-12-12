@@ -1,7 +1,7 @@
 -- Atomically negative-acknowledge a task only if lease_token matches, using Redis server TIME.
 -- Transitions LEASED -> DELAYED/READY (returns 1) or DEAD if retries exhausted / force_dead (returns 2).
 -- Returns 0 if lease_token is missing or stale.
--- KEYS: [1] ready, [2] delayed, [3] processing, [4] lease, [5] meta, [6] dead, [7] payload, [8] uncertain
+-- KEYS: [1] ready, [2] delayed, [3] processing, [4] lease, [5] meta, [6] dead, [7] payload, [8] uncertain, [9] delivery_receipts, [10] run_dead
 -- ARGV: [1] request_id, [2] lease_token, [3] delay_seconds, [4] error_msg, [5] force_dead, [6] dead_letter_ttl_seconds
 
 if redis.replicate_commands then
@@ -54,11 +54,16 @@ redis.call("HSET", meta_key, request_id, cjson.encode(meta_obj))
 
 if force_dead or attempts > max_retries then
     redis.call("ZADD", dead_key, now, request_id)
-    redis.call('HSET', KEYS[9], request_id, cjson.encode({
-        state = 'dead', publish_epoch = tonumber(meta_obj.publish_epoch) or 0,
-        lease_token = supplied_token, failed_at = now, tree_pending = true,
-        coordinator_pending = (tonumber(meta_obj.publish_epoch) or 0) > 0
-    }))
+    local epoch = tonumber(meta_obj.publish_epoch) or 0
+    local run_id = meta_obj.failure_run_id
+    if run_id then redis.call('HINCRBY', KEYS[10], run_id, 1) end
+    if not run_id or epoch > 0 then
+        redis.call('HSET', KEYS[9], request_id, cjson.encode({
+            state = 'dead', publish_epoch = epoch,
+            lease_token = supplied_token, failed_at = now, tree_pending = not run_id,
+            coordinator_pending = epoch > 0
+        }))
+    end
     if dead_ttl > 0 then
         local active = tonumber(redis.call("ZCARD", ready_key))
             + tonumber(redis.call("ZCARD", delayed_key))

@@ -71,6 +71,23 @@ class RunRecord:
     activation_stage: str = ActivationStage.UNCLAIMED.value
     termination_fenced_epoch: int = 0
     launch_pending: bool = False
+    execution_exit_code: Optional[int] = None
+
+    def matching_receipt(self) -> Optional[Dict[str, Any]]:
+        receipt = self.terminal_receipt
+        if not isinstance(receipt, dict):
+            return None
+        epoch = receipt.get("owner_epoch")
+        return receipt if epoch is None or int(epoch) == self.owner_epoch else None
+
+    @staticmethod
+    def receipt_status(receipt: Dict[str, Any]) -> RunStatus:
+        """Older receipt files may have an exit code but no explicit status."""
+        try:
+            status = RunStatus(receipt["status"])
+        except (KeyError, ValueError):
+            return RunStatus.SUCCEEDED if receipt.get("exit_code") in (0, "0") else RunStatus.FAILED
+        return status if status.is_terminal else RunStatus.FAILED
 
     def __post_init__(self) -> None:
         raw_stage = (
@@ -116,6 +133,7 @@ class RunRecord:
             ),
             "execution_backend": str(self.execution_backend or "local_process"),
             "execution_ref": self.execution_ref,
+            "execution_exit_code": self.execution_exit_code,
             "termination_unverified": bool(self.termination_unverified),
             "activation_stage": str(
                 self.activation_stage or ActivationStage.UNCLAIMED.value
@@ -170,6 +188,7 @@ class RunRecord:
                 "worker_heartbeat_at": self.worker_heartbeat_at,
                 "execution_backend": str(self.execution_backend or "local_process"),
                 "execution_ref": self.execution_ref,
+                "execution_exit_code": self.execution_exit_code,
                 "termination_unverified": bool(self.termination_unverified),
                 "launch_pending": bool(self.launch_pending),
                 "activation_stage": str(
@@ -215,6 +234,7 @@ class RunRecord:
             terminal_receipt=dict(raw_receipt) if isinstance(raw_receipt, dict) else None,
             execution_backend=str(data.get("execution_backend") or "local_process"),
             execution_ref=data.get("execution_ref"),
+            execution_exit_code=data.get("execution_exit_code"),
             termination_unverified=bool(data.get("termination_unverified", False)),
             activation_stage=str(
                 data.get("activation_stage") or ActivationStage.UNCLAIMED.value

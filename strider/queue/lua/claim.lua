@@ -1,7 +1,7 @@
 -- Atomically promote due delayed tasks and claim up to N ready tasks with unique lease tokens
 -- and monotonically increasing fencing tokens using Redis server TIME.
 -- KEYS: [1] ready, [2] delayed, [3] processing, [4] payload, [5] lease, [6] meta, [7] fence
--- ARGV: [1] worker_id, [2] lease_seconds, [3] count, [4] token_prefix
+-- ARGV: [1] worker_id, [2] lease_seconds, [3] count, [4] token_prefix, [5] failure_run_id (empty for a tree reader)
 
 if redis.replicate_commands then
     pcall(redis.replicate_commands)
@@ -64,6 +64,8 @@ for idx, req_id in ipairs(claimed_ids) do
 
         local attempts = (tonumber(meta_obj.attempts) or 0) + 1
         meta_obj.attempts = attempts
+        -- The lease decides whether a tree reader or a run counter owns failure.
+        meta_obj.failure_run_id = ARGV[5] ~= "" and ARGV[5] or nil
         local priority = tonumber(meta_obj.priority) or 300
         local fencing_token = tonumber(redis.call("INCR", fence_key))
 

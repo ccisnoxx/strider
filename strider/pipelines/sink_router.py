@@ -26,6 +26,7 @@ from concurrent.futures import (
 from dataclasses import dataclass
 from enum import Enum
 import hashlib
+from itertools import chain, islice
 import json
 import threading
 import time
@@ -48,6 +49,7 @@ from strider.core.schema_limits import (
     MAX_PIPELINE_ID_LENGTH,
     validate_bounded_identifier,
 )
+from strider.dedup.redis_item_dedup import RedisItemDedup
 from strider.network.item import Item, UpdateItem
 from strider.pipelines import (
     BasePipeline,
@@ -58,9 +60,9 @@ from strider.pipelines.receipt import (
     IdempotentPipelineWrapper,
     SinkReceiptStore,
     StaleFencingTokenError,
-    default_item_key,
+    is_ordered_write,
     native_idempotency_key,
-    item_operation_key,
+    sink_item_key,
     sink_execution_context,
 )
 from strider.queue.base import Lease, QueueBackend, UncertaintyRecord
@@ -186,11 +188,22 @@ def resolve_pipeline_id(pipeline: BasePipeline, route_label: str = "default") ->
         inner, "pipeline_id", None
     )
     route = str(route_label or "default").strip() or "default"
-    if isinstance(explicit_id, str) and explicit_id.strip():
-        pid = f"{route}:{explicit_id.strip()}"
-    else:
-        pid = f"{route}:{inner.__class__.__module__}.{inner.__class__.__qualname__}"
-    return validate_bounded_identifier(pid, "pipeline_id", MAX_PIPELINE_ID_LENGTH)
+    name = (
+        explicit_id.strip() if isinstance(explicit_id, str) and explicit_id.strip()
+        else f"{inner.__class__.__module__}.{inner.__class__.__qualname__}"
+    )
+    pid = validate_bounded_identifier(f"{route}:{name}", "pipeline_id", MAX_PIPELINE_ID_LENGTH)
+    if ":" in route or ":" in name:
+        # No colon in the framed ID: it cannot alias any ordinary route:name.
+        return "pid2_" + hashlib.sha256(dumps_item_payload([route, name]).encode()).hexdigest()
+    return pid
+
+
+def _route_label(kind: str, names: Sequence[str]) -> str:
+    if len(names) == 1 and "+" not in names[0]:
+        return f"{kind}:{names[0]}"
+    # Neither side of a legacy '+' collision may reuse the old dedup entry.
+    return f"{kind}2:" + dumps_item_payload(list(names))
 
 
 def compute_pipeline_config_version(
@@ -230,6 +243,39 @@ def compute_chunk_digest(
         },
     )
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:24]
+
+
+def _planned_chunks(
+    bucket: Dict[str, Any], batch_size: int, result_digest: str, pipeline_id: str,
+    *, ordered: bool,
+) -> Iterable[Tuple[List[Dict[str, Any]], Optional[int], str, str]]:
+    """Share position and progress identity across worker and direct execution."""
+    size = bucket.get("_sink_batch_size", batch_size)
+    start = bucket.get("item_start")
+    op, table = bucket["operation"], bucket["table"]
+    fields, schema = tuple(bucket["update_keys"]), bucket["schema_version"]
+    if start is None:
+        if ":" not in pipeline_id:
+            raise MigrationError("Ambiguous legacy pipeline ID; verify prior writes before replay")
+        if ordered and len(bucket["rows"]) > 1:
+            rows = bucket["rows"]
+            if len({dumps_item_payload(row) for row in rows}) != len(rows):
+                raise MigrationError("Ambiguous legacy repeated updates; verify prior writes before replay")
+    for index, chunk in enumerate(chunk_rows(bucket["rows"], size)):
+        digest = compute_chunk_digest(op, table, fields, schema, chunk)
+        if start is None:
+            # A persisted pre-plan snapshot must consume its original progress.
+            progress = (
+                f"{result_digest}|{pipeline_id}|{op}|{table}|"
+                f"{','.join(fields)}|v{schema}|{index}:{digest}"
+            )
+        else:
+            identity = dumps_item_payload([result_digest, pipeline_id, start, digest])
+            progress = "seg1:" + hashlib.sha256(identity.encode()).hexdigest()
+        position = start
+        if start is not None:
+            start += len(chunk)
+        yield chunk, position, digest, progress
 
 
 def _canonical_payload_digest(raw_payload: Any) -> str:
@@ -304,11 +350,15 @@ def compute_result_digest(
                 "operation": ev["operation"],
                 "table": ev["table"],
                 "route_label": ev["route_label"],
-                "update_keys": ev["update_keys"],
+                **(
+                    {"item_start": ev["item_start"], "route_names": list(ev["route_names"])}
+                    if "item_start" in ev else {}
+                ),
+                "update_keys": list(ev["update_keys"]),
                 "schema_version": ev["schema_version"],
                 "rows": ev["rows"],
             }
-            for ev in item_events
+            for ev in item_events if "filtered_count" not in ev
         ],
     }
     if post_commit_events:
@@ -365,47 +415,22 @@ class ItemDedupPlan:
     decisions: str = ""
 
 
-def normalize_items_into_buckets(
-    items: List[Item],
-    *,
-    invoke_pre_to_db: bool = True,
-    item_dedup: Optional[Any] = None,
-    allow_legacy_item_pipelines: Optional[bool] = None,
-    dedup_plan: Optional[ItemDedupPlan] = None,
-    replay_decisions: Optional[str] = None,
-) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], bool]:
-    """
-    Aggregate items strictly by the 5-tuple:
-      (operation, table, pipeline_route_id, update_keys, schema_version)
-    so items targeting the same table never leak across default, static `pipeline_routes`,
-    or legacy `item.pipelines` or overwrite each other's UpdateItem update_key.
+@dataclass(slots=True)
+class _ItemCandidate:
+    key: Tuple[str, str, Any, Tuple[str, ...], str]
+    route_label: str
+    route_names: Tuple[str, ...]
+    pipelines: List[Any]
+    row: Optional[Dict[str, Any]]
+    fingerprint: Optional[str]
 
-    Returns `(buckets, serializable_item_events, has_custom_pipelines)`.
-    Static `item.pipeline_routes` do NOT set `has_custom_pipelines` and remain
-    fully replayable in persisted `TaskResult` snapshots.
 
-    When requested, `dedup_plan` records the pre-filter content digest and one
-    selection bit per parsed item. Replays reuse those choices, including rows
-    excluded before the first write, rather than reconsulting mutable dedup state.
-    """
-    if replay_decisions is not None and (
-        len(replay_decisions) != len(items) or set(replay_decisions) - {"0", "1"}
-    ):
-        raise ValueError("Item dedup replay decisions do not match the parsed item list")
-    if invoke_pre_to_db:
-        for item in items:
-            pre_fn = getattr(item, "pre_to_db", None)
-            if callable(pre_fn):
-                pre_fn()
-
-    buckets_by_key: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
+def _item_candidates(
+    items: List[Item], *, allow_legacy_item_pipelines: Optional[bool],
+    deduplicate: bool, raw_digest: Any,
+) -> Iterable[_ItemCandidate]:
     custom_route_labels: Dict[Tuple[str, ...], str] = {}
-    seen_batch_fps: Set[str] = set()
-    has_custom_pipelines = False
-    raw_digest = hashlib.sha256() if dedup_plan is not None else None
-    decisions: List[str] = []
-
-    for item_index, item in enumerate(items):
+    for item in items:
         table = str(item.table_name)
         is_update = isinstance(item, UpdateItem)
         operation = "update" if is_update else "save"
@@ -452,7 +477,6 @@ def normalize_items_into_buckets(
                     "RuntimeContext(pipeline_routes=...) and set item.pipeline_routes, or pass "
                     "PipelineConfig(allow_legacy_item_pipelines=True) temporarily during migration."
                 )
-            has_custom_pipelines = True
             instance_sig = tuple(
                 str(
                     getattr(p, "pipeline_id", None)
@@ -469,25 +493,20 @@ def normalize_items_into_buckets(
                     if isinstance(pid_val, str) and pid_val.strip()
                 ]
                 if len(explicit_ids) == len(pipe_list):
-                    custom_route_labels[instance_sig] = (
-                        "custom:" + "+".join(explicit_ids)
-                    )
+                    custom_route_labels[instance_sig] = _route_label("custom", explicit_ids)
                 else:
                     custom_route_labels[instance_sig] = (
                         f"custom_r{len(custom_route_labels)}"
                     )
             route_label = custom_route_labels[instance_sig]
-            is_custom = True
         elif route_names:
             pipe_list = []
             route_key = ("routes", route_names)
-            route_label = "routes:" + "+".join(route_names)
-            is_custom = False
+            route_label = _route_label("routes", route_names)
         else:
             pipe_list = []
             route_key = "default"
             route_label = "default"
-            is_custom = False
 
         row = None
         if raw_digest is not None:
@@ -503,54 +522,145 @@ def normalize_items_into_buckets(
                 },
             ).encode("utf-8")
             raw_digest.update(str(len(raw)).encode("ascii") + b":" + raw)
-        accepted = replay_decisions is None or replay_decisions[item_index] == "1"
-        fp_to_record: Optional[str] = None
-        if not is_update and item_dedup is not None:
+        scoped_fp = None
+        if deduplicate and not is_update:
             fp = item.fingerprint
             if fp is not None:
                 scoped_fp = compute_scoped_item_dedup_key(
-                    table=table,
-                    route_label=route_label,
-                    schema_version=schema_version,
+                    table=table, route_label=route_label, schema_version=schema_version,
                     item_fingerprint=fp,
                 )
-                if replay_decisions is None:
-                    accepted = not (
-                        scoped_fp in seen_batch_fps or item_dedup.get(scoped_fp)
-                    )
-                if accepted:
-                    seen_batch_fps.add(scoped_fp)
-                fp_to_record = scoped_fp
+        yield _ItemCandidate(
+            (operation, table, route_key, update_keys, schema_version),
+            route_label, route_names, pipe_list, row, scoped_fp,
+        )
 
+
+def _prefetch_redis_hits(
+    candidates: Iterable[_ItemCandidate], backend: RedisItemDedup, seen: Set[str],
+) -> Iterable[_ItemCandidate]:
+    """Keep at most one Redis read window alive, including rows later filtered out."""
+    stream = iter(candidates)
+    while window := list(islice(stream, backend.READ_BATCH_SIZE)):
+        keys = list(dict.fromkeys(
+            c.fingerprint for c in window if c.fingerprint is not None and c.fingerprint not in seen
+        ))
+        if keys:
+            hits = backend.get(keys)
+            if not isinstance(hits, list) or len(hits) != len(keys):
+                raise ValueError("Redis Item dedup returned an incomplete batch")
+            seen.update(key for key, hit in zip(keys, hits) if hit)
+        # The consumer records accepted fingerprints before the next window.
+        yield from window
+
+
+def normalize_items_into_buckets(
+    items: List[Item],
+    *,
+    invoke_pre_to_db: bool = True,
+    item_dedup: Optional[Any] = None,
+    allow_legacy_item_pipelines: Optional[bool] = None,
+    dedup_plan: Optional[ItemDedupPlan] = None,
+    replay_decisions: Optional[str] = None,
+    check_targets: Optional[Callable[[Iterable[Dict[str, Any]]], None]] = None,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], bool]:
+    """
+    Coalesce only contiguous items with the same 5-tuple:
+      (operation, table, pipeline_route_id, update_keys, schema_version)
+    so items targeting the same table never leak across default, static `pipeline_routes`,
+    or legacy `item.pipelines` or overwrite each other's UpdateItem update_key.
+
+    Returns `(buckets, serializable_item_events, has_custom_pipelines)`.
+    Static `item.pipeline_routes` do NOT set `has_custom_pipelines` and remain
+    fully replayable in persisted `TaskResult` snapshots.
+
+    When requested, `dedup_plan` records the pre-filter content digest and one
+    selection bit per parsed item. Replays reuse those choices, including rows
+    excluded before the first write, rather than reconsulting mutable dedup state.
+    """
+    if replay_decisions is not None and (
+        len(replay_decisions) != len(items) or set(replay_decisions) - {"0", "1"}
+    ):
+        raise ValueError("Item dedup replay decisions do not match the parsed item list")
+    if invoke_pre_to_db:
+        for item in items:
+            pre_fn = getattr(item, "pre_to_db", None)
+            if callable(pre_fn):
+                pre_fn()
+
+    buckets: List[Dict[str, Any]] = []
+    previous_key: Optional[Tuple[Any, ...]] = None
+    seen_batch_fps: Set[str] = set()
+    has_custom_pipelines = False
+    raw_digest = hashlib.sha256() if dedup_plan is not None else None
+    decisions: List[str] = []
+    filtered_routes: Dict[Tuple[str, ...], int] = {}
+
+    candidates = _item_candidates(
+        items, allow_legacy_item_pipelines=allow_legacy_item_pipelines,
+        deduplicate=item_dedup is not None, raw_digest=raw_digest,
+    )
+    # Only the Redis implementation promises a vector read. Scalar custom
+    # backends stay streaming, and a replay must never read mutable state.
+    scalar_backend = item_dedup
+    if replay_decisions is None and isinstance(item_dedup, RedisItemDedup):
+        candidates = _prefetch_redis_hits(candidates, item_dedup, seen_batch_fps)
+        scalar_backend = None
+
+    for item_index, candidate in enumerate(candidates):
+        if candidate.pipelines:
+            has_custom_pipelines = True
+        fp = candidate.fingerprint
+        accepted = replay_decisions is None or replay_decisions[item_index] == "1"
+        if fp is not None and replay_decisions is None:
+            accepted = fp not in seen_batch_fps and (
+                scalar_backend is None or not scalar_backend.get(fp)
+            )
+            if accepted:
+                seen_batch_fps.add(fp)
         if dedup_plan is not None:
             decisions.append("1" if accepted else "0")
         if not accepted:
+            if not candidate.pipelines:
+                names = candidate.route_names
+                filtered_routes[names] = filtered_routes.get(names, 0) + 1
+            # A segment's row offsets must remain original parser positions.
+            previous_key = None
             continue
 
-        bucket_key = (operation, table, route_key, update_keys, schema_version)
-        bucket = buckets_by_key.get(bucket_key)
-        if bucket is None:
-            bucket = {
+        if candidate.key != previous_key:
+            previous_key = candidate.key
+            operation, table, _, update_keys, schema_version = candidate.key
+            buckets.append({
+                "item_start": item_index,
                 "operation": operation,
                 "table": table,
-                "route_label": route_label,
-                "route_names": route_names,
+                "route_label": candidate.route_label,
+                "route_names": candidate.route_names,
                 "update_keys": update_keys,
                 "schema_version": schema_version,
                 "rows": [],
                 "fingerprints": [],
-                "is_custom": is_custom,
-                "custom_pipelines": pipe_list,
-            }
-            buckets_by_key[bucket_key] = bucket
+                "is_custom": bool(candidate.pipelines),
+                "custom_pipelines": candidate.pipelines,
+            })
 
-        bucket["rows"].append(row if row is not None else dict(item.to_dict))
-        if fp_to_record is not None:
-            bucket["fingerprints"].append(fp_to_record)
+        bucket = buckets[-1]
+        bucket["rows"].append(candidate.row if candidate.row is not None else dict(items[item_index].to_dict))
+        if fp is not None:
+            bucket["fingerprints"].append(fp)
 
-    buckets = list(buckets_by_key.values())
+    # Keep route evidence even when no rows survived dedup. These events never
+    # enter the write digest or become chunks, including on a legacy retry.
+    filtered = [
+        {"route_names": list(names), "filtered_count": count}
+        for names, count in filtered_routes.items()
+    ]
+    if check_targets is not None:
+        check_targets(chain(buckets, filtered))
     item_events = [
         {
+            "item_start": b["item_start"],
             "operation": b["operation"],
             "table": b["table"],
             "route_label": b["route_label"],
@@ -562,10 +672,33 @@ def normalize_items_into_buckets(
         }
         for b in buckets
     ]
+    item_events.extend(filtered)
     if dedup_plan is not None and raw_digest is not None:
         dedup_plan.raw_digest = raw_digest.hexdigest()
         dedup_plan.decisions = "".join(decisions)
     return buckets, item_events, has_custom_pipelines
+
+
+def _check_legacy_order(buckets: List[Dict[str, Any]]) -> None:
+    """Global grouping cannot prove whether a later write split an earlier group."""
+    grouped = set()
+    seen = set()
+    for bucket in buckets:
+        if "item_start" in bucket:
+            continue
+        routes = bucket.get("route_names") or ("default",)
+        if any("+" in name or ":" in name for name in routes):
+            raise MigrationError("Ambiguous legacy route; verify prior writes before replay")
+        if bucket["operation"] != "update":
+            continue
+        for route in routes:
+            target = (bucket["table"], route)
+            key = (target, tuple(bucket["update_keys"]), bucket["schema_version"])
+            if target in grouped or key in seen:
+                raise MigrationError("Ambiguous legacy update order; verify prior writes before replay")
+            seen.add(key)
+            if len(bucket["rows"]) > 1:
+                grouped.add(target)
 
 
 def buckets_from_item_events(
@@ -573,16 +706,21 @@ def buckets_from_item_events(
 ) -> List[Dict[str, Any]]:
     buckets: List[Dict[str, Any]] = []
     for ev in item_events:
+        if "filtered_count" in ev:
+            continue
         raw_rnames = ev.get("route_names") or ()
         route_names = tuple(
             str(r).strip() for r in raw_rnames if r is not None and str(r).strip()
         )
         route_label = str(ev.get("route_label", "default"))
         if not route_names and route_label.startswith("routes:"):
-            parsed = [p.strip() for p in route_label[len("routes:") :].split("+") if p.strip()]
-            route_names = tuple(parsed)
+            name = route_label[len("routes:") :]
+            if "+" in name:
+                raise MigrationError("Ambiguous legacy route label without route_names; verify prior writes")
+            route_names = (name,)
         buckets.append(
             {
+                **({"item_start": ev["item_start"]} if "item_start" in ev else {}),
                 "operation": str(ev["operation"]),
                 "table": str(ev["table"]),
                 "route_label": route_label,
@@ -663,10 +801,9 @@ def _invoke_pipeline_chunk(
         if callable(native_hook):
             idem_keys: List[str] = []
             for idx, row in enumerate(chunk):
-                raw_k = default_item_key(table, row, idx)
                 idem_keys.append(native_idempotency_key(
                     execution_context.run_id, execution_context.request_id,
-                    item_operation_key(raw_k, op, update_keys),
+                    sink_item_key(execution_context, pipeline, table, row, idx, op, update_keys),
                 ))
             return bool(
                 native_hook(
@@ -707,6 +844,8 @@ def execute_buckets_for_pipelines(
     if not buckets:
         return True
 
+    if "item_start" not in buckets[0]:
+        _check_legacy_order(buckets)
     fencing_token = (
         int(getattr(lease, "fencing_token", 0) or 0) if lease is not None else 0
     )
@@ -719,59 +858,34 @@ def execute_buckets_for_pipelines(
         table: str = bucket["table"]
         route_label: str = bucket["route_label"]
         update_keys: Tuple[str, ...] = tuple(bucket["update_keys"])
-        schema_version: str = bucket["schema_version"]
 
-        target_pipelines: Sequence[BasePipeline]
-        if bucket["is_custom"]:
-            raw_custom = bucket["custom_pipelines"]
-            if receipt_store is not None:
-                target_pipelines = [
-                    pipe
-                    if isinstance(pipe, IdempotentPipelineWrapper)
-                    else IdempotentPipelineWrapper(
-                        pipe,
-                        receipt_store,
-                        pipeline_name=resolve_pipeline_id(pipe, route_label),
-                    )
-                    for pipe in raw_custom
-                ]
-            else:
-                target_pipelines = raw_custom
-        else:
-            target_pipelines = default_pipelines
+        target_pipelines = bucket["custom_pipelines"] if bucket["is_custom"] else default_pipelines
 
-        if not target_pipelines:
-            continue
-
-        keys_sig = ",".join(update_keys)
         for pipeline in target_pipelines:
             if lease is not None and lease.is_stale:
                 return False
 
             pipeline_id = resolve_pipeline_id(pipeline, route_label)
+            if receipt_store is not None and not isinstance(pipeline, IdempotentPipelineWrapper):
+                pipeline = IdempotentPipelineWrapper(pipeline, receipt_store, pipeline_name=pipeline_id)
             guarantee = resolve_delivery_guarantee(pipeline, receipt_store)
+            ordered = is_ordered_write(pipeline, op)
+            scope_keys = ordered or route_label != "default" or len(target_pipelines) > 1
 
-            with sink_execution_context(
-                run_id=run_id,
-                request_id=request_id,
-                fencing_token=fencing_token,
-            ) as exec_ctx:
-                for chunk_idx, chunk in enumerate(chunk_rows(
-                    rows, bucket.get("_sink_batch_size", batch_max_size)
-                )):
-                    if lease is not None and lease.is_stale:
-                        return False
-
-                    chunk_digest = compute_chunk_digest(
-                        op, table, update_keys, schema_version, chunk
-                    )
-                    progress_key = (
-                        f"{result_digest}|{pipeline_id}|{op}|{table}|"
-                        f"{keys_sig}|v{schema_version}|{chunk_idx}:{chunk_digest}"
-                    )
-                    if progress_key in committed_pipelines:
-                        continue
-
+            for chunk, item_start, chunk_digest, progress_key in _planned_chunks(
+                bucket, batch_max_size, result_digest, pipeline_id, ordered=ordered
+            ):
+                if lease is not None and lease.is_stale:
+                    return False
+                if progress_key in committed_pipelines:
+                    continue
+                with sink_execution_context(
+                    run_id=run_id,
+                    request_id=request_id,
+                    fencing_token=fencing_token,
+                    item_start=item_start,
+                    target_id=pipeline_id if scope_keys and item_start is not None else "",
+                ) as exec_ctx:
                     ok = _invoke_pipeline_chunk(
                         pipeline,
                         op=op,
@@ -780,41 +894,41 @@ def execute_buckets_for_pipelines(
                         update_keys=update_keys,
                         execution_context=exec_ctx,
                     )
-                    if not ok:
-                        return False
+                if not ok:
+                    return False
 
-                    if lease_token:
-                        p_status, p_exc = _persist_pipeline_progress_with_retry(
-                            queue,
-                            request_id,
-                            progress_key,
-                            lease_token=lease_token,
-                            lease=lease,
-                            retries=progress_persist_retries,
-                            backoff_seconds=progress_persist_backoff_seconds,
+                if lease_token:
+                    p_status, p_exc = _persist_pipeline_progress_with_retry(
+                        queue,
+                        request_id,
+                        progress_key,
+                        lease_token=lease_token,
+                        lease=lease,
+                        retries=progress_persist_retries,
+                        backoff_seconds=progress_persist_backoff_seconds,
+                    )
+                    if p_status == "stale":
+                        return False
+                    if p_status == "unknown":
+                        err_msg = (
+                            f"Failed to persist pipeline commit progress after retries "
+                            f"request_id={request_id} progress_key={progress_key}: "
+                            f"{redact_exception(p_exc) if p_exc else 'unknown error'}"
                         )
-                        if p_status == "stale":
-                            return False
-                        if p_status == "unknown":
-                            err_msg = (
-                                f"Failed to persist pipeline commit progress after retries "
-                                f"request_id={request_id} progress_key={progress_key}: "
-                                f"{redact_exception(p_exc) if p_exc else 'unknown error'}"
+                        log.error(err_msg)
+                        raise SinkCommitUncertaintyError(
+                            SinkCommitResult(
+                                status=SinkCommitStatus.COMMITTED_BUT_PROGRESS_UNKNOWN,
+                                pipeline_id=pipeline_id,
+                                progress_key=progress_key,
+                                delivery_guarantee=guarantee,
+                                table=table,
+                                chunk_digest=chunk_digest,
+                                error=err_msg,
+                                in_flight_timeout=False,
                             )
-                            log.error(err_msg)
-                            raise SinkCommitUncertaintyError(
-                                SinkCommitResult(
-                                    status=SinkCommitStatus.COMMITTED_BUT_PROGRESS_UNKNOWN,
-                                    pipeline_id=pipeline_id,
-                                    progress_key=progress_key,
-                                    delivery_guarantee=guarantee,
-                                    table=table,
-                                    chunk_digest=chunk_digest,
-                                    error=err_msg,
-                                    in_flight_timeout=False,
-                                )
-                            )
-                    committed_pipelines.add(progress_key)
+                        )
+                committed_pipelines.add(progress_key)
 
     if item_dedup is not None:
         all_fps = [fp for b in buckets for fp in b.get("fingerprints", ())]
@@ -857,20 +971,7 @@ def execute_pipelines_for_items(
     else:
         if not buckets:
             return True
-        effective_digest = result_digest or compute_result_digest(
-            [],
-            [
-                {
-                    "operation": b["operation"],
-                    "table": b["table"],
-                    "route_label": b["route_label"],
-                    "update_keys": list(b["update_keys"]),
-                    "schema_version": b["schema_version"],
-                    "rows": b["rows"],
-                }
-                for b in buckets
-            ],
-        )
+        effective_digest = result_digest or compute_result_digest([], buckets)
 
     return execute_buckets_for_pipelines(
         pipelines,
@@ -1207,6 +1308,8 @@ class _PerSinkWorker:
                     fencing_token=fencing_token,
                     deadline=deadline,
                     cancel_event=cancel_event,
+                    item_start=job["item_start"],
+                    target_id=effective_pid if job["item_start"] is not None else "",
                 ) as exec_ctx:
                     ok = _invoke_pipeline_chunk(
                         pipeline,
@@ -1392,6 +1495,7 @@ class _PerSinkWorker:
         stop_event: Optional[threading.Event] = None,
         timeout_seconds: Optional[float] = None,
         chunk_digest: str = "",
+        item_start: Optional[int] = None,
         logical_pipeline_id: Optional[str] = None,
         pipeline_override: Optional[BasePipeline] = None,
         delivery_guarantee_override: Optional[str] = None,
@@ -1442,6 +1546,7 @@ class _PerSinkWorker:
             "settle_lock": threading.Lock(),
             "settled": False,
             "logical_pipeline_id": effective_pid,
+            "item_start": item_start,
             "delivery_guarantee": effective_guarantee,
             "pipeline": effective_pipeline,
         }
@@ -1680,6 +1785,10 @@ class _SinkRouter:
         self._cfg = pipeline_config
         self._receipt_store = receipt_store
         self._require_idempotent_sinks = bool(require_idempotent_sinks)
+        self.check_item_targets = (
+            self._check_item_targets if getattr(pipeline_config, "require_item_targets", False) else None
+        )
+        self.unrouted_items = 0
 
         self._maxsize = max(
             1,
@@ -1799,6 +1908,8 @@ class _SinkRouter:
                             f"pipeline_routes key must be a non-empty string, got {raw_rname!r}"
                         )
                     rname = raw_rname.strip()
+                    if rname in self._named_route_slots:
+                        raise ValueError(f"Duplicate normalized pipeline route {rname!r}")
                     if rname == "default" and self._default_slots:
                         raise ValueError(
                             "pipeline_routes cannot redefine 'default' when default pipelines "
@@ -2039,6 +2150,33 @@ class _SinkRouter:
         if route_name == "default":
             return True
         return route_name in self._named_route_slots
+
+    def _route_slots(self, name: str) -> Optional[List[List[Tuple[str, _PerSinkWorker]]]]:
+        return self._default_slots if name == "default" else self._named_route_slots.get(name)
+
+    def _check_item_targets(self, events: Iterable[Dict[str, Any]]) -> None:
+        missing: Set[str] = set()
+        unrouted = 0
+        for event in events:
+            if event.get("is_custom"):
+                continue
+            # A factory must provide a target for every concurrency slot: hashing
+            # a different request to an empty slot must never turn into success.
+            invalid = False
+            for name in event.get("route_names") or ("default",):
+                slots = self._route_slots(name)
+                if not slots or not all(slots):
+                    missing.add(name)
+                    invalid = True
+            if invalid:
+                unrouted += event["filtered_count"] if "filtered_count" in event else len(event["rows"])
+        if unrouted:
+            with self._lock:
+                self.unrouted_items += unrouted
+            raise MigrationError(
+                f"require_item_targets=True: {unrouted} Item(s) missing a Pipeline for "
+                f"route(s) {sorted(missing)!r}. Configure the target or set item.pipeline_routes."
+            )
 
     @staticmethod
     def _select_slot(
@@ -2285,6 +2423,7 @@ class _SinkRouter:
                 invoke_pre_to_db=invoke_pre_to_db,
                 item_dedup=item_dedup,
                 allow_legacy_item_pipelines=self._allow_legacy_item_pipelines,
+                check_targets=self.check_item_targets,
             )
             if not buckets:
                 return SinkCommitResult(
@@ -2300,21 +2439,13 @@ class _SinkRouter:
                     pipeline_id="",
                     progress_key="",
                 )
-            effective_digest = result_digest or compute_result_digest(
-                [],
-                [
-                    {
-                        "operation": b["operation"],
-                        "table": b["table"],
-                        "route_label": b["route_label"],
-                        "update_keys": list(b["update_keys"]),
-                        "schema_version": b["schema_version"],
-                        "rows": b["rows"],
-                    }
-                    for b in buckets
-                ],
-            )
+            # Persisted TaskResult / TaskDispatch plans bypass normalization.
+            if self.check_item_targets is not None:
+                self.check_item_targets(buckets)
+            effective_digest = result_digest or compute_result_digest([], buckets)
 
+        if "item_start" not in buckets[0]:
+            _check_legacy_order(buckets)
         fencing_token = (
             int(getattr(lease, "fencing_token", 0) or 0) if lease is not None else 0
         )
@@ -2328,9 +2459,6 @@ class _SinkRouter:
             route_label: str = bucket["route_label"]
             route_names: Tuple[str, ...] = tuple(bucket.get("route_names") or ())
             update_keys: Tuple[str, ...] = tuple(bucket["update_keys"])
-            schema_version: str = bucket["schema_version"]
-
-            keys_sig = ",".join(update_keys)
 
             def _run_target_chunks(
                 pipeline_id: str,
@@ -2347,9 +2475,14 @@ class _SinkRouter:
                         delivery_guarantee=guarantee_override or worker.delivery_guarantee,
                         table=table,
                     )
-                for chunk_idx, chunk in enumerate(chunk_rows(
-                    rows, bucket.get("_sink_batch_size", batch_max_size)
-                )):
+                ordered = is_ordered_write(pipe_override if pipe_override is not None else worker.pipeline, op)
+                # Keep the unambiguous legacy single-default save key. Routed
+                # targets may share a receipt store or native key namespace.
+                scope_keys = ordered or route_label != "default" or len(self._default_workers) > 1
+                target_request_id = bucket.get("_seed_request_id", request_id) if ordered else request_id
+                for chunk, item_start, chunk_digest, progress_key in _planned_chunks(
+                    bucket, batch_max_size, effective_digest, pipeline_id, ordered=ordered
+                ):
                     if lease is not None and lease.is_stale:
                         return SinkCommitResult(
                             status=SinkCommitStatus.STALE,
@@ -2359,13 +2492,6 @@ class _SinkRouter:
                             or worker.delivery_guarantee,
                             table=table,
                         )
-                    chunk_digest = compute_chunk_digest(
-                        op, table, update_keys, schema_version, chunk
-                    )
-                    progress_key = (
-                        f"{effective_digest}|{pipeline_id}|{op}|{table}|"
-                        f"{keys_sig}|v{schema_version}|{chunk_idx}:{chunk_digest}"
-                    )
                     if progress_key in committed_pipelines:
                         continue
                     res = worker.execute_chunk_result(
@@ -2373,7 +2499,7 @@ class _SinkRouter:
                         table=table,
                         chunk=chunk,
                         update_keys=update_keys,
-                        request_id=request_id,
+                        request_id=target_request_id,
                         lease_token=lease_token,
                         progress_key=progress_key,
                         queue=queue,
@@ -2383,6 +2509,7 @@ class _SinkRouter:
                         stop_event=stop_event,
                         chunk_digest=chunk_digest,
                         logical_pipeline_id=pipeline_id,
+                        item_start=item_start if scope_keys else None,
                         pipeline_override=pipe_override,
                         delivery_guarantee_override=guarantee_override,
                         breaker_override=breaker_override,
@@ -2414,21 +2541,14 @@ class _SinkRouter:
                         return non_ok
             else:
                 targets: List[Tuple[str, _PerSinkWorker]] = []
-                if route_names:
-                    for rname in route_names:
-                        slots = (
-                            self._default_slots
-                            if rname == "default"
-                            else self._named_route_slots.get(rname)
+                for rname in route_names or ("default",):
+                    slots = self._route_slots(rname)
+                    if slots is None:
+                        raise KeyError(
+                            f"Unknown pipeline route {rname!r}; registered routes: "
+                            f"{sorted(self._named_route_slots.keys())}"
                         )
-                        if slots is None:
-                            raise KeyError(
-                                f"Unknown pipeline route {rname!r}; registered routes: "
-                                f"{sorted(self._named_route_slots.keys())}"
-                            )
-                        targets.extend(self._select_slot(slots, request_id))
-                else:
-                    targets.extend(self._select_slot(self._default_slots, request_id))
+                    targets.extend(self._select_slot(slots, request_id))
 
                 for pipeline_id, worker in targets:
                     non_ok = _run_target_chunks(pipeline_id, worker, None, None, None)

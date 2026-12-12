@@ -443,7 +443,7 @@ class TaskDispatchStore(ABC):
        BEFORE any request is enqueued into Queue V2.
     2. Cross-task request_id collisions raise `TaskDispatchDuplicateConflictError` instead
        of silently dropping a node and falsely ACKing the source task.
-    3. Lease takeover for the SAME (run_id, batch_id, batch_epoch, task_stable_key) atomically supersedes
+    3. Lease takeover for the SAME (run_id, batch_id, batch_epoch, task_stable_key, requeue_epoch) atomically supersedes
        prior dispatches, inherits receipts and intent only in the same round, and migrates ALL non-ABORTED root
        AND descendant child request-tree nodes to the new dispatch.
     4. A `TreeCompletionDecision` ("ack" | "nack_dead") is emitted AT MOST ONCE, strictly
@@ -730,6 +730,11 @@ class TaskDispatchStore(ABC):
             "oldest_settled_age_seconds": None,
         }
 
+    def has_run_dispatches(self, run_id: str) -> bool:
+        """Evidence of a pre-ledger run, even after all its claims were settled."""
+        stats = self.retention_stats(run_id)
+        return any(stats.get(k) for k in ("active", "unsettled", "settled_retained"))
+
     def close(self) -> None:
         pass
 
@@ -758,13 +763,15 @@ class InMemoryTaskDispatchStore(TaskDispatchStore):
             self._requeue_epochs[key] = nxt
             return nxt
 
-    def bump_requeue_epoch_for_dispatch(self, dispatch_id: str) -> int:
+    def bump_requeue_epoch_for_dispatch(self, dispatch_id: str, *, receipt: str = "") -> int:
         with self._lock:
             d = self._dispatches.get(dispatch_id)
             if d is None:
                 return 0
             key = (d["run_id"], d["batch_id"], d["task_stable_key"])
             self._requeue_epochs[key] = max(self._requeue_epochs.get(key, 0), d["requeue_epoch"] + 1)
+            if receipt:
+                self._applied_intents.add(receipt)
             return self._requeue_epochs[key]
 
     def _to_record(self, d: Dict[str, Any]) -> TaskDispatchRecord:
@@ -875,6 +882,7 @@ class InMemoryTaskDispatchStore(TaskDispatchStore):
                             prev_disp["task_stable_key"] == record.task_stable_key
                             and prev_disp["batch_id"] == record.batch_id
                             and prev_disp.get("batch_epoch") == record.batch_epoch
+                            and prev_disp["requeue_epoch"] == record.requeue_epoch
                         )
                         if not same_task:
                             raise TaskDispatchDuplicateConflictError(
@@ -883,8 +891,8 @@ class InMemoryTaskDispatchStore(TaskDispatchStore):
                                 f"for task_id={record.task_id!r}"
                             )
 
-            # Supersede prior dispatches for the SAME (run_id, batch_id, batch_epoch, task_stable_key)
-            # AND collect ALL their non-ABORTED root & descendant child nodes to migrate!
+            # Only a lease takeover inherits a tree. Earlier rounds retain their
+            # own terminal nodes and any unacknowledged source intent until GC.
             inherited_seed_committed = bool(record.seed_items_committed)
             intent = record.state_intent
             superseded_prior = False
@@ -897,10 +905,11 @@ class InMemoryTaskDispatchStore(TaskDispatchStore):
                     and other["task_stable_key"] == record.task_stable_key
                     and other["dispatch_id"] != record.dispatch_id
                 ):
+                    if other["requeue_epoch"] != record.requeue_epoch:
+                        continue
                     superseded_prior = True
-                    if other["requeue_epoch"] == record.requeue_epoch:
-                        inherited_seed_committed |= other["seed_items_committed"]
-                        intent = other.get("state_intent") or intent
+                    inherited_seed_committed |= other["seed_items_committed"]
+                    intent = other.get("state_intent") or intent
                     if other["status"].is_active or (
                         other["status"]
                         in (TaskDispatchStatus.COMPLETED, TaskDispatchStatus.FAILED, TaskDispatchStatus.ABORTED)
@@ -1253,6 +1262,7 @@ class InMemoryTaskDispatchStore(TaskDispatchStore):
                             prev_disp["task_stable_key"] == d["task_stable_key"]
                             and prev_disp["batch_id"] == d["batch_id"]
                             and prev_disp.get("batch_epoch") == d.get("batch_epoch")
+                            and prev_disp["requeue_epoch"] == d["requeue_epoch"]
                         )
                         if not same_task:
                             raise TaskDispatchDuplicateConflictError(
@@ -1316,6 +1326,7 @@ class InMemoryTaskDispatchStore(TaskDispatchStore):
                                 prev_disp["task_stable_key"] == d["task_stable_key"]
                                 and prev_disp["batch_id"] == d["batch_id"]
                                 and prev_disp.get("batch_epoch") == d.get("batch_epoch")
+                                and prev_disp["requeue_epoch"] == d["requeue_epoch"]
                             )
                             if not same_task:
                                 raise TaskDispatchDuplicateConflictError(
@@ -1836,7 +1847,7 @@ class MysqlTaskDispatchStore(TaskDispatchStore):
             else []
         )
         item_events = (
-            safe_loads(item_json, allow_legacy_literal=False, restore_bytes=True)
+            safe_loads(item_json, allow_legacy_literal=False, restore_item_types=True)
             if item_json
             else []
         )
@@ -1977,7 +1988,7 @@ class MysqlTaskDispatchStore(TaskDispatchStore):
 
         return self._run_tx(lambda conn, cursor: self.advance_round_on_cursor(cursor, dispatch_id))
 
-    def advance_round_on_cursor(self, cursor: Any, dispatch_id: str) -> int:
+    def advance_round_on_cursor(self, cursor: Any, dispatch_id: str, *, receipt: str = "") -> int:
         """Use the source's transaction when returning the task to the pending set."""
         cursor.execute(
             f"SELECT `run_id`, `batch_id`, `task_stable_key`, `requeue_epoch` "
@@ -1988,6 +1999,8 @@ class MysqlTaskDispatchStore(TaskDispatchStore):
         if not row:
             return 0
         key, target = tuple(row[:3]), int(row[3]) + 1
+        if receipt:
+            self._insert_intent_receipt(cursor, receipt, time.time())
         cursor.execute(
             f"INSERT IGNORE INTO `{self._requeue_epoch_table}` "
             "(`run_id`, `batch_id`, `task_stable_key`, `epoch`, `updated_at`) "
@@ -2043,7 +2056,7 @@ class MysqlTaskDispatchStore(TaskDispatchStore):
                 req_ids.append(rid)
 
         req_json = safe_dumps(list(record.request_events), allow_bytes_envelope=True)
-        item_json = safe_dumps(list(record.item_events), allow_bytes_envelope=True)
+        item_json = safe_dumps(list(record.item_events), allow_item_types=True)
         event_json = safe_dumps(list(record.event_events), allow_bytes_envelope=True)
         now = time.time()
 
@@ -2090,8 +2103,8 @@ class MysqlTaskDispatchStore(TaskDispatchStore):
                 for r in raw_prior_rows
                 if (int(r[2]) if r[2] is not None else None) == record.batch_epoch
             ]
-            prior_dispatch_ids = [str(r[0]) for r in prior_rows]
             same_round = [r for r in prior_rows if int(r[3] or 0) == record.requeue_epoch]
+            prior_dispatch_ids = {str(r[0]) for r in same_round}
             inherited_seed = bool(record.seed_items_committed) or any(r[1] for r in same_round)
             intent = next((str(r[4]) for r in same_round if r[4]), record.state_intent)
             superseded_prior = bool(prior_dispatch_ids)
@@ -2126,6 +2139,7 @@ class MysqlTaskDispatchStore(TaskDispatchStore):
                         str(prev_skey or "") == record.task_stable_key
                         and str(prev_bid or "") == record.batch_id
                         and prev_bep_norm == record.batch_epoch
+                        and str(prev_disp_id) in prior_dispatch_ids
                     )
                     if not same_task:
                         raise TaskDispatchDuplicateConflictError(
@@ -2172,8 +2186,8 @@ class MysqlTaskDispatchStore(TaskDispatchStore):
                 ),
             )
 
-            # 5. Supersede prior dispatches & migrate ALL non-ABORTED root AND descendant child nodes!
-            for p_disp_id in prior_dispatch_ids:
+            # 5. Retain earlier rounds, including any unacknowledged state intent.
+            for p_disp_id in sorted(prior_dispatch_ids):
                 cursor.execute(
                     f"UPDATE `{self._dispatch_table}` "
                     "SET `status` = 'ABORTED', `source_settled` = 1, `updated_at` = %s "
@@ -2310,6 +2324,12 @@ class MysqlTaskDispatchStore(TaskDispatchStore):
 
         return self._run_tx(_op)
 
+    def _insert_intent_receipt(self, cursor: Any, signature: str, now: float) -> None:
+        cursor.execute(
+            f"INSERT IGNORE INTO `{self._intent_receipts_table}` (`signature`, `applied_at`) VALUES (%s, %s)",
+            (signature, now),
+        )
+
     def mark_intent_applied(self, dispatch_id: str, state_intent: str) -> bool:
         self.ensure_schema()
         signature = event_receipt_signature(safe_loads(state_intent))
@@ -2323,10 +2343,7 @@ class MysqlTaskDispatchStore(TaskDispatchStore):
             if row is None or not row[0] or event_receipt_signature(safe_loads(row[0])) != signature:
                 return False
             now = time.time()
-            cursor.execute(
-                f"INSERT IGNORE INTO `{self._intent_receipts_table}` (`signature`, `applied_at`) VALUES (%s, %s)",
-                (signature, now),
-            )
+            self._insert_intent_receipt(cursor, signature, now)
             cursor.execute(
                 f"UPDATE `{self._dispatch_table}` SET `source_settled` = 1, `updated_at` = %s WHERE `dispatch_id` = {_EXACT_ID}",
                 (now, dispatch_id),
@@ -2586,6 +2603,7 @@ class MysqlTaskDispatchStore(TaskDispatchStore):
         parent_skey: Any,
         parent_bid: Any,
         parent_bep_norm: Optional[int],
+        parent_round: int,
     ) -> bool:
         """
         Inspect existing owner of `(run_id, child_request_id)` after `INSERT IGNORE` affected 0 rows.
@@ -2594,7 +2612,7 @@ class MysqlTaskDispatchStore(TaskDispatchStore):
         """
         cursor.execute(
             f"SELECT n.`dispatch_id`, n.`status`, d.`task_id`, d.`task_stable_key`, "
-            f"d.`batch_id`, d.`batch_epoch` "
+            f"d.`batch_id`, d.`batch_epoch`, d.`requeue_epoch` "
             f"FROM `{self._tree_table}` n "
             f"LEFT JOIN `{self._dispatch_table}` d ON n.`dispatch_id` = d.`dispatch_id` "
             f"WHERE n.`run_id` = {_EXACT_ID} AND n.`request_id` = {_EXACT_ID}",
@@ -2604,12 +2622,13 @@ class MysqlTaskDispatchStore(TaskDispatchStore):
         if erow is None:
             return False
         if str(erow[1]) != TreeNodeStatus.ABORTED.value:
-            prev_disp_id, _, prev_tid, prev_skey, prev_bid, prev_bep = erow
+            prev_disp_id, _, prev_tid, prev_skey, prev_bid, prev_bep, prev_round = erow
             prev_bep_norm = int(prev_bep) if prev_bep is not None else None
             same_task = (
                 str(prev_skey or "") == str(parent_skey or "")
                 and str(prev_bid or "") == str(parent_bid or "")
                 and prev_bep_norm == parent_bep_norm
+                and int(prev_round or 0) == parent_round
             )
             if not same_task:
                 raise TaskDispatchDuplicateConflictError(
@@ -2643,7 +2662,7 @@ class MysqlTaskDispatchStore(TaskDispatchStore):
             # Strict lock order: dispatch_table FIRST, then tree_table
             cursor.execute(
                 f"SELECT `task_id`, `claim_token`, `status`, `task_stable_key`, "
-                f"`batch_id`, `batch_epoch` FROM `{self._dispatch_table}` "
+                f"`batch_id`, `batch_epoch`, `requeue_epoch` FROM `{self._dispatch_table}` "
                 f"WHERE `dispatch_id` = {_EXACT_ID} FOR UPDATE",
                 (dispatch_id,),
             )
@@ -2668,7 +2687,7 @@ class MysqlTaskDispatchStore(TaskDispatchStore):
                 or (str(drow[2]) == "ABORTED" and parent_node_status == "PENDING")
             ):
                 return ("done", False, None)
-            task_id, claim_token, _, parent_skey, parent_bid, parent_bep = drow
+            task_id, claim_token, _, parent_skey, parent_bid, parent_bep, parent_round = drow
             parent_bep_norm = int(parent_bep) if parent_bep is not None else None
             affected = cursor.execute(
                 f"INSERT IGNORE INTO `{self._tree_table}` "
@@ -2694,7 +2713,7 @@ class MysqlTaskDispatchStore(TaskDispatchStore):
                 task_id=task_id,
                 parent_skey=parent_skey,
                 parent_bid=parent_bid,
-                parent_bep_norm=parent_bep_norm,
+                parent_bep_norm=parent_bep_norm, parent_round=int(parent_round or 0),
             )
             dup_result = False if return_inserted_only else True
             if saw_row:
@@ -2705,7 +2724,7 @@ class MysqlTaskDispatchStore(TaskDispatchStore):
             return (
                 "recheck",
                 dup_result,
-                (task_id, parent_skey, parent_bid, parent_bep_norm),
+                (task_id, parent_skey, parent_bid, parent_bep_norm, int(parent_round or 0)),
             )
 
         for _ in range(3):
@@ -2714,7 +2733,7 @@ class MysqlTaskDispatchStore(TaskDispatchStore):
                 return bool(result_val)
             if mode == "retry":
                 continue
-            r_tid, r_skey, r_bid, r_bep = recheck_ctx
+            r_tid, r_skey, r_bid, r_bep, r_round = recheck_ctx
 
             def _recheck(conn: Any, cursor: Any) -> bool:
                 return self._verify_mysql_child_conflict_owner(
@@ -2724,7 +2743,7 @@ class MysqlTaskDispatchStore(TaskDispatchStore):
                     task_id=r_tid,
                     parent_skey=r_skey,
                     parent_bid=r_bid,
-                    parent_bep_norm=r_bep,
+                    parent_bep_norm=r_bep, parent_round=r_round,
                 )
 
             saw_fresh = bool(self._run_tx(_recheck))
@@ -3374,7 +3393,7 @@ for _, rid in ipairs(req_ids) do
                 local same_task = (prev_disp.task_stable_key == rec.task_stable_key)
                     and ((prev_disp.batch_id or '') == (rec.batch_id or ''))
                     and (norm_epoch(prev_disp.batch_epoch) == norm_epoch(rec.batch_epoch))
-                if not same_task then
+                if not same_task or (tonumber(prev_disp.requeue_epoch) or 0) ~= (tonumber(rec.requeue_epoch) or 0) then
                     return {'conflict', rid .. '|' .. tostring(prev_disp.task_id) .. '|' .. tostring(prev_disp.dispatch_id), ''}
                 end
             end
@@ -3431,15 +3450,14 @@ if from_legacy then prior_id = redis.call('HGET', stable_idx_key, legacy_scope) 
 if prior_id and prior_id ~= dispatch_id then
     local prior_raw = redis.call('HGET', dispatches_key, prior_id)
     local prior = prior_raw and cjson.decode(prior_raw)
-    if prior and task_scope(prior, true) == stable_scope then
+    if prior and task_scope(prior, true) == stable_scope
+       and (tonumber(prior.requeue_epoch) or 0) == (tonumber(rec.requeue_epoch) or 0) then
         if from_legacy then redis.call('HDEL', stable_idx_key, legacy_scope) end
         superseded_prior = true
-        if (tonumber(prior.requeue_epoch) or 0) == (tonumber(rec.requeue_epoch) or 0) then
-            if prior.seed_items_committed then inherited_seed = true end
-            if prior.state_intent and prior.state_intent ~= '' then
-                rec.state_intent = prior.state_intent
-                rec.explicit_updated = true
-            end
+        if prior.seed_items_committed then inherited_seed = true end
+        if prior.state_intent and prior.state_intent ~= '' then
+            rec.state_intent = prior.state_intent
+            rec.explicit_updated = true
         end
         if prior.status == 'STAGED' or prior.status == 'PUBLISHING' or prior.status == 'PUBLISHED'
            or ((prior.status == 'COMPLETED' or prior.status == 'FAILED' or prior.status == 'ABORTED') and not prior.source_settled) then
@@ -3916,7 +3934,7 @@ if mode == 'add_child' then
                 local same_task = (prev_disp.task_stable_key == rec.task_stable_key)
                     and ((prev_disp.batch_id or '') == (rec.batch_id or ''))
                     and (norm_epoch(prev_disp.batch_epoch) == norm_epoch(rec.batch_epoch))
-                if not same_task then
+                if not same_task or (tonumber(prev_disp.requeue_epoch) or 0) ~= (tonumber(rec.requeue_epoch) or 0) then
                     return {'conflict', child_id .. '|' .. tostring(prev_disp.task_id) .. '|' .. tostring(prev_disp.dispatch_id)}
                 end
             end
@@ -4269,7 +4287,7 @@ class RedisTaskDispatchStore(TaskDispatchStore):
     def _decode_dispatch(self, meta_raw: Any, payload_raw: Any) -> TaskDispatchRecord:
         meta = json.loads(_decode_str(meta_raw))
         payload = (
-            safe_loads(_decode_str(payload_raw), allow_legacy_literal=False, restore_bytes=True)
+            safe_loads(_decode_str(payload_raw), allow_legacy_literal=False, restore_item_types=True)
             if payload_raw
             else {}
         )
@@ -4298,7 +4316,7 @@ class RedisTaskDispatchStore(TaskDispatchStore):
 
         # Pre-ledger Redis dispatches may outlive all per-run source evidence.
         meta_json = safe_dumps({**record.to_meta_dict(), "run_receipt_version": 1})
-        payload_json = safe_dumps(record.to_payload_dict(), allow_bytes_envelope=True)
+        payload_json = safe_dumps(record.to_payload_dict(), allow_item_types=True)
         res = self._script_stage(
             keys=[
                 self._dispatches_key,
@@ -4603,6 +4621,10 @@ class RedisTaskDispatchStore(TaskDispatchStore):
     def requeue_target(self, dispatch: TaskDispatchRecord) -> Tuple[str, str, int]:
         scope = _redis_round_field(dispatch.run_id, dispatch.batch_id, dispatch.task_stable_key)
         return self._requeue_epoch_key, scope, dispatch.requeue_epoch + 1
+
+    @property
+    def applied_intents_key(self) -> str:
+        return self._applied_intents_key
 
     def bump_requeue_epoch_for_dispatch(self, dispatch_id: str) -> int:
         return int(self._redis.eval(
@@ -5026,6 +5048,13 @@ class RedisTaskDispatchStore(TaskDispatchStore):
                         if len(self._purge_cursors) > _MAX_DISPATCH_RUN_CACHE:
                             self._purge_cursors.popitem(last=False)
         return total_purged
+
+    def has_run_dispatches(self, run_id: str) -> bool:
+        # The settled ZSET spans all runs; its cardinality cannot prove ownership.
+        return any(
+            json.loads(_decode_str(raw))["run_id"] == run_id
+            for _, raw in self._redis.hscan_iter(self._dispatches_key, count=256)
+        )
 
     def retention_stats(self, run_id: Optional[str] = None) -> Dict[str, Any]:
         now = self._server_time()

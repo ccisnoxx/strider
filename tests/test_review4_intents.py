@@ -23,7 +23,7 @@ from strider.core.runtime import ParserWorker, RetryConfig, RuntimeConfig
 from strider.core.serialization import ParserRegistry, safe_dumps, safe_loads
 from strider.core.task_dispatch import (
     InMemoryTaskDispatchStore, MysqlTaskDispatchStore, RedisTaskDispatchStore,
-    TaskDispatchRecord, TaskDispatchStatus, get_task_execution_context,
+    TaskDispatchDuplicateConflictError, TaskDispatchRecord, TaskDispatchStatus, get_task_execution_context,
 )
 from strider.core.task_runtime import InMemoryTaskSource, MysqlTaskSource, RedisTaskSource, TaskBatchRunner
 from strider.network.item import Item
@@ -112,6 +112,11 @@ def test_request_intent_rejects_unrelated_lease_round_and_conflicting_output(int
     elif fault == "task":
         event = replace(event, payload={**event.payload, "task_id": "other"})
     elif fault == "round":
+        # A live root cannot change rounds. Explicitly cancel its reservation
+        # before checking the old attempt against a new owner of the same ID.
+        with pytest.raises(TaskDispatchDuplicateConflictError):
+            store.stage_dispatch(_dispatch("second", "token-b", epoch=1))
+        assert store.abort_dispatch("first", claim_token="token-a", abort_pending_nodes=True)
         store.stage_dispatch(_dispatch("second", "token-b", epoch=1))
     else:
         _mark(store, event)

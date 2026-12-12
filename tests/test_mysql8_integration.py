@@ -903,8 +903,8 @@ def test_mysql8_review3_round_source_and_intent_rollback(mysql_test_cfg):
         assert intent
         advance = store.advance_round_on_cursor
 
-        def fail_after_sql(cursor, did):
-            assert advance(cursor, did) == 1
+        def fail_after_sql(cursor, did, *, receipt):
+            assert advance(cursor, did, receipt=receipt) == 1
             raise RuntimeError("abort before commit")
 
         with patch.object(store, "advance_round_on_cursor", side_effect=fail_after_sql):
@@ -912,17 +912,19 @@ def test_mysql8_review3_round_source_and_intent_rollback(mysql_test_cfg):
                 runner._handle_task_state_event(event)
         assert src.get_task_lease_state(task.task_id)[:2] == (2, task.lease_token)
         assert store.get_requeue_epoch("r", "", task.stable_key) == 0
+        assert not store.has_applied_intent(intent)
         rolled_back = store.get_dispatch(dispatch_id)
         assert not rolled_back.source_settled and rolled_back.state_intent == intent
         runner._handle_task_state_event(event)
         runner._handle_task_state_event(event)
         assert src.get_task_lease_state(task.task_id)[0] == 0
         assert store.get_requeue_epoch("r", "", task.stable_key) == 1
+        assert store.has_applied_intent(intent)
         assert store.get_dispatch(dispatch_id).source_settled
     finally:
         if runner:
             runner._close_seed_parsers()
             runner.context.close()
-        for table in (tasks, dispatch, tree, rounds):
+        for table in (tasks, dispatch, tree, rounds, dispatch + "_intents"):
             db.execute(f"DROP TABLE IF EXISTS `{table}`")
         db.close()

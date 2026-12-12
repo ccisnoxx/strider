@@ -15,6 +15,7 @@ from reprlib import recursive_repr
 from typing import Any, List, Optional, Tuple
 
 import strider.utils.tools as tools
+from strider.core.serialization import item_scalar_tag
 from strider.utils.redact import redact_value
 
 
@@ -40,6 +41,9 @@ def _typed_canonical_value(value: Any) -> Any:
                 for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))
             ],
         ]
+    scalar = item_scalar_tag(value)
+    if scalar is not None:
+        return scalar.split(":", 1)
     return [type(value).__name__, str(value)]
 
 

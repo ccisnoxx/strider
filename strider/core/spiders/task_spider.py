@@ -220,6 +220,7 @@ class TaskSpider(TaskParser, Scheduler):
             self._v2_require_idempotent_sinks = bool(
                 kwargs.pop("require_idempotent_sinks", False)
             )
+            self._v2_require_item_targets = bool(kwargs.pop("require_item_targets", False))
             self._v2_allow_legacy_item_pipelines = bool(
                 kwargs.pop("allow_legacy_item_pipelines", False)
             )
@@ -301,6 +302,7 @@ class TaskSpider(TaskParser, Scheduler):
                 high_priority_burst_limit=self._v2_high_priority_burst_limit,
                 require_queue_encryption=self._v2_require_queue_encryption,
                 require_idempotent_sinks=self._v2_require_idempotent_sinks,
+                require_item_targets=self._v2_require_item_targets,
                 allow_legacy_item_pipelines=self._v2_allow_legacy_item_pipelines,
                 sink_concurrency=self._v2_sink_concurrency,
                 sink_timeout_seconds=self._v2_sink_timeout_seconds,

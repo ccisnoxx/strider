@@ -966,10 +966,13 @@ def test_fi24_control_plane_distributed_rate_limit_xff_views_execution_backends_
         remote_dead_grace_seconds=1.0,
         execution_backend=unreachable_agent,
     )
-    assert sup_part.reconcile_runs() >= 1
+    # A partition permits retrying termination, not assuming physical exit.
+    active_before = redis_store.count_active_runs()
+    sup_part.reconcile_runs()
     reconciled_part = redis_store.get("run_remote_partitioned")
     assert reconciled_part is not None
-    assert reconciled_part.status == RunStatus.FAILED
+    assert reconciled_part.status == RunStatus.RUNNING
+    assert redis_store.count_active_runs() == active_before
     assert reconciled_part.termination_unverified is True
 
     # D. Network-partitioned orphan worker cannot write to protected Sink (real IdempotentPipelineAdapter fencing!)
@@ -1566,17 +1569,20 @@ def test_fi26_phase4_risk_review_regressions(local_redis_phase4):
     assert "owner_epoch" not in pub_tr["terminal_receipt"]
     assert adm_tr["terminal_receipt"]["owner_epoch"] == 7
 
-    # P2-9: claim() preserves already-leased task when coordinator.record_claim_band raises
+    # P2-9: a coordinator failure after a fallback claim must not lose its lease.
     pq_fair_err = PartitionedQueueBackend.in_memory(
         num_partitions=1, enable_priority_fairness=True
     )
-    assert pq_fair_err.enqueue("r_keep", "{}", priority=10) is True
+    assert pq_fair_err.enqueue("r_keep", "{}", priority=300) is True
+    corrections = []
 
-    def _boom_band(*_a, **_kw):
+    def _boom_band(partition, turn, actual_band):
+        corrections.append(actual_band)
         raise QueueConnectionError("coord down")
 
-    pq_fair_err.coordinator.record_claim_band = _boom_band  # type: ignore[method-assign]
+    pq_fair_err.coordinator.correct_claim_band = _boom_band  # type: ignore[method-assign]
     got_keep = pq_fair_err.claim("w1", lease_seconds=30.0, count=1)
+    assert corrections == ["normal"]
     assert len(got_keep) == 1 and got_keep[0].request_id == "r_keep"
 
     # P2-10: replay_dead_letter & resolve_uncertainty recover from phantom key_active member

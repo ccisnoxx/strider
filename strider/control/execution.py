@@ -67,12 +67,24 @@ _HOST_LOCAL_ENV_KEYS: FrozenSet[str] = frozenset(
         "COMSPEC",
         "PATHEXT",
         "WINDIR",
+        "STRIDER_WORKER_REDIS_CONFIG",  # injected inside the container, never via argv/manifest
     }
 )
 
 
 def _filter_container_env(env: Dict[str, str]) -> Dict[str, str]:
     return {k: v for k, v in env.items() if k not in _HOST_LOCAL_ENV_KEYS}
+
+
+def _container_receipt_args(envelope: Dict[str, Any], owner_epoch: int) -> list[str]:
+    """Only the store identity travels with the command, never credentials or a token."""
+    cfg = envelope.get("store_config")
+    if not isinstance(cfg, dict) or cfg.get("type") != "redis":
+        return []
+    return [
+        "--receipt-namespace", str(cfg.get("namespace") or "sc"),
+        "--receipt-owner-epoch", str(owner_epoch),
+    ]
 
 
 @dataclass
@@ -88,6 +100,14 @@ class SpawnedExecution:
     ready_file: Optional[str] = None
     receipt_file: Optional[str] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
+
+
+class ExecutionCreateRejected(RuntimeError):
+    """The backend positively rejected creation; no execution can arrive later."""
+
+
+class ExecutionAlreadyExists(RuntimeError):
+    """A name conflict requires a successful probe before adopting the execution."""
 
 
 class ExecutionState(str, Enum):
@@ -112,6 +132,12 @@ class ExecutionProbeResult:
     state: Optional[ExecutionState] = None
 
     @property
+    def confirmed_terminal(self) -> bool:
+        return self.verified and not self.alive and self.resolved_state in (
+            ExecutionState.SUCCEEDED, ExecutionState.FAILED, ExecutionState.STOPPED,
+        )
+
+    @property
     def resolved_state(self) -> ExecutionState:
         if self.state is not None:
             return self.state
@@ -131,6 +157,7 @@ class TerminateResult:
     terminated: bool
     verified: bool
     reason: str = ""
+    terminal_probe: Optional[ExecutionProbeResult] = None
 
 
 class ExecutionBackend(ABC):
@@ -242,6 +269,7 @@ class ExecutionBackend(ABC):
         """Terminate a locally tracked SpawnedExecution handle."""
         synthetic = RunRecord(
             run_id=run_id or str(execution.metadata.get("run_id") or ""),
+            owner_epoch=int(execution.metadata.get("owner_epoch", 0)),
             spider_name="",
             pid=execution.pid,
             host_id=execution.metadata.get("host_id"),
@@ -690,6 +718,18 @@ def _default_command_runner(
     )
 
 
+def _run_create_command(
+    runner: CommandRunner, cmd: Sequence[str], payload: Optional[bytes], timeout: float,
+) -> subprocess.CompletedProcess:
+    try:
+        return runner(cmd, payload, timeout)
+    except (FileNotFoundError, PermissionError) as exc:
+        # Only the built-in runner guarantees that the CLI never started.
+        if runner is not _default_command_runner:
+            raise
+        raise ExecutionCreateRejected(f"Cannot start {cmd[0]}: {exc.strerror}") from exc
+
+
 class DockerExecutionBackend(ExecutionBackend):
     """
     Docker container execution backend supporting remote inspection and forced
@@ -798,9 +838,10 @@ class DockerExecutionBackend(ExecutionBackend):
                 run_id,
                 "--params-json",
                 safe_dumps(bootstrap_envelope.get("parameters") or {}),
+                *_container_receipt_args(bootstrap_envelope, owner_epoch),
             ]
         )
-        res = self._runner(cmd, None, self.command_timeout_seconds)
+        res = _run_create_command(self._runner, cmd, None, self.command_timeout_seconds)
         if res.returncode != 0:
             err_txt = (
                 res.stderr.decode("utf-8", errors="replace")
@@ -1133,19 +1174,32 @@ class KubernetesJobExecutionBackend(ExecutionBackend):
             parameters=dict(bootstrap_envelope.get("parameters") or {}),
             env=env,
         )
+        container = manifest["spec"]["template"]["spec"]["containers"][0]
+        container["command"].extend(_container_receipt_args(bootstrap_envelope, owner_epoch))
         if self._api_transport is not None:
             path = f"/apis/batch/v1/namespaces/{self.namespace}/jobs"
             status_code, resp = self._api_transport("POST", path, manifest)
             if status_code not in (200, 201, 202):
-                raise RuntimeError(
-                    f"Kubernetes Job creation failed (HTTP {status_code}): {resp}"
-                )
+                # An HTTP error alone (including a proxy error or 409) does not
+                # rule out an already-created or still in-flight Job.
+                rejection = {
+                    400: "BadRequest", 401: "Unauthorized", 403: "Forbidden", 422: "Invalid",
+                }.get(status_code)
+                if (
+                    rejection and isinstance(resp, dict)
+                    and resp.get("kind") == "Status" and resp.get("status") == "Failure"
+                    and resp.get("code") == status_code and resp.get("reason") == rejection
+                ):
+                    raise ExecutionCreateRejected(
+                        f"Kubernetes Job creation rejected (HTTP {status_code} {rejection})"
+                    )
+                if status_code == 409:
+                    raise ExecutionAlreadyExists("Kubernetes Job creation conflict")
+                raise RuntimeError(f"Kubernetes Job creation failed (HTTP {status_code})")
         else:
             raw_json = json.dumps(manifest).encode("utf-8")
-            res = self._runner(
-                [self.kubectl_bin, "apply", "-f", "-"],
-                raw_json,
-                self.command_timeout_seconds,
+            res = _run_create_command(
+                self._runner, [self.kubectl_bin, "create", "-f", "-"], raw_json, self.command_timeout_seconds,
             )
             if res.returncode != 0:
                 err_txt = (
@@ -1153,12 +1207,18 @@ class KubernetesJobExecutionBackend(ExecutionBackend):
                     if isinstance(res.stderr, (bytes, bytearray))
                     else str(res.stderr or "")
                 )
-                raise RuntimeError(
-                    f"kubectl apply job failed (rc={res.returncode}): {err_txt.strip()}"
-                )
+                # Only recognize kubectl's StatusReasonInvalid for this exact Job.
+                # A generic CLI failure may be a lost response after creation.
+                invalid = f'The Job "{job_name}" is invalid'
+                if err_txt.strip() == invalid or err_txt.strip().startswith(invalid + ":"):
+                    raise ExecutionCreateRejected(invalid)
+                if err_txt.startswith("Error from server (AlreadyExists)"):
+                    raise ExecutionAlreadyExists("Kubernetes Job creation conflict")
+                raise RuntimeError(f"kubectl create job failed (rc={res.returncode})")
         return SpawnedExecution(
             execution_backend=self.backend_name,
             execution_ref=f"k8s:{self.namespace}/{job_name}",
+            metadata={"run_id": run_id, "owner_epoch": owner_epoch},
             pid=None,
             process_birth_time=None,
         )
@@ -1167,6 +1227,7 @@ class KubernetesJobExecutionBackend(ExecutionBackend):
         res = self.probe(
             RunRecord(
                 run_id=str(execution.metadata.get("run_id") or ""),
+                owner_epoch=int(execution.metadata.get("owner_epoch", 0)),
                 spider_name="",
                 execution_backend=self.backend_name,
                 execution_ref=execution.execution_ref,
@@ -1252,6 +1313,14 @@ class KubernetesJobExecutionBackend(ExecutionBackend):
                 state=ExecutionState.UNKNOWN,
             )
 
+        labels = (job_obj.get("metadata") or {}).get("labels") or {}
+        if "metadata" in job_obj and (
+            (record.run_id and labels.get("strider.io/run-id") != record.run_id)
+            or (record.owner_epoch and labels.get("strider.io/owner-epoch") != str(record.owner_epoch))
+        ):
+            return ExecutionProbeResult(
+                alive=False, verified=False, reason="job_identity_mismatch", state=ExecutionState.UNKNOWN,
+            )
         status = job_obj.get("status") or {}
         active = int(status.get("active") or 0)
         succeeded = int(status.get("succeeded") or 0)
@@ -1295,7 +1364,8 @@ class KubernetesJobExecutionBackend(ExecutionBackend):
             probe_res = self.probe(record)
             if not probe_res.alive and probe_res.verified:
                 return TerminateResult(
-                    terminated=True, verified=True, reason="k8s_job_deleted"
+                    terminated=True, verified=True, reason="k8s_job_deleted",
+                    terminal_probe=probe_res if probe_res.confirmed_terminal else None,
                 )
             if time.monotonic() >= deadline:
                 return TerminateResult(

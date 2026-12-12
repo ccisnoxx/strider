@@ -12,7 +12,7 @@ def dumps_item_payload(value: Any) -> str:
     # 100,000-node/64-depth storage limit before the snapshot fallback is chosen.
     return safe_dumps(
         value,
-        allow_bytes_envelope=True,
+        allow_item_types=True,
         max_nodes=sys.maxsize,
         max_depth=sys.getrecursionlimit(),
     )

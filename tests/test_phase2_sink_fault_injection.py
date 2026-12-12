@@ -1535,7 +1535,8 @@ def test_p2_review_p1_1_redis_dead_letter_ttl_preserves_uncertain_payload_and_co
 
 def test_p2_review_p1_2_p1_3_p1_4_p1_5_p1_6_p2_1_p2_2_p2_3():
     # P1-2: TaskResult.pipeline_config_version mismatch with committed_pipelines raises TaskResultConflictError
-    q_ver = InMemoryLeaseQueue()
+    clock_offset = 0.0
+    q_ver = InMemoryLeaseQueue(clock=lambda: time.time() + clock_offset)
     pipe_v1 = RecordingAtLeastOncePipe("sink_v1")
     fail_second = {"fail": True}
 
@@ -1578,8 +1579,8 @@ def test_p2_review_p1_2_p1_3_p1_4_p1_5_p1_6_p2_1_p2_2_p2_3():
     # Restart with RENAMED sink ("sink_v2") -> pipeline_config_version changed!
     # Under default dead_letter policy, MUST move to DEAD (TaskResultConflictError), NOT double-write!
     pipe_v2 = RecordingAtLeastOncePipe("sink_v2")
-    q_ver._ready["req_ver_1"] = 300
-    q_ver._delayed.pop("req_ver_1", None)
+    assert q_ver.get_request_state("req_ver_1") == QueueState.DELAYED
+    clock_offset = 61.0
     ctx_v2 = RuntimeContext(
         RuntimeConfig(
             spider_name="p1_2_ver",

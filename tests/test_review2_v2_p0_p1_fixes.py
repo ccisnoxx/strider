@@ -619,7 +619,7 @@ def test_v2_p1_7_mysql_register_child_locks_parent_row_and_handles_migration_or_
             if f"FROM `{store._dispatch_table}` WHERE" in sql:
                 did = params[0]
                 st = "ABORTED" if did == "D1" else "PUBLISHED"
-                self._next = ("t1", f"tok_{did}", st, "skey1", "b1", 1)
+                self._next = ("t1", f"tok_{did}", st, "skey1", "b1", 1, 0)
                 return 1
             if f"FROM `{store._tree_table}` WHERE" in sql and "FOR UPDATE" in sql:
                 # Locked current read reveals parent was migrated to D2!
@@ -660,7 +660,7 @@ def test_v2_p1_7_mysql_register_child_locks_parent_row_and_handles_migration_or_
                 self._next = ("D1", "PENDING")
                 return 1
             if f"FROM `{store._dispatch_table}` WHERE" in sql:
-                self._next = ("t1", "tok1", "ABORTED", "skey1", "b1", 1)
+                self._next = ("t1", "tok1", "ABORTED", "skey1", "b1", 1, 0)
                 return 1
             if f"FROM `{store._tree_table}` WHERE" in sql and "FOR UPDATE" in sql:
                 self._next = ("D1", "ABORTED")

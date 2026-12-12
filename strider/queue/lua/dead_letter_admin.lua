@@ -2,6 +2,7 @@
 -- Replay enforces max_queue_size and dead_letter_ttl_seconds atomically.
 -- KEYS: [1] ready, [2] delayed, [3] payload, [4] meta, [5] dead, [6] processing,
 --       [7] progress_children (optional), [8] progress_sinks (optional), [9] progress_result (optional)
+--       [10] staged, [11] staged_ts, [12] delivery_receipts, [13] run_dead (replay)
 -- ARGV:
 --   mode="replay":        [1] "replay", [2] request_id, [3] reset_attempts ("1"|"0"), [4] delay_seconds, [5] max_queue_size, [6] dead_letter_ttl_seconds
 --   mode="delete":        [1] "delete", [2] request_id
@@ -121,13 +122,23 @@ if mode == "replay" then
         if old and (tonumber(cjson.decode(old).publish_epoch) or 0) >= epoch then return 0 end
         local mraw = redis.call("HGET", meta_key, request_id)
         local meta = mraw and cjson.decode(mraw) or {}
-        redis.call("HSET", staged_key, request_id, cjson.encode({
+        local staged = {
             payload = redis.call("HGET", payload_key, request_id),
             priority = meta.priority or 300, max_retries = meta.max_retries or 3,
             attempts = meta.attempts or 0, last_error = meta.last_error,
+            failure_run_id = meta.failure_run_id,
             available_at = now + delay_seconds, staged_at = now, publish_epoch = epoch,
             replay = true, failed_at = dead_score, reset_attempts = reset_attempts
-        }))
+        }
+        if not reset_attempts then
+            -- A TTL sweep may delete the original keys before this epoch activates.
+            staged.progress = {
+                children = redis.call("SMEMBERS", progress_children_key),
+                sinks = redis.call("SMEMBERS", progress_sinks_key),
+                result = redis.call("GET", progress_result_key)
+            }
+        end
+        redis.call("HSET", staged_key, request_id, cjson.encode(staged))
         if KEYS[11] and KEYS[11] ~= "" then redis.call("ZADD", KEYS[11], now, request_id) end
         return 1
     end
@@ -142,6 +153,11 @@ if mode == "replay" then
     local meta_raw = redis.call("HGET", meta_key, request_id)
     if meta_raw then
         meta_obj = cjson.decode(meta_raw)
+    end
+    local run_id = meta_obj.failure_run_id
+    if run_id then
+        if redis.call("HINCRBY", KEYS[13], run_id, -1) == 0 then redis.call("HDEL", KEYS[13], run_id) end
+        meta_obj.failure_run_id = nil
     end
     if reset_attempts then
         meta_obj.attempts = 0

@@ -5,6 +5,8 @@ from abc import ABC, abstractmethod
 from collections import OrderedDict
 from dataclasses import dataclass, field, replace
 from enum import Enum
+from heapq import heappop, heappush
+import inspect
 import math
 import threading
 import time
@@ -128,6 +130,7 @@ class TaskResult:
     raw_item_digest: str = ""
     item_dedup_decisions: str = ""
     sink_batch_size: int = 0
+    sink_plan_version: int = 0  # v0: grouped content keys; v1: ordered item positions
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -145,6 +148,7 @@ class TaskResult:
             "raw_item_digest": self.raw_item_digest,
             "item_dedup_decisions": self.item_dedup_decisions,
             "sink_batch_size": int(self.sink_batch_size),
+            "sink_plan_version": self.sink_plan_version,
         }
 
     @classmethod
@@ -173,6 +177,7 @@ class TaskResult:
             raw_item_digest=str(data.get("raw_item_digest") or ""),
             item_dedup_decisions=str(data.get("item_dedup_decisions") or ""),
             sink_batch_size=int(data.get("sink_batch_size") or 0),
+            sink_plan_version=int(data.get("sink_plan_version") or 0),
         )
 
 
@@ -213,6 +218,7 @@ class Lease:
     payload: str
     fencing_token: int = 0
     is_stale: bool = False
+    failure_run_id: Optional[str] = None
 
 
 @dataclass
@@ -480,6 +486,18 @@ class QueueBackend(ABC):
     ) -> bool:
         """Enqueue a task. Returns True if inserted, False if request_id already active."""
 
+    def get_run_dead_count(self, run_id: str) -> int:
+        """Dead deliveries retained beyond payload expiry for ordinary executor claims."""
+        return 0
+
+    @staticmethod
+    def supports_run_failures(queue: "QueueBackend") -> bool:
+        # Old claim overrides must not receive a keyword they never accepted.
+        return (
+            getattr(queue, "_supports_run_failures", False)
+            and "failure_run_id" in inspect.signature(type(queue).claim).parameters
+        )
+
     @abstractmethod
     def claim(
         self,
@@ -543,6 +561,7 @@ class QueueBackend(ABC):
     # fence stale writers (publish_epoch) before making items claimable.
     _supports_staged_publish: bool = False
     _supports_staged_replay: bool = False
+    _supports_run_failures: bool = False
 
     def activate_staged_publish(
         self,
@@ -1096,6 +1115,7 @@ class InMemoryLeaseQueue(QueueBackend):
     )
     _supports_staged_publish: bool = True
     _supports_staged_replay: bool = True
+    _supports_run_failures: bool = True
 
     @property
     def capabilities(self) -> QueueCapabilities:
@@ -1112,13 +1132,14 @@ class InMemoryLeaseQueue(QueueBackend):
         self.governance = governance or QueueGovernanceConfig()
         self.field_encryptor = field_encryptor
         self._lock = threading.Lock()
-        self._ready: Dict[str, int] = {}
-        self._delayed: Dict[str, float] = {}
+        self._ready: List[Tuple[int, str]] = []
+        self._delayed: List[Tuple[float, str]] = []
         self._processing: Dict[str, float] = {}
         self._payload: Dict[str, str] = {}
         self._lease: Dict[str, Lease] = {}
         self._meta: Dict[str, Dict] = {}
         self._dead: Dict[str, float] = {}
+        self._run_dead: Dict[str, int] = {}
         self._delivery_receipts: Dict[str, QueueDeliveryReceipt] = {}
         self._acknowledged_epochs: OrderedDict[str, int] = OrderedDict()
         self._uncertain: Dict[str, UncertaintyRecord] = {}
@@ -1129,6 +1150,17 @@ class InMemoryLeaseQueue(QueueBackend):
         self._completed: OrderedDict[str, float] = OrderedDict()
         self._completed_tombstone_evictions: int = 0
         self._fence_seq: int = 0
+
+    def _schedule_locked(self, request_id: str, available_at: Optional[float] = None) -> None:
+        # A request leaves a heap only through claim (promotion or lease).
+        # No in-place reprioritization, so no stale heap entries to reclaim.
+        meta = self._meta[request_id]
+        if available_at is None:
+            heappush(self._ready, (meta["priority"], request_id))
+            meta["scheduled"] = QueueState.READY
+        else:
+            heappush(self._delayed, (available_at, request_id))
+            meta["scheduled"] = QueueState.DELAYED
 
     def _clear_progress_locked(self, request_id: str) -> None:
         self._progress_children.pop(request_id, None)
@@ -1185,10 +1217,32 @@ class InMemoryLeaseQueue(QueueBackend):
     def _record_failure_locked(
         self, request_id: str, state: QueueState, lease_token: str, failed_at: float
     ) -> None:
-        epoch = int(self._meta.get(request_id, {}).get("publish_epoch", 0))
-        self._delivery_receipts[request_id] = QueueDeliveryReceipt(
-            state, epoch, lease_token, failed_at, coordinator_pending=epoch > 0
-        )
+        meta = self._meta[request_id]
+        epoch = int(meta.get("publish_epoch", 0))
+        run_id = meta.get("failure_run_id")
+        if run_id and state == QueueState.DEAD:
+            self._run_dead[run_id] = self._run_dead.get(run_id, 0) + 1
+        if not run_id or epoch > 0:
+            self._delivery_receipts[request_id] = QueueDeliveryReceipt(
+                state, epoch, lease_token, failed_at,
+                tree_pending=not run_id, coordinator_pending=epoch > 0,
+            )
+
+    def replay_source_epoch(self, request_id: str) -> Optional[int]:
+        with self._lock:
+            if request_id in self._staged or (request_id not in self._dead and request_id not in self._uncertain):
+                return None
+            return int(self._meta[request_id].get("publish_epoch", 0))
+
+    def get_run_dead_count(self, run_id: str) -> int:
+        with self._lock:
+            return self._run_dead.get(run_id, 0)
+
+    def _resume_run_failure_locked(self, run_id: Optional[str]) -> None:
+        if run_id:
+            self._run_dead[run_id] -= 1
+            if not self._run_dead[run_id]:
+                del self._run_dead[run_id]
 
     def _is_completed_locked(self, request_id: str, now: float) -> bool:
         ttl = self.governance.completed_tombstone_ttl_seconds
@@ -1262,10 +1316,9 @@ class InMemoryLeaseQueue(QueueBackend):
         with self._lock:
             if request_id in self._processing:
                 return QueueState.LEASED
-            if request_id in self._ready:
-                return QueueState.READY
-            if request_id in self._delayed:
-                return QueueState.DELAYED
+            scheduled = self._meta.get(request_id, {}).get("scheduled")
+            if scheduled is not None:
+                return scheduled
             if request_id in self._uncertain:
                 return QueueState.UNCERTAIN
             failed_at = self._dead.get(request_id)
@@ -1355,10 +1408,7 @@ class InMemoryLeaseQueue(QueueBackend):
                 "max_retries": validated_retries,
                 "last_error": None,
             }
-            if available_at > now:
-                self._delayed[request_id] = available_at
-            else:
-                self._ready[request_id] = validated_priority
+            self._schedule_locked(request_id, available_at if available_at > now else None)
             return True
 
     def activate_staged_publish(
@@ -1465,8 +1515,17 @@ class InMemoryLeaseQueue(QueueBackend):
                     self._uncertain.pop(request_id, None)
                 else:
                     self._dead.pop(request_id, None)
+                    self._resume_run_failure_locked(staged.get("failure_run_id"))
                     if staged["reset_attempts"]:
                         self._clear_progress_locked(request_id)
+                    else:
+                        children, sinks, result = staged["progress"]
+                        if children is not None:
+                            self._progress_children[request_id] = children
+                        if sinks is not None:
+                            self._progress_sinks[request_id] = sinks
+                        if result is not None:
+                            self._progress_result[request_id] = result
             self._payload[request_id] = str(staged["payload"])
             self._meta[request_id] = {
                 "priority": int(staged["priority"]),
@@ -1476,10 +1535,7 @@ class InMemoryLeaseQueue(QueueBackend):
                 "publish_epoch": int(publish_epoch),
             }
             available_at = float(staged["available_at"])
-            if available_at > now:
-                self._delayed[request_id] = available_at
-            else:
-                self._ready[request_id] = int(staged["priority"])
+            self._schedule_locked(request_id, available_at if available_at > now else None)
             if eff_parent_id is not None and eff_parent_id != "":
                 self._progress_children.setdefault(eff_parent_id, set()).add(
                     request_id
@@ -1515,10 +1571,9 @@ class InMemoryLeaseQueue(QueueBackend):
             staged_epoch = int(staged["publish_epoch"]) if staged is not None else None
             if request_id in self._processing:
                 return QueueState.LEASED, None
-            if request_id in self._ready:
-                return QueueState.READY, None
-            if request_id in self._delayed:
-                return QueueState.DELAYED, None
+            scheduled = self._meta.get(request_id, {}).get("scheduled")
+            if scheduled is not None:
+                return scheduled, None
             if request_id in self._uncertain:
                 return QueueState.UNCERTAIN, staged_epoch
             failed_at = self._dead.get(request_id)
@@ -1544,6 +1599,7 @@ class InMemoryLeaseQueue(QueueBackend):
         *,
         lease_seconds: float = 60.0,
         count: int = 1,
+        failure_run_id: Optional[str] = None,
     ) -> List[Lease]:
         self._validate_identifier(worker_id, "worker_id")
         validated_lease = self._validate_lease_seconds(lease_seconds)
@@ -1555,26 +1611,22 @@ class InMemoryLeaseQueue(QueueBackend):
         now = self._clock()
         token_prefix = uuid.uuid4().hex
         with self._lock:
-            due = [rid for rid, ts in self._delayed.items() if ts <= now]
-            for rid in due[: validated_count * 4]:
-                self._delayed.pop(rid, None)
-                meta = self._meta.get(rid, {"priority": 300})
-                self._ready[rid] = int(meta.get("priority", 300))
+            # Same promotion budget and (score, id) ordering as Redis claim.lua.
+            for _ in range(validated_count * 4):
+                if not self._delayed or self._delayed[0][0] > now:
+                    break
+                _, rid = heappop(self._delayed)
+                self._schedule_locked(rid)
 
-            ordered = sorted(self._ready.items(), key=lambda kv: (kv[1], kv[0]))[
-                :validated_count
-            ]
             claimed: List[Lease] = []
             expires_at = now + validated_lease
-
-            for idx, (rid, _) in enumerate(ordered, start=1):
-                self._ready.pop(rid, None)
-                payload = self._payload.get(rid)
-                if payload is None:
-                    continue
-                meta = self._meta.setdefault(
-                    rid, {"priority": 300, "attempts": 0, "max_retries": 3, "last_error": None}
-                )
+            for idx in range(1, min(validated_count, len(self._ready)) + 1):
+                _, rid = heappop(self._ready)
+                payload = self._payload[rid]
+                meta = self._meta[rid]
+                del meta["scheduled"]
+                # Bind the consumer to the lease, never to a shared queue instance.
+                meta["failure_run_id"] = failure_run_id
                 meta["attempts"] += 1
                 attempts = meta["attempts"]
                 self._fence_seq += 1
@@ -1588,6 +1640,7 @@ class InMemoryLeaseQueue(QueueBackend):
                     priority=int(meta["priority"]),
                     payload=payload,
                     fencing_token=self._fence_seq,
+                    failure_run_id=failure_run_id,
                 )
                 self._processing[rid] = expires_at
                 self._lease[rid] = lease
@@ -1659,10 +1712,7 @@ class InMemoryLeaseQueue(QueueBackend):
                 self._dead[request_id] = now
                 self._record_failure_locked(request_id, QueueState.DEAD, lease_token, now)
                 return 2
-            if validated_delay > 0:
-                self._delayed[request_id] = now + validated_delay
-            else:
-                self._ready[request_id] = int(meta["priority"])
+            self._schedule_locked(request_id, now + validated_delay if validated_delay > 0 else None)
             return 1
 
     def list_expired_staged_publishes(
@@ -1727,11 +1777,8 @@ class InMemoryLeaseQueue(QueueBackend):
                     )
                     dead += 1
                     dead_ids.append(rid)
-                elif validated_delay > 0:
-                    self._delayed[rid] = now + validated_delay
-                    requeued += 1
                 else:
-                    self._ready[rid] = int(meta["priority"])
+                    self._schedule_locked(rid, now + validated_delay if validated_delay > 0 else None)
                     requeued += 1
             staged_ttl = float(
                 getattr(self.governance, "staged_publish_ttl_seconds", 0.0) or 0.0
@@ -1983,10 +2030,7 @@ class InMemoryLeaseQueue(QueueBackend):
                 "max_retries": validated_retries,
                 "last_error": None,
             }
-            if available_at > now:
-                self._delayed[child_request_id] = available_at
-            else:
-                self._ready[child_request_id] = validated_priority
+            self._schedule_locked(child_request_id, available_at if available_at > now else None)
             children.add(child_request_id)
             return 1
 
@@ -2087,8 +2131,16 @@ class InMemoryLeaseQueue(QueueBackend):
                     "available_at": now + delay, "max_retries": meta["max_retries"],
                     "publish_epoch": int(_publish_epoch or 0), "staged_at": now,
                     "replay": True, "failed_at": failed_at, "reset_attempts": reset_attempts,
+                    "failure_run_id": meta.get("failure_run_id"),
                     "attempts": meta["attempts"], "last_error": meta.get("last_error"),
                 }
+                if not reset_attempts:
+                    # An accepted replay outlives both lazy expiry and explicit TTL sweeps.
+                    self._staged[request_id]["progress"] = (
+                        self._progress_children.get(request_id),
+                        self._progress_sinks.get(request_id),
+                        self._progress_result.get(request_id),
+                    )
                 return True
             self._dead.pop(request_id, None)
             self._delivery_receipts.pop(request_id, None)
@@ -2096,14 +2148,12 @@ class InMemoryLeaseQueue(QueueBackend):
                 request_id,
                 {"priority": 300, "attempts": 0, "max_retries": 3, "last_error": None},
             )
+            self._resume_run_failure_locked(meta.pop("failure_run_id", None))
             if reset_attempts:
                 meta["attempts"] = 0
                 meta["last_error"] = None
                 self._clear_progress_locked(request_id)
-            if delay > 0:
-                self._delayed[request_id] = now + delay
-            else:
-                self._ready[request_id] = int(meta.get("priority", 300))
+            self._schedule_locked(request_id, now + delay if delay > 0 else None)
             return True
 
     def delete_dead_letter(self, request_id: str) -> bool:
@@ -2225,6 +2275,7 @@ class InMemoryLeaseQueue(QueueBackend):
         delay_seconds: float = 0.0,
         _publish_epoch: Optional[int] = None,
         _staged: bool = False,
+        expected_publish_epoch: Optional[int] = None,
     ) -> bool:
         self._validate_identifier(request_id, "request_id")
         if action not in ("replay", "mark_completed"):
@@ -2238,6 +2289,8 @@ class InMemoryLeaseQueue(QueueBackend):
                 return False
             if action == "mark_completed":
                 epoch = int(self._meta.get(request_id, {}).get("publish_epoch", 0))
+                if expected_publish_epoch is not None and epoch != expected_publish_epoch:
+                    return False
                 if epoch > 0:
                     self._acknowledged_epochs[request_id] = epoch
                 # Explicit resolution wins over a replay not yet made claimable.
@@ -2289,8 +2342,5 @@ class InMemoryLeaseQueue(QueueBackend):
             if reset_attempts:
                 meta["attempts"] = 0
                 meta["last_error"] = None
-            if delay > 0:
-                self._delayed[request_id] = now + delay
-            else:
-                self._ready[request_id] = int(meta.get("priority", 300))
+            self._schedule_locked(request_id, now + delay if delay > 0 else None)
             return True

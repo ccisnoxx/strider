@@ -277,7 +277,7 @@ def test_p2_23_mysql_dispatch_register_child_fresh_readview_conflict_check():
                 self._next = ("dsp_a", "PENDING")
                 return 1
             if f"FROM `{store._dispatch_table}` WHERE" in sql:
-                self._next = ("task_a", "tok_a", "PUBLISHED", "skey_a", "b1", 1)
+                self._next = ("task_a", "tok_a", "PUBLISHED", "skey_a", "b1", 1, 0)
                 return 1
             if "LEFT JOIN" in sql:
                 # Tx #1 (stale REPEATABLE READ snapshot) cannot see concurrent row -> None!
@@ -285,7 +285,7 @@ def test_p2_23_mysql_dispatch_register_child_fresh_readview_conflict_check():
                 if self.tx_idx == 1:
                     self._next = None
                 else:
-                    self._next = ("dsp_b", "PENDING", "task_b", "skey_b", "b1", 1)
+                    self._next = ("dsp_b", "PENDING", "task_b", "skey_b", "b1", 1, 0)
                 return 1
             return 0
 

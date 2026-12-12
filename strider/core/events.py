@@ -44,6 +44,10 @@ _VALID_EVENT_TYPES = frozenset(
 )
 
 
+class TaskStateConflictError(ValueError):
+    """A live event ID or idempotency key belongs to another task-state intent."""
+
+
 class EventBackpressureRetryError(Exception):
     """
     Raised by an event handler when downstream capacity is temporarily saturated
@@ -592,6 +596,10 @@ class EventOutboxStore(ABC):
         # Old custom backends cannot supply evidence for a legacy dispatch.
         return iter(())
 
+    def delivery_run_ids(self) -> Set[str]:
+        """Known owners of pending, leased or dead delivery evidence at startup."""
+        return set()
+
     def get_task_state_outcome(self, event: RuntimeEvent) -> Optional[EventStatus]:
         """Return an exact task-state terminal receipt, even after payload retention."""
         record = self.get_event(event.event_id)
@@ -702,50 +710,49 @@ class InMemoryEventOutboxStore(EventOutboxStore):
         if not events:
             return 0, []
         now = float(self._clock())
-        newly = 0
         event_ids: List[str] = []
+        staged: Dict[str, RuntimeEvent] = {}
+        bindings: Dict[str, str] = {}
         with self._lock:
+            # Validate the entire batch before publishing any part of it. A
+            # conflict must not leave a sibling event live after intent rollback.
             for raw in events:
                 if not isinstance(raw, RuntimeEvent):
                     raise TypeError(f"Expected RuntimeEvent, got {type(raw).__name__}")
-                idem_key = raw.idempotency_key or compute_deterministic_event_key(
-                    run_id=raw.run_id,
-                    request_id=raw.request_id,
-                    scope="direct",
-                    logical_index=0,
-                    event_type=raw.event_type,
-                    handler_name=raw.handler_name,
-                    payload=raw.payload,
+                bound = raw.bind_context(
+                    run_id=raw.run_id, request_id=raw.request_id, parser_name=raw.parser_name,
+                    scope="direct", logical_index=0, now=now,
                 )
-                eid = raw.event_id or compute_deterministic_event_id(idem_key)
-                bound = RuntimeEvent(
-                    event_type=raw.event_type,
-                    handler_name=raw.handler_name,
-                    payload=dict(raw.payload),
-                    idempotency_key=idem_key,
-                    event_id=eid,
-                    max_attempts=raw.max_attempts,
-                    run_id=raw.run_id,
-                    request_id=raw.request_id,
-                    parser_name=raw.parser_name,
-                    created_at=raw.created_at if raw.created_at > 0 else now,
-                )
-                if (
-                    bound.event_type == _EVENT_TYPE_TASK_STATE
-                    and event_receipt_signature(bound.to_dict()) in self._task_terminal_receipts
-                ):
+                eid, idem_key = bound.event_id, bound.idempotency_key
+                is_state = bound.event_type == _EVENT_TYPE_TASK_STATE
+                signature = event_receipt_signature(bound.to_dict()) if is_state else ""
+                if is_state and signature in self._task_terminal_receipts:
                     event_ids.append(eid)
                     continue
-                existing_id = self._idem_to_id.get(idem_key)
+                existing_id = bindings.get(idem_key) or self._idem_to_id.get(idem_key)
+                # A notification can have several keys. Purging its body
+                # removes only the primary key, not every historical alias.
+                if existing_id and existing_id not in staged and existing_id not in self._events:
+                    existing_id = None
+                for candidate in {existing_id, eid}:
+                    if candidate is None:
+                        continue
+                    prior = staged.get(candidate) or self._events.get(candidate)
+                    if prior and (is_state or prior.event_type == _EVENT_TYPE_TASK_STATE):
+                        if signature != event_receipt_signature(prior.to_dict()):
+                            raise TaskStateConflictError(
+                                f"TaskStateEvent identity conflict for event_id={eid!r}"
+                            )
                 if existing_id is not None:
                     event_ids.append(existing_id)
                     continue
-                if eid in self._events:
-                    self._idem_to_id[idem_key] = eid
-                    event_ids.append(eid)
-                    continue
+                bindings[idem_key] = eid
+                event_ids.append(eid)
+                if eid not in self._events and eid not in staged:
+                    staged[eid] = bound
+            self._idem_to_id.update(bindings)
+            for eid, bound in staged.items():
                 self._events[eid] = bound
-                self._idem_to_id[idem_key] = eid
                 self._meta[eid] = {
                     "status": EventStatus.PENDING.value,
                     "attempts": 0,
@@ -757,9 +764,7 @@ class InMemoryEventOutboxStore(EventOutboxStore):
                 }
                 if bound.request_id:
                     self._request_events.setdefault(bound.request_id, set()).add(eid)
-                newly += 1
-                event_ids.append(eid)
-        return newly, event_ids
+        return len(staged), event_ids
 
     def claim_events(
         self,
@@ -957,6 +962,13 @@ class InMemoryEventOutboxStore(EventOutboxStore):
             if record is not None and event_receipt_signature(record.event.to_dict()) == signature:
                 return record.status if record.status in (EventStatus.DEAD, EventStatus.SUCCEEDED) else None
             return self._task_terminal_receipts.get(signature)
+
+    def delivery_run_ids(self) -> Set[str]:
+        with self._lock:
+            return {
+                ev.run_id for eid, ev in self._events.items()
+                if ev.run_id and self._meta[eid]["status"] != EventStatus.SUCCEEDED.value
+            }
 
     def iter_active_task_states(self) -> Iterator[RuntimeEvent]:
         with self._lock:
@@ -1200,28 +1212,47 @@ local req_key = KEYS[5]
 
 local count = tonumber(ARGV[1]) or 0
 local newly = 0
-local out = {}
-local base = 2
+local out, staged, bindings = {}, {}, {}
+local function conflicts(id, signature)
+    if not id then return false end
+    local raw = staged[id] or redis.call('HGET', data_key, id)
+    if not raw then return false end
+    if signature == '' then return cjson.decode(raw).event_type == 'task_state' end
+    -- Canonical JSON, excluding only created_at as in terminal receipts.
+    local content = string.gsub(raw, '^{"created_at":[^,]+,', '{', 1)
+    return redis.sha1hex(content) ~= signature
+end
+-- Lua errors do not roll back prior writes. Plan aliases and inserts first.
 for i = 0, count - 1 do
-    local off = base + i * 6
+    local off = 2 + i * 6
+    local event_id, ikey, signature = ARGV[off], ARGV[off + 1], ARGV[off + 5]
+    local existing_id = bindings[ikey] or redis.call('HGET', idem_key, ikey)
+    if existing_id and not staged[existing_id] and redis.call('HEXISTS', data_key, existing_id) == 0 then
+        existing_id = nil
+    end
+    if signature ~= '' and redis.call('HEXISTS', KEYS[7], signature) == 1 then
+        table.insert(out, event_id)
+    elseif conflicts(existing_id, signature) or conflicts(event_id, signature) then
+        return {-1, event_id}
+    elseif existing_id then
+        table.insert(out, existing_id)
+    else
+        bindings[ikey] = event_id
+        table.insert(out, event_id)
+        if not staged[event_id] and redis.call('HEXISTS', data_key, event_id) == 0 then
+            staged[event_id] = ARGV[off + 4]
+        end
+    end
+end
+for key, id in pairs(bindings) do redis.call('HSET', idem_key, key, id) end
+for i = 0, count - 1 do
+    local off = 2 + i * 6
     local event_id = ARGV[off]
-    local ikey = ARGV[off + 1]
     local req_id = ARGV[off + 2]
     local max_attempts = tonumber(ARGV[off + 3]) or 3
     local event_json = ARGV[off + 4]
-    local task_signature = ARGV[off + 5]
-
-    local existing_id = redis.call("HGET", idem_key, ikey)
-    if task_signature ~= '' and redis.call('HEXISTS', KEYS[7], task_signature) == 1 then
-        -- Ordinary retry/handoff must not reset a purged task-state outcome.
-        table.insert(out, event_id)
-    elseif existing_id then
-        table.insert(out, existing_id)
-    elseif redis.call("HEXISTS", data_key, event_id) == 1 then
-        redis.call("HSET", idem_key, ikey, event_id)
-        table.insert(out, event_id)
-    else
-        redis.call("HSET", idem_key, ikey, event_id)
+    if staged[event_id] == event_json then
+        staged[event_id] = nil
         redis.call("HSET", data_key, event_id, event_json)
         local meta = {
             status = "pending",
@@ -1240,7 +1271,6 @@ for i = 0, count - 1 do
             redis.call("HINCRBY", req_key, req_id, 1)
         end
         newly = newly + 1
-        table.insert(out, event_id)
     end
 end
 return { newly, out }
@@ -1731,27 +1761,9 @@ class RedisEventOutboxStore(EventOutboxStore):
         for raw in events:
             if not isinstance(raw, RuntimeEvent):
                 raise TypeError(f"Expected RuntimeEvent, got {type(raw).__name__}")
-            idem_key = raw.idempotency_key or compute_deterministic_event_key(
-                run_id=raw.run_id,
-                request_id=raw.request_id,
-                scope="direct",
-                logical_index=0,
-                event_type=raw.event_type,
-                handler_name=raw.handler_name,
-                payload=raw.payload,
-            )
-            eid = raw.event_id or compute_deterministic_event_id(idem_key)
-            bound = RuntimeEvent(
-                event_type=raw.event_type,
-                handler_name=raw.handler_name,
-                payload=dict(raw.payload),
-                idempotency_key=idem_key,
-                event_id=eid,
-                max_attempts=raw.max_attempts,
-                run_id=raw.run_id,
-                request_id=raw.request_id,
-                parser_name=raw.parser_name,
-                created_at=raw.created_at if raw.created_at > 0 else time.time(),
+            bound = raw.bind_context(
+                run_id=raw.run_id, request_id=raw.request_id, parser_name=raw.parser_name,
+                scope="direct", logical_index=0,
             )
             args.extend(
                 [
@@ -1776,6 +1788,10 @@ class RedisEventOutboxStore(EventOutboxStore):
             args=args,
         )
         newly = int(res[0]) if res else 0
+        if newly == -1:
+            raise TaskStateConflictError(
+                f"TaskStateEvent identity conflict for event_id={_to_str(res[1])!r}"
+            )
         eids = [_to_str(x) for x in (res[1] if res and len(res) > 1 and res[1] else [])]
         return newly, eids
 
@@ -1945,10 +1961,10 @@ class RedisEventOutboxStore(EventOutboxStore):
                 return record.status if record.status in (EventStatus.DEAD, EventStatus.SUCCEEDED) else None
         return EventStatus(_to_str(result[2])) if result[2] else None
 
-    def iter_active_task_states(self) -> Iterator[RuntimeEvent]:
-        # The old request index stores counts, not IDs. Page the two live
-        # inventories once at startup, without scanning retained history.
-        for index in (self.key_ready, self.key_leased):
+    def _indexed_events(self, *indexes: str) -> Iterator[RuntimeEvent]:
+        # The old request index stores counts, not IDs. Page only the
+        # required inventories without loading retained success history.
+        for index in indexes:
             cursor = 0
             while True:
                 cursor, rows = self._redis.zscan(index, cursor=cursor, count=256)
@@ -1958,15 +1974,24 @@ class RedisEventOutboxStore(EventOutboxStore):
                         if raw is None:
                             raise ValueError("Active Outbox event has no payload")
                         data = safe_loads(_to_str(raw), allow_legacy_literal=False)
-                        if data["event_type"] == _EVENT_TYPE_TASK_STATE:
-                            event = RuntimeEvent.from_dict(data)
-                            if event.event_id != _to_str(eid):
-                                raise ValueError(
-                                    "Task state event ID differs from its Outbox key"
-                                )
-                            yield event
+                        event = RuntimeEvent.from_dict(data)
+                        if event.event_id != _to_str(eid):
+                            raise ValueError("Event ID differs from its Outbox key")
+                        yield event
                 if not cursor:
                     break
+
+    def iter_active_task_states(self) -> Iterator[RuntimeEvent]:
+        return (
+            event for event in self._indexed_events(self.key_ready, self.key_leased)
+            if event.event_type == _EVENT_TYPE_TASK_STATE
+        )
+
+    def delivery_run_ids(self) -> Set[str]:
+        return {
+            ev.run_id for ev in self._indexed_events(self.key_ready, self.key_leased, self.key_dead)
+            if ev.run_id
+        }
 
     def get_dead_events(self, limit: int = 100) -> List[OutboxEventRecord]:
         if limit <= 0:

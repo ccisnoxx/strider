@@ -131,6 +131,7 @@ class RedisItemDedup:
     """
 
     is_distributed: bool = True
+    READ_BATCH_SIZE = 500
 
     def __init__(
         self,
@@ -224,8 +225,8 @@ class RedisItemDedup:
             out: List[int] = []
             ttl_arg = self._ttl_arg()
             now_arg = self._now_arg()
-            for start in range(0, len(values), 500):
-                chunk = values[start : start + 500]
+            for start in range(0, len(values), self.READ_BATCH_SIZE):
+                chunk = values[start : start + self.READ_BATCH_SIZE]
                 res = self._script_get(
                     keys=[self.redis_key],
                     args=[ttl_arg, now_arg, *chunk],

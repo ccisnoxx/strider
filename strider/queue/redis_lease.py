@@ -116,6 +116,14 @@ def _to_str(val: Any) -> str:
     return str(val)
 
 
+_REPLAY_SOURCE_EPOCH_LUA = """
+local id = ARGV[1]
+if redis.call('HEXISTS', KEYS[1], id) == 1 then return nil end
+if not redis.call('ZSCORE', KEYS[2], id) and not redis.call('ZSCORE', KEYS[3], id) then return nil end
+local raw = redis.call('HGET', KEYS[4], id)
+return raw and tonumber(cjson.decode(raw).publish_epoch) or 0
+"""
+
 _REDIS_GET_REQUEST_STATE_LUA = """
 if redis.replicate_commands then
     pcall(redis.replicate_commands)
@@ -240,11 +248,14 @@ end
 rec.attempts = tonumber(meta.attempts or 0) or 0
 redis.call('ZADD', uncertain_key, tonumber(rec.created_at), req_id)
 redis.call('HSET', uncertain_meta_key, req_id, cjson.encode(rec))
-redis.call('HSET', KEYS[8], req_id, cjson.encode({
-    state = 'uncertain', publish_epoch = tonumber(meta.publish_epoch) or 0,
-    lease_token = lease_token, failed_at = rec.created_at, tree_pending = true,
-    coordinator_pending = (tonumber(meta.publish_epoch) or 0) > 0
-}))
+local epoch = tonumber(meta.publish_epoch) or 0
+if not meta.failure_run_id or epoch > 0 then
+    redis.call('HSET', KEYS[8], req_id, cjson.encode({
+        state = 'uncertain', publish_epoch = epoch,
+        lease_token = lease_token, failed_at = rec.created_at, tree_pending = not meta.failure_run_id,
+        coordinator_pending = epoch > 0
+    }))
+end
 return 1
 """
 
@@ -285,6 +296,8 @@ local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
 if action == 'mark_completed' then
     local mraw = redis.call('HGET', meta_key, req_id)
     local epoch = mraw and tonumber(cjson.decode(mraw).publish_epoch) or 0
+    local expected = tonumber(ARGV[11])
+    if expected and epoch ~= expected then return 0 end
     if epoch and epoch > 0 then redis.call('HSET', KEYS[17], req_id, tostring(epoch)) end
     -- Administrative completion revokes a replay that has not activated yet.
     redis.call('HDEL', KEYS[14], req_id)
@@ -454,7 +467,9 @@ return 1
 """
 
 # KEYS: [1] ready, [2] delayed, [3] payload, [4] meta, [5] processing, [6] completed,
-#       [7] dead, [8] staged, [9] lease, [10] parent_children
+#       [7] dead, [8] staged, [9] lease, [10] parent_children, [11] staged_ts,
+#       [12..14] progress children/sinks/result, [15..16] uncertain/uncertain_meta,
+#       [17] delivery_receipts, [18] acknowledged_epochs, [19] run_dead
 # ARGV: [1] request_id, [2] publish_epoch, [3] max_queue_size, [4] tombstone_ttl,
 #       [5] parent_request_id, [6] parent_lease_token, [7] max_children, [8] progress_ttl
 _REDIS_ACTIVATE_STAGED_LUA = """
@@ -636,9 +651,27 @@ redis.call('HDEL', KEYS[18], request_id)
 if is_replay then
     redis.call("ZREM", replay_key, request_id)
     if uncertain_replay then redis.call('HDEL', KEYS[16], request_id) end
+    local run_id = staged.failure_run_id
+    if run_id and redis.call("HINCRBY", KEYS[19], run_id, -1) == 0 then
+        redis.call("HDEL", KEYS[19], run_id)
+    end
     if staged.reset_attempts and not uncertain_replay then
         for i = 12, 14 do
             if KEYS[i] and KEYS[i] ~= "" then redis.call("DEL", KEYS[i]) end
+        end
+    elseif staged.progress then
+        -- Restore the accepted snapshot and restart the normal progress TTL.
+        -- Old staged records have no snapshot; leave their live keys untouched.
+        local function restore_set(key, entries)
+            for offset = 1, #entries, 500 do
+                redis.call("SADD", key, unpack(entries, offset, math.min(offset + 499, #entries)))
+            end
+        end
+        restore_set(KEYS[12], staged.progress.children)
+        restore_set(KEYS[13], staged.progress.sinks)
+        if staged.progress.result then redis.call("SET", KEYS[14], staged.progress.result) end
+        if progress_ttl_ms > 0 then
+            for i = 12, 14 do redis.call("PEXPIRE", KEYS[i], progress_ttl_ms) end
         end
     end
 end
@@ -872,6 +905,7 @@ class RedisLeaseQueue(QueueBackend):
     )
     _supports_staged_publish: bool = True
     _supports_staged_replay: bool = True
+    _supports_run_failures: bool = True
 
     @property
     def capabilities(self) -> QueueCapabilities:
@@ -948,6 +982,7 @@ class RedisLeaseQueue(QueueBackend):
         self.key_staged = f"{prefix}:staged"
         self.key_staged_ts = f"{prefix}:staged_ts"
         self.key_delivery_receipts = f"{prefix}:delivery_receipts"
+        self.key_run_dead = f"{prefix}:run_dead"
         self.key_acknowledged_epochs = f"{prefix}:acknowledged_epochs"
         self._ack_scan_cursor = 0
         self._ack_scan_pending: Deque[Tuple[str, int]] = deque()
@@ -973,6 +1008,7 @@ class RedisLeaseQueue(QueueBackend):
             _load_lua("dead_letter_admin.lua")
         )
         self._script_is_completed = self._redis.register_script(_IS_COMPLETED_LUA)
+        self._script_replay_source = self._redis.register_script(_REPLAY_SOURCE_EPOCH_LUA)
         self._script_get_request_state = self._redis.register_script(
             _REDIS_GET_REQUEST_STATE_LUA
         )
@@ -1108,6 +1144,17 @@ class RedisLeaseQueue(QueueBackend):
         self, request_id: str
     ) -> Tuple[Optional[QueueState], Optional[int]]:
         return self._inspect_state_lua(request_id, include_staged=True)
+
+    def replay_source_epoch(self, request_id: str) -> Optional[int]:
+        epoch = self._call_redis(
+            self._script_replay_source,
+            keys=[self.key_staged, self.key_dead, self.key_uncertain, self.key_meta],
+            args=[request_id],
+        )
+        return int(epoch) if epoch is not None else None
+
+    def get_run_dead_count(self, run_id: str) -> int:
+        return int(self._call_redis(self._redis.hget, self.key_run_dead, run_id) or 0)
 
     def get_delivery_receipt(self, request_id: str) -> Optional[QueueDeliveryReceipt]:
         self._validate_identifier(request_id, "request_id")
@@ -1351,6 +1398,7 @@ class RedisLeaseQueue(QueueBackend):
                     self.key_uncertain_meta,
                     self.key_delivery_receipts,
                     self.key_acknowledged_epochs,
+                    self.key_run_dead,
                 ],
                 args=[
                     request_id,
@@ -1563,6 +1611,7 @@ class RedisLeaseQueue(QueueBackend):
         *,
         lease_seconds: float = 60.0,
         count: int = 1,
+        failure_run_id: Optional[str] = None,
     ) -> List[Lease]:
         self._validate_identifier(worker_id, "worker_id")
         validated_lease = self._validate_lease_seconds(lease_seconds)
@@ -1583,7 +1632,7 @@ class RedisLeaseQueue(QueueBackend):
                 self.key_meta,
                 self.key_fence,
             ],
-            args=[worker_id, validated_lease, validated_count, token_prefix],
+            args=[worker_id, validated_lease, validated_count, token_prefix, failure_run_id or ""],
         )
         leases: List[Lease] = []
         for entry in raw_items or []:
@@ -1601,6 +1650,7 @@ class RedisLeaseQueue(QueueBackend):
                     priority=int(lease_data["priority"]),
                     payload=payload_json,
                     fencing_token=int(lease_data.get("fencing_token", 0)),
+                    failure_run_id=failure_run_id,
                 )
             )
         return leases
@@ -1675,6 +1725,7 @@ class RedisLeaseQueue(QueueBackend):
                 self.key_payload,
                 self.key_uncertain,
                 self.key_delivery_receipts,
+                self.key_run_dead,
             ],
             args=[
                 request_id,
@@ -1712,6 +1763,7 @@ class RedisLeaseQueue(QueueBackend):
                 self.key_payload,
                 self.key_uncertain,
                 self.key_delivery_receipts,
+                self.key_run_dead,
             ],
             args=[validated_delay, validated_limit, self._dead_letter_ttl_arg()],
         )
@@ -1999,6 +2051,7 @@ class RedisLeaseQueue(QueueBackend):
                 self.key_staged,
                 self.key_staged_ts,
                 self.key_delivery_receipts,
+                self.key_run_dead,
             ],
             args=[
                 "replay",
@@ -2182,6 +2235,7 @@ class RedisLeaseQueue(QueueBackend):
         delay_seconds: float = 0.0,
         _publish_epoch: Optional[int] = None,
         _staged: bool = False,
+        expected_publish_epoch: Optional[int] = None,
     ) -> bool:
         self._validate_identifier(request_id, "request_id")
         if action not in ("replay", "mark_completed"):
@@ -2222,6 +2276,7 @@ class RedisLeaseQueue(QueueBackend):
                 self._dead_letter_ttl_arg(),
                 int(_publish_epoch or 0),
                 1 if _staged else 0,
+                "" if expected_publish_epoch is None else expected_publish_epoch,
             ],
         )
         code = int(res or 0)

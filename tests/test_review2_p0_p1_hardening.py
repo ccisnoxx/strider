@@ -562,14 +562,16 @@ def test_p1_6_and_p1_7_staged_capacity_preservation_and_orphan_reap(
         q.replay_dead_letter("d1")
     # Even if active somehow reached max_queue_size, activate_staged_publish must NOT delete staged!
     if kind == "memory":
-        q._ready["blocker"] = 300
+        with mock.patch.object(q, "governance", QueueGovernanceConfig(max_queue_size=2)):
+            assert q.enqueue("blocker", "{}")
     else:
         local_redis_hardening.zadd(q.key_ready, {"blocker": 300})
     with pytest.raises(QueueFullError):
         q.activate_staged_publish("req1", publish_epoch=1)
     assert q.get_staged_publish_epoch("req1") == 1
     if kind == "memory":
-        q._ready.pop("blocker", None)
+        blocker, = q.claim("w")
+        assert blocker.request_id == "blocker" and q.ack("blocker", blocker.lease_token)
     else:
         local_redis_hardening.zrem(q.key_ready, "blocker")
 

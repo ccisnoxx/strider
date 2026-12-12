@@ -20,7 +20,7 @@ from collections import OrderedDict, deque
 from dataclasses import dataclass
 import threading
 import time
-from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Deque, Dict, List, NamedTuple, Optional, Sequence, Set, Tuple
 
 import redis
 
@@ -81,6 +81,18 @@ def _parse_route_value(
         except (TypeError, ValueError):
             epoch = 0
     return (partition, band), admitted_at, state, epoch
+
+
+class ClaimTurn(NamedTuple):
+    """A per-partition scheduling decision, not a lease or an admission epoch."""
+
+    previous: int
+    version: int
+
+    def corrected_streak(self, actual_band: Optional[str]) -> int:
+        if actual_band is None:
+            return self.previous
+        return self.previous + 1 if actual_band == "high" else 0
 
 
 @dataclass(frozen=True)
@@ -363,7 +375,8 @@ return 0
 
 # KEYS: [1] key_route, [2] key_active, [3] key_completed, [4] key_evictions, [5] key_reserved
 # ARGV: [1] req_id, [2] mark_completed ("1"|"0"), [3] remove_route ("1"|"0"),
-#       [4] comp_ttl_seconds, [5] max_completed_tombstones, [6] expected_epoch (0 = unconditional), [7] expected_state (empty = any)
+#       [4] comp_ttl_seconds, [5] max_completed_tombstones, [6] expected_epoch (0 = unconditional),
+#       [7] expected_state (empty = any), [8] restore_publish_epoch (0 = no restore)
 _COORD_RELEASE_LUA = (
     """
 if redis.replicate_commands then
@@ -386,14 +399,16 @@ local max_tombstones = tonumber(ARGV[5]) or 0
 local expected_epoch = tonumber(ARGV[6]) or 0
 
 local expected_state = ARGV[7] or ''
-local _, _, _, current_state, _ = parse_route(redis.call('HGET', route_key, req_id))
+local cur = redis.call('HGET', route_key, req_id)
+local p, band, ts, current_state, ep = parse_route(cur)
+local source_epoch = tonumber(ARGV[8]) or 0
 if current_state == 'M' and (expected_state ~= 'M' or not mark_completed) then return 0 end
-if expected_epoch > 0 or expected_state ~= '' then
-    local cur = redis.call("HGET", route_key, req_id)
-    if not cur then return 0 end
-    local _, _, _, state, ep = parse_route(cur)
-    if expected_epoch > 0 and ep ~= expected_epoch then return 0 end
-    if expected_state ~= '' and state ~= expected_state then return 0 end
+if expected_epoch > 0 and ep ~= expected_epoch then return 0 end
+if expected_state ~= '' and current_state ~= expected_state then return 0 end
+if source_epoch > 0 then
+    if current_state ~= 'L' or source_epoch >= expected_epoch or mark_completed or remove_route then return 0 end
+    redis.call('HSET', route_key, req_id,
+        p .. ':' .. band .. ':' .. string.format('%.6f', ts) .. ':P:' .. tostring(source_epoch))
 end
 
 redis.call("SREM", active_key, req_id)
@@ -512,6 +527,24 @@ return {"admitted", route_val}
 """
 )
 
+# Read the age and route together. An old scan must neither cancel a fresh L
+# nor remove a new M's discovery index after observing the preceding P.
+_COORD_EXPIRED_RESERVATIONS_LUA = _LUA_PARSE_ROUTE_HELPER + """
+local ids = redis.call("ZRANGEBYSCORE", KEYS[1], "-inf", ARGV[1], "LIMIT", 0, ARGV[2])
+local result = {}
+for _, id in ipairs(ids) do
+    local raw = redis.call("HGET", KEYS[2], id)
+    local p, band, _, state = parse_route(raw)
+    if p and band and (state == "R" or state == "L" or state == "M") then
+        table.insert(result, {id, raw})
+    else
+        redis.call("ZREM", KEYS[1], id)
+    end
+end
+return result
+"""
+
+
 # A completion command owns an inactive published epoch before touching the shard.
 # It is immediately recoverable through reserved (score 0), without charging capacity.
 _COORD_RESERVE_COMPLETION_LUA = _LUA_PARSE_ROUTE_HELPER + """
@@ -549,11 +582,31 @@ end
 return 1
 """
 
+# pN is the shared streak, vpN fences delayed corrections even after an entire
+# burst cycle (ABA). No outstanding ticket list or lock across shard calls.
+_COORD_RESERVE_CLAIM_BAND_LUA = """
+local field = ARGV[1]
+local prev = tonumber(redis.call("HGET", KEYS[1], field)) or 0
+local version = redis.call("HINCRBY", KEYS[1], "v" .. field, 1)
+redis.call("HSET", KEYS[1], field, prev >= tonumber(ARGV[2]) and 0 or prev + 1)
+return {prev, version}
+"""
+
+_COORD_CORRECT_CLAIM_BAND_LUA = """
+local field = ARGV[1]
+local revision = "v" .. field
+if redis.call("HGET", KEYS[1], revision) ~= ARGV[2] then return 0 end
+redis.call("HINCRBY", KEYS[1], revision, 1)
+redis.call("HSET", KEYS[1], field, ARGV[3])
+return 1
+"""
+
 # KEYS: [1] key_fairness
 # ARGV: [1] partition_field, [2] band ("high" | "normal" | "all")
 _COORD_RECORD_CLAIM_BAND_LUA = """
 local field = ARGV[1]
 local band = ARGV[2]
+redis.call("HINCRBY", KEYS[1], "v" .. field, 1)
 if band == "high" then
     return tonumber(redis.call("HINCRBY", KEYS[1], field, 1)) or 1
 end
@@ -632,8 +685,9 @@ class PartitionCoordinator(ABC):
         max_completed_tombstones: int = 0,
         expected_epoch: int = 0,
         expected_state: Optional[str] = None,
+        restore_publish_epoch: int = 0,
     ) -> bool:
-        """Compare epoch and optional lifecycle state before changing active/route/completed."""
+        """CAS release; restore_publish_epoch cancels L back to its physical source P."""
 
     @abstractmethod
     def release_many(
@@ -715,7 +769,7 @@ class PartitionCoordinator(ABC):
 
     @abstractmethod
     def get_high_streak(self, partition: int) -> int:
-        """Return current consecutive high-band claim streak for partition."""
+        """Return high-band streak, including in-flight preferred turns."""
 
     def prefer_normal(self, partition: int, burst_limit: int) -> bool:
         return self.get_high_streak(partition) >= burst_limit
@@ -723,6 +777,14 @@ class PartitionCoordinator(ABC):
     @abstractmethod
     def record_claim_band(self, partition: int, band: str) -> int:
         """Atomically increment streak on 'high' claim or reset to 0 on 'normal' claim."""
+
+    def reserve_claim_band(self, partition: int, burst_limit: int) -> Optional[ClaimTurn]:
+        """Advance before shard I/O. None retains legacy prefer/record scheduling."""
+        return None
+
+    def correct_claim_band(self, partition: int, turn: ClaimTurn, actual_band: Optional[str]) -> bool:
+        """Correct an empty or fallback turn only if no newer decision exists."""
+        raise NotImplementedError
 
     def list_expired_reservations(
         self, *, min_age_seconds: float, limit: int = 64
@@ -764,6 +826,7 @@ class InMemoryPartitionCoordinator(PartitionCoordinator):
         self._completed: OrderedDict[str, float] = OrderedDict()
         self._tombstone_evictions: int = 0
         self._high_streaks: Dict[int, int] = {}
+        self._claim_versions: Dict[int, int] = {}
 
     def now(self) -> float:
         return float(self._clock())
@@ -953,6 +1016,7 @@ class InMemoryPartitionCoordinator(PartitionCoordinator):
         max_completed_tombstones: int = 0,
         expected_epoch: int = 0,
         expected_state: Optional[str] = None,
+        restore_publish_epoch: int = 0,
     ) -> bool:
         now_ts = self.now()
         with self._lock:
@@ -965,6 +1029,11 @@ class InMemoryPartitionCoordinator(PartitionCoordinator):
                 return False
             if expected_state is not None and (existing is None or existing[3] != expected_state):
                 return False
+            if restore_publish_epoch > 0:
+                if (existing is None or existing[3] != "L" or restore_publish_epoch >= expected_epoch
+                        or mark_completed or remove_route):
+                    return False
+                self._routes[request_id] = (*existing[:3], "P", restore_publish_epoch)
             self._active.discard(request_id)
             self._reserved.pop(request_id, None)
             if remove_route:
@@ -1182,14 +1251,30 @@ class InMemoryPartitionCoordinator(PartitionCoordinator):
         with self._lock:
             return int(self._high_streaks.get(partition, 0))
 
+    def _set_streak_locked(self, partition: int, streak: int) -> int:
+        version = self._claim_versions.get(partition, 0) + 1
+        self._claim_versions[partition] = version
+        self._high_streaks[partition] = streak
+        return version
+
     def record_claim_band(self, partition: int, band: str) -> int:
         with self._lock:
-            if band == "high":
-                nxt = int(self._high_streaks.get(partition, 0)) + 1
-                self._high_streaks[partition] = nxt
-                return nxt
-            self._high_streaks[partition] = 0
-            return 0
+            streak = self._high_streaks.get(partition, 0) + 1 if band == "high" else 0
+            self._set_streak_locked(partition, streak)
+            return streak
+
+    def reserve_claim_band(self, partition: int, burst_limit: int) -> ClaimTurn:
+        with self._lock:
+            prev = self._high_streaks.get(partition, 0)
+            version = self._set_streak_locked(partition, 0 if prev >= burst_limit else prev + 1)
+            return ClaimTurn(prev, version)
+
+    def correct_claim_band(self, partition: int, turn: ClaimTurn, actual_band: Optional[str]) -> bool:
+        with self._lock:
+            if self._claim_versions.get(partition) != turn.version:
+                return False
+            self._set_streak_locked(partition, turn.corrected_streak(actual_band))
+            return True
 
 
 class RedisPartitionCoordinator(PartitionCoordinator):
@@ -1242,8 +1327,11 @@ class RedisPartitionCoordinator(PartitionCoordinator):
         self._script_release = self._redis.register_script(_COORD_RELEASE_LUA)
         self._script_release_many = self._redis.register_script(_COORD_RELEASE_MANY_LUA)
         self._script_reserve_completion = self._redis.register_script(_COORD_RESERVE_COMPLETION_LUA)
+        self._script_expired_reservations = self._redis.register_script(_COORD_EXPIRED_RESERVATIONS_LUA)
         self._script_readmit = self._redis.register_script(_COORD_READMIT_LUA)
         self._script_is_completed = self._redis.register_script(_COORD_IS_COMPLETED_LUA)
+        self._script_reserve_band = self._redis.register_script(_COORD_RESERVE_CLAIM_BAND_LUA)
+        self._script_correct_band = self._redis.register_script(_COORD_CORRECT_CLAIM_BAND_LUA)
         self._script_record_band = self._redis.register_script(
             _COORD_RECORD_CLAIM_BAND_LUA
         )
@@ -1392,6 +1480,7 @@ class RedisPartitionCoordinator(PartitionCoordinator):
         max_completed_tombstones: int = 0,
         expected_epoch: int = 0,
         expected_state: Optional[str] = None,
+        restore_publish_epoch: int = 0,
     ) -> bool:
         res = self._call_redis(
             self._script_release,
@@ -1410,6 +1499,7 @@ class RedisPartitionCoordinator(PartitionCoordinator):
                 int(max_completed_tombstones or 0),
                 int(expected_epoch or 0),
                 expected_state or "",
+                restore_publish_epoch,
             ],
         )
         return int(res or 0) == 1
@@ -1506,34 +1596,15 @@ class RedisPartitionCoordinator(PartitionCoordinator):
     ) -> List[Tuple[str, Tuple[int, str], float, int]]:
         cap = max(1, int(limit))
         cutoff = self.now() - max(0.0, float(min_age_seconds))
-        raw_ids = (
-            self._call_redis(
-                self._redis.zrangebyscore,
-                self.key_reserved,
-                "-inf",
-                cutoff,
-                start=0,
-                num=cap,
-            )
-            or ()
+        rows = self._call_redis(
+            self._script_expired_reservations,
+            keys=[self.key_reserved, self.key_route], args=[cutoff, cap],
         )
-        ids = [_to_str(r) for r in raw_ids]
-        if not ids:
-            return []
-        raw_routes = self._call_redis(self._redis.hmget, self.key_route, ids) or []
         out: List[Tuple[str, Tuple[int, str], float, int]] = []
-        stale_zrem: List[str] = []
-        for rid, raw_r in zip(ids, raw_routes):
-            if not raw_r:
-                stale_zrem.append(rid)
-                continue
-            route, admitted_at, state, epoch = _parse_route_value(_to_str(raw_r))
-            if route is None or state not in ("R", "L", "M"):
-                stale_zrem.append(rid)
-                continue
-            out.append((rid, route, admitted_at, epoch))
-        if stale_zrem:
-            self._call_redis(self._redis.zrem, self.key_reserved, *stale_zrem)
+        for rid, raw in rows:
+            route, admitted_at, _, epoch = _parse_route_value(_to_str(raw))
+            if route is not None:
+                out.append((_to_str(rid), route, admitted_at, epoch))
         return out
 
     def sample_active_routes(
@@ -1631,6 +1702,18 @@ class RedisPartitionCoordinator(PartitionCoordinator):
             return int(_to_str(raw))
         except (TypeError, ValueError):
             return 0
+
+    def reserve_claim_band(self, partition: int, burst_limit: int) -> ClaimTurn:
+        previous, version = self._call_redis(
+            self._script_reserve_band, keys=[self.key_fairness], args=[f"p{partition}", burst_limit],
+        )
+        return ClaimTurn(int(previous), int(version))
+
+    def correct_claim_band(self, partition: int, turn: ClaimTurn, actual_band: Optional[str]) -> bool:
+        return bool(self._call_redis(
+            self._script_correct_band, keys=[self.key_fairness],
+            args=[f"p{partition}", turn.version, turn.corrected_streak(actual_band)],
+        ))
 
     def record_claim_band(self, partition: int, band: str) -> int:
         res = self._call_redis(

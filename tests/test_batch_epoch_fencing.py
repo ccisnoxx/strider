@@ -123,6 +123,7 @@ class _SqliteMysqlCursor:
 
     def _translate_sql(self, sql: str, params):
         s = sql.strip()
+        s = s.replace("ON DUPLICATE KEY UPDATE batch_id=VALUES(batch_id)", "ON CONFLICT DO NOTHING")
         # Strip MySQL-only row locking clauses while keeping WHERE / ORDER BY / LIMIT intact
         s = re.sub(r"\s+FOR\s+UPDATE\s+SKIP\s+LOCKED\b", "", s, flags=re.I)
         s = re.sub(r"\s+FOR\s+UPDATE\b", "", s, flags=re.I)
@@ -265,6 +266,8 @@ class _SqliteMysqlAdapter:
         try:
             if upper.startswith("CREATE TABLE IF NOT EXISTS"):
                 tbl = sql.split("`")[1]
+                if tbl == "strider_batch_runs":
+                    sql = sql.removesuffix(" ENGINE=InnoDB")
                 if "batch_date" in sql:
                     conn.execute(
                         f"CREATE TABLE IF NOT EXISTS `{tbl}` ("

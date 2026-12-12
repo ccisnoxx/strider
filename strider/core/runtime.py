@@ -123,7 +123,7 @@ from strider.pipelines.sink_router import (
     compute_result_digest as _compute_result_digest,  # noqa: F401
     execute_buckets_for_pipelines as _execute_buckets_for_pipelines,  # noqa: F401
     execute_pipelines_for_items as _execute_pipelines_for_items,  # noqa: F401
-    normalize_items_into_buckets as _normalize_items_into_buckets,  # noqa: F401
+    normalize_items_into_buckets as _normalize_items_into_buckets,
     resolve_pipeline_id,
 )
 from strider.queue.base import (
@@ -232,6 +232,7 @@ class RuntimeStats:
     enqueue_attempted: int = 0
     enqueue_inserted: int = 0
     enqueue_duplicate: int = 0
+    unrouted_items: int = 0
 
 
 @runtime_checkable
@@ -512,6 +513,7 @@ class PipelineConfig:
     max_legacy_custom_workers: int = 16
     progress_persist_retries: int = 2
     progress_persist_backoff_seconds: float = 0.05
+    require_item_targets: bool = False
 
 
 @dataclass(frozen=True)
@@ -703,6 +705,7 @@ class RuntimeConfig:
             "pipeline": {
                 "pipelines": list(self.pipeline.pipelines),
                 "batch_max_size": self.pipeline.batch_max_size,
+                "require_item_targets": self.pipeline.require_item_targets,
             },
         }
 
@@ -968,6 +971,7 @@ class RuntimeContext:
                 maxsize=sink_queue_maxsize,
             )
             sink_router_ref = self._sink_router
+            self.check_item_targets = self._sink_router.check_item_targets
             loaded_default_pipes = []
 
             # D17: QueueBackend explicit capability negotiation (fail-fast)
@@ -1038,6 +1042,7 @@ class RuntimeContext:
         self._on_child_enqueue_aborted = on_child_enqueue_aborted
         self._on_child_enqueued = on_child_enqueued
         self._on_task_finished = on_task_finished
+        self._run_failure_counts = on_task_finished is None and QueueBackend.supports_run_failures(self.queue)
         self._resolve_task_context = resolve_task_context
         self._on_task_state_event_staged = on_task_state_event_staged
         self._on_task_state_intent = on_task_state_intent
@@ -1059,6 +1064,9 @@ class RuntimeContext:
         # Run-scoped delivery evidence so TTL DLQ purge or transient stats disconnects
         # never mask unresolved failures observed during this run.
         self._unresolved_dead_ids: Set[str] = set()
+        # A peer can replay a failed lease without notifying this process. These
+        # observations are only a fallback when the run counter is unavailable.
+        self._observed_lease_deaths: Set[str] = set()
         self._unresolved_dead_anonymous: int = 0
         self._unresolved_uncertain_ids: Set[str] = set()
         self._unresolved_uncertain_anonymous: int = 0
@@ -1370,6 +1378,10 @@ class RuntimeContext:
         return self._item_dedup
 
     @property
+    def unrouted_items(self) -> int:
+        return self._sink_router.unrouted_items
+
+    @property
     def pipelines(self) -> List[BasePipeline]:
         return self._pipelines
 
@@ -1499,11 +1511,16 @@ class RuntimeContext:
 
     def notify_task_finished(
         self, request_id: str, outcome: str, error: Optional[str] = None,
-        *, lease_token: str = "",
+        *, lease_token: str = "", failure_run_id: Optional[str] = None,
     ) -> bool:
         with self._stats_lock:
+            self._observed_lease_deaths.discard(request_id)
             if outcome == "dead":
-                self._unresolved_dead_ids.add(request_id)
+                if self._run_failure_counts and failure_run_id == self.run_id:
+                    self._observed_lease_deaths.add(request_id)
+                    self._unresolved_dead_ids.discard(request_id)
+                else:
+                    self._unresolved_dead_ids.add(request_id)
                 self._unresolved_uncertain_ids.discard(request_id)
             elif outcome == "uncertain":
                 self._unresolved_uncertain_ids.add(request_id)
@@ -1541,11 +1558,12 @@ class RuntimeContext:
         with self._stats_lock:
             self._unresolved_dead_anonymous += int(count)
 
-    def get_delivery_evidence(self) -> Tuple[int, int, int]:
+    def get_delivery_evidence(self, *, include_lease_deaths: bool = True) -> Tuple[int, int, int]:
         """Return run-scoped (unresolved_dead, unresolved_uncertain, unresolved_failed_events)."""
         with self._stats_lock:
             return (
-                len(self._unresolved_dead_ids) + self._unresolved_dead_anonymous,
+                len(self._unresolved_dead_ids) + self._unresolved_dead_anonymous
+                + (len(self._observed_lease_deaths) if include_lease_deaths else 0),
                 len(self._unresolved_uncertain_ids) + self._unresolved_uncertain_anonymous,
                 len(self._unresolved_failed_event_ids),
             )
@@ -1573,6 +1591,7 @@ class RuntimeContext:
             if request_id:
                 self._unresolved_uncertain_ids.add(str(request_id))
                 self._unresolved_dead_ids.discard(str(request_id))
+                self._observed_lease_deaths.discard(str(request_id))
             else:
                 self._unresolved_uncertain_anonymous += 1
 
@@ -2588,6 +2607,9 @@ class ParserWorker(threading.Thread):
 
     def run(self) -> None:
         cfg = self.context.config
+        claim_options: Dict[str, Any] = {}
+        if self.context._run_failure_counts:
+            claim_options["failure_run_id"] = self.context.run_id
         try:
             while not self._stop_event.is_set():
                 try:
@@ -2595,6 +2617,7 @@ class ParserWorker(threading.Thread):
                         self.worker_id,
                         lease_seconds=cfg.retry.lease_seconds,
                         count=1,
+                        **claim_options,
                     )
                 except QueueConnectionError as exc:
                     log.warning(
@@ -2732,6 +2755,7 @@ class RuntimeExecutor:
             enqueue_attempted=int(self.context.enqueue_attempted),
             enqueue_inserted=int(self.context.enqueue_inserted),
             enqueue_duplicate=int(self.context.enqueue_duplicate),
+            unrouted_items=self.context.unrouted_items,
         )
 
     def ensure_parsers_started(self) -> None:
@@ -2782,6 +2806,8 @@ class RuntimeExecutor:
                 dead = int(getattr(q_stats, "dead", 0) or 0)
                 uncertain = int(getattr(q_stats, "uncertain", 0) or 0)
                 active_tasks = int(getattr(q_stats, "active", 0) or 0)
+                if self.context._run_failure_counts:
+                    dead = max(dead, self.context.queue.get_run_dead_count(self.context.run_id))
                 if not active_tasks and self.context.has_unfinished_publications():
                     active_tasks = 1
                 queue_stats_ok = True
@@ -2825,7 +2851,10 @@ class RuntimeExecutor:
         # TTL dead-letter expiry or final stats disconnects never hide observed failures.
         ev_fn = getattr(self.context, "get_delivery_evidence", None)
         if callable(ev_fn):
-            rec_dead, rec_uncertain, rec_failed_events = ev_fn()
+            if queue_stats_ok and self.context._run_failure_counts:
+                rec_dead, rec_uncertain, rec_failed_events = ev_fn(include_lease_deaths=False)
+            else:
+                rec_dead, rec_uncertain, rec_failed_events = ev_fn()
             dead = max(dead, int(rec_dead))
             uncertain = max(uncertain, int(rec_uncertain))
             failed_events = max(failed_events, int(rec_failed_events))
@@ -3176,18 +3205,27 @@ class RuntimeExecutor:
         registry = self.context.parser_registry
         item_flush_size = max(1, int(cfg.pipeline.batch_max_size or 100))
 
-        def _flush_seed_items(
-            p_name: str, items_buf: List[Item], batch_idx: int
-        ) -> None:
+        def _flush_seed_items(p_name: str, items_buf: List[Item], batch_idx: int) -> None:
             if not items_buf:
                 return
-            seed_req_id = (
-                f"{self.context.run_id}:seed:{p_name}"
-                if batch_idx == 0
-                else f"{self.context.run_id}:seed:{p_name}:{batch_idx}"
+            seed_id = f"{self.context.run_id}:seed:{p_name}"
+            seed_req_id = seed_id if batch_idx == 0 else f"{seed_id}:{batch_idx}"
+            buckets, _, _ = _normalize_items_into_buckets(
+                items_buf,
+                item_dedup=self.context.item_dedup,
+                allow_legacy_item_pipelines=cfg.pipeline.allow_legacy_item_pipelines,
+                check_targets=self.context.check_item_targets,
             )
+            # Native targets need stable positions even without a layout store.
+            for bucket in buckets:
+                if seed_plan_version == 0:
+                    del bucket["item_start"]
+                else:
+                    bucket["item_start"] += seed_item_offset
+                    bucket["_seed_request_id"] = seed_id
             ok = self.context.commit_items(
                 items_buf,
+                buckets=buckets,
                 request_id=seed_req_id,
                 lease_token="",
                 committed_pipelines=set(),
@@ -3206,7 +3244,9 @@ class RuntimeExecutor:
             parser: Any = None
             seed_items: List[Item] = []
             seed_item_batch_idx = 0
+            seed_item_offset = 0
             seed_item_flush_size: Optional[int] = None
+            seed_plan_version = 1
             seed_callbacks: List[Callable] = []
             seed_events: List[RuntimeEvent] = []
             results_iter: Any = None
@@ -3297,19 +3337,23 @@ class RuntimeExecutor:
                         elif isinstance(res, Item):
                             if seed_item_flush_size is None:
                                 store = self.context.receipt_store
-                                layout_fn = getattr(store, "get_or_create_seed_batch_size", None)
-                                seed_item_flush_size = (
-                                    layout_fn(
-                                        self.context.run_id,
-                                        f"{self.context.run_id}:seed:{parser_name}",
-                                        item_flush_size,
-                                    ) if callable(layout_fn) else item_flush_size
-                                )
+                                run_id = self.context.run_id
+                                seed_id = f"{run_id}:seed:{parser_name}"
+                                layout_fn = getattr(store, "get_or_create_seed_layout", None)
+                                if callable(layout_fn):
+                                    seed_item_flush_size, seed_plan_version = layout_fn(
+                                        run_id, seed_id, item_flush_size
+                                    )
+                                else:
+                                    size_fn = getattr(store, "get_or_create_seed_batch_size", None)
+                                    seed_item_flush_size = (
+                                        size_fn(run_id, seed_id, item_flush_size)
+                                        if callable(size_fn) else item_flush_size
+                                    )
                             seed_items.append(res)
                             if len(seed_items) >= seed_item_flush_size:
-                                _flush_seed_items(
-                                    parser_name, seed_items, seed_item_batch_idx
-                                )
+                                _flush_seed_items(parser_name, seed_items, seed_item_batch_idx)
+                                seed_item_offset += seed_item_flush_size
                                 seed_item_batch_idx += 1
                         elif isinstance(res, RuntimeEvent):
                             seed_events.append(
@@ -3410,7 +3454,9 @@ class RuntimeExecutor:
                         _, dead_n = self.context.queue.reap_expired(
                             retry_delay_seconds=cfg.retry.retry_delay_seconds
                         )
-                    if dead_n > 0:
+                    # The reaper may serve another run's leases. The queue already
+                    # charged the claiming run, not the worker doing the sweep.
+                    if dead_n > 0 and not self.context._run_failure_counts:
                         notified_ids: Set[str] = set()
                         if reaped_dead_ids:
                             for rid in reaped_dead_ids:
@@ -3491,6 +3537,30 @@ class RuntimeExecutor:
     def _on_worker_exit(self) -> None:
         self._mark_owned_thread_exited("worker")
 
+    def _start_event_dispatcher(self) -> EventOutboxDispatcher:
+        """Closed batch recovery also needs delivery, without starting parser workers."""
+        if self._event_dispatcher is None:
+            cfg = self.context.config
+            min_idem_retention = max(
+                float(cfg.queue_governance.completed_tombstone_ttl_seconds or 0.0),
+                float(cfg.queue_governance.progress_ttl_seconds or 0.0),
+            )
+            self._event_dispatcher = EventOutboxDispatcher(
+                self.context.event_outbox,
+                self.context.event_handlers,
+                worker_id=f"{cfg.spider_name}-event-outbox",
+                poll_interval=cfg.event_outbox_poll_interval,
+                lease_seconds=cfg.event_outbox_lease_seconds,
+                retry_backoff_seconds=cfg.event_outbox_retry_backoff_seconds,
+                record_hook_event=self.context.record_hook_event,
+                succeeded_retention_seconds=cfg.event_outbox_succeeded_retention_seconds,
+                dead_retention_seconds=cfg.event_outbox_dead_retention_seconds,
+                min_idempotency_retention_seconds=min_idem_retention,
+            )
+            self.context._on_events_staged = self._event_dispatcher.wake
+            self._event_dispatcher.start()
+        return self._event_dispatcher
+
     def run_blocking(self, *, seed: bool = True) -> None:
         cfg = self.context.config
         early_stop = False
@@ -3522,24 +3592,7 @@ class RuntimeExecutor:
                     recover()
                 except QueueConnectionError as exc:
                     log.warning("Pending publish recovery will retry: %s", redact_exception(exc))
-            min_idem_retention = max(
-                float(cfg.queue_governance.completed_tombstone_ttl_seconds or 0.0),
-                float(cfg.queue_governance.progress_ttl_seconds or 0.0),
-            )
-            self._event_dispatcher = EventOutboxDispatcher(
-                self.context.event_outbox,
-                self.context.event_handlers,
-                worker_id=f"{cfg.spider_name}-event-outbox",
-                poll_interval=cfg.event_outbox_poll_interval,
-                lease_seconds=cfg.event_outbox_lease_seconds,
-                retry_backoff_seconds=cfg.event_outbox_retry_backoff_seconds,
-                record_hook_event=self.context.record_hook_event,
-                succeeded_retention_seconds=cfg.event_outbox_succeeded_retention_seconds,
-                dead_retention_seconds=cfg.event_outbox_dead_retention_seconds,
-                min_idempotency_retention_seconds=min_idem_retention,
-            )
-            self.context._on_events_staged = self._event_dispatcher.wake
-            self._event_dispatcher.start()
+            self._start_event_dispatcher()
 
             worker_count = max(1, cfg.thread_count)
             with self._state_lock:

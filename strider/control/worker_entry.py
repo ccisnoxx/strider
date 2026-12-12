@@ -72,9 +72,19 @@ def _readline_with_timeout(stream: Any, timeout: float) -> Optional[str]:
 
 
 def _connect_worker_store(store_config: Optional[Dict[str, Any]]):
-    """Connect to the authoritative RunStore (RedisRunStore) if configured via stdin."""
+    """Local bootstrap uses stdin. Containers opt in via a mounted Redis secret."""
     if not isinstance(store_config, dict) or store_config.get("type") != "redis":
         return None, None
+    if store_config.get("container"):
+        raw = os.environ.get("STRIDER_WORKER_REDIS_CONFIG")
+        if not raw:
+            return None, None
+        config = json.loads(raw)
+        if not isinstance(config, dict) or not any(
+            config.get(key) for key in ("host", "url", "cluster_nodes", "unix_socket_path")
+        ):
+            raise ValueError("Invalid STRIDER_WORKER_REDIS_CONFIG endpoint")
+        store_config = dict(config, namespace=store_config["namespace"])
     try:
         import redis
         from strider.control.store import RedisRunStore
@@ -99,6 +109,7 @@ def _connect_worker_store(store_config: Optional[Dict[str, Any]]):
         ):
             if key in store_config and store_config[key] is not None:
                 conn_kwargs[key] = store_config[key]
+        client: Any
         if store_config.get("cluster_nodes"):
             from redis.cluster import ClusterNode, RedisCluster
 
@@ -149,7 +160,7 @@ def _try_extract_run_result_dict(val: Any) -> Optional[Dict[str, Any]]:
         and isinstance(parsed.get("delivery_status"), str)
         and isinstance(parsed.get("execution_status"), str)
     ):
-        return parsed
+        return dict(parsed)
     return None
 
 
@@ -198,6 +209,22 @@ def _extract_result_and_executor(obj: Any) -> Tuple[Optional[Dict[str, Any]], An
                 )
 
     return run_result_dict, exec_ref
+
+
+def _delivery_severity(result: Dict[str, Any]) -> int:
+    """Keep failures even when an adapter clears or replaces its result on close."""
+    if (result.get("execution_status") != "succeeded" or result.get("pending_events")
+            or result.get("missing_evidence") or result.get("shutdown_incomplete")):
+        return 2
+    return {"complete": 0, "partial_failure": 1}.get(result["delivery_status"], 2)
+
+
+def _allows_partial(obj: Any, executor: Any) -> bool:
+    config = getattr(getattr(executor, "context", None), "config", None)
+    return bool(
+        getattr(config, "allow_partial_success", False)
+        or getattr(getattr(obj, "config", None), "allow_partial_success", False)
+    )
 
 
 def _execute_worker_detailed(
@@ -251,8 +278,7 @@ def _execute_worker_detailed(
     exit_code = 0
     error_msg: Optional[str] = None
     obj = None
-    run_result_dict: Optional[Dict[str, Any]] = None
-    exec_ref: Any = None
+    returned = None
     try:
         if stop_event.is_set() or signal_received[0]:
             stop_event.set()
@@ -267,12 +293,10 @@ def _execute_worker_detailed(
                 obj.stop()
             return 0, RunStatus.STOPPED, None, None
 
-        if isinstance(obj, RuntimeExecutor):
-            obj.run_blocking()
-        elif obj is not None and hasattr(obj, "run_blocking"):
-            obj.run_blocking()
-        elif obj is not None and hasattr(obj, "run"):
-            obj.run()
+        if hasattr(obj, "run_blocking"):
+            returned = obj.run_blocking()
+        elif hasattr(obj, "run"):
+            returned = obj.run()
     except SpiderRuntimeError as exc:
         redacted = redact_exception(exc)
         log.error("Worker SpiderRuntimeError for run_id=%s: %s", run_id, redacted)
@@ -291,46 +315,39 @@ def _execute_worker_detailed(
                 signal.signal(sig_val, prev)
             except Exception:
                 pass
-        # Extract RunResult & executor reference BEFORE obj.close() so adapters that
-        # clear internal state during close() never erase delivery evidence.
-        run_result_dict, exec_ref = _extract_result_and_executor(obj)
+        returned_result = _try_extract_run_result_dict(returned)
+        before, executor = _extract_result_and_executor(obj)
+        allow_partial = _allows_partial(obj, executor)
+        after = None
+        close_failed = False
         if obj is not None and hasattr(obj, "close"):
             try:
                 obj.close()
-            except Exception:
-                pass
-        if run_result_dict is None or exec_ref is None:
-            post_dict, post_exec = _extract_result_and_executor(obj)
-            if run_result_dict is None:
-                run_result_dict = post_dict
-            if exec_ref is None:
-                exec_ref = post_exec
+            except Exception as exc:
+                close_failed = True
+                message = f"Worker close failed: {redact_exception(exc)}"
+                log.error("run_id=%s: %s", run_id, message)
+                if exit_code == 0:
+                    exit_code, error_msg = 1, message
+            after, executor = _extract_result_and_executor(obj)
+            allow_partial = allow_partial or _allows_partial(obj, executor)
+        # For equal outcomes prefer the final snapshot, including final counters.
+        run_result_dict = max(
+            (r for r in (after, before, returned_result) if r is not None),
+            key=_delivery_severity, default=None,
+        )
+        if close_failed and run_result_dict is not None:
+            run_result_dict.update(execution_status="failed", shutdown_incomplete=True)
+            if run_result_dict["delivery_status"] == "complete":
+                run_result_dict["delivery_status"] = "incomplete"
 
     if signal_received[0]:
         return exit_code, RunStatus.STOPPED, error_msg, run_result_dict
     if exit_code == 0:
         if run_result_dict is not None:
-            delivery_status = str(run_result_dict.get("delivery_status") or "complete")
-            if delivery_status == "complete" and not run_result_dict.get("pending_events"):
-                return 0, RunStatus.SUCCEEDED, None, run_result_dict
-            allow_partial = bool(
-                getattr(
-                    getattr(getattr(exec_ref, "context", None), "config", None),
-                    "allow_partial_success",
-                    False,
-                )
-                or getattr(
-                    getattr(obj, "config", None),
-                    "allow_partial_success",
-                    False,
-                )
-            )
-            if (
-                delivery_status == "partial_failure"
-                and allow_partial
-                and not run_result_dict.get("pending_events")
-                and not run_result_dict.get("missing_evidence")
-            ):
+            delivery_status = run_result_dict["delivery_status"]
+            severity = _delivery_severity(run_result_dict)
+            if severity == 0 or (severity == 1 and allow_partial):
                 return 0, RunStatus.SUCCEEDED, None, run_result_dict
             missing_ev = run_result_dict.get("missing_evidence")
             missing_suffix = f", missing_evidence={missing_ev}" if missing_ev else ""
@@ -439,6 +456,8 @@ def main(argv=None) -> None:
     )
     parser.add_argument("--ready-file", default=None, help="Private handshake ready file path")
     parser.add_argument("--receipt-file", default=None, help="Private terminal receipt file path")
+    parser.add_argument("--receipt-namespace", help="Redis namespace for container receipts")
+    parser.add_argument("--receipt-owner-epoch", type=int, help="Expected container owner epoch")
     parser.add_argument(
         "--activation-timeout",
         type=float,
@@ -478,7 +497,28 @@ def main(argv=None) -> None:
         if not isinstance(parameters, dict):
             raise ValueError("Worker parameters must be a JSON object")
 
+        if args.receipt_namespace:
+            owner_epoch = args.receipt_owner_epoch
+            store_config = {"type": "redis", "container": True, "namespace": args.receipt_namespace}
+
     worker_store, redis_client = _connect_worker_store(store_config)
+    if args.receipt_namespace and not args.activation_handshake:
+        # Read the token from the trusted store, never from the command line.
+        # A delayed container must not adopt a replacement owner's epoch.
+        if worker_store is None and os.environ.get("STRIDER_WORKER_REDIS_CONFIG"):
+            sys.exit(2)
+        if worker_store is not None:
+            try:
+                record = worker_store.get(args.run_id)
+                if (record is None or record.owner_epoch != owner_epoch
+                        or record.execution_backend not in ("docker", "kubernetes_job")
+                        or record.status != RunStatus.RUNNING or not record.activation_token
+                        or record.termination_fenced_epoch >= owner_epoch):
+                    sys.exit(2)
+                activation_token = record.activation_token
+            finally:
+                if not activation_token and redis_client is not None:
+                    redis_client.close()
     hb_stop = threading.Event()
     hb_thread: Optional[threading.Thread] = None
 
@@ -526,7 +566,7 @@ def main(argv=None) -> None:
         # recovers true exit_code, SUCCEEDED/STOPPED/FAILED status, and delivery RunResult.
         if worker_store is not None and activation_token:
             try:
-                worker_store.record_worker_terminal(
+                _, recorded = worker_store.record_worker_terminal(
                     args.run_id,
                     activation_token=activation_token,
                     owner_epoch=owner_epoch,
@@ -535,7 +575,12 @@ def main(argv=None) -> None:
                     error=terminal_error,
                     run_result=run_result_dict,
                 )
+                if not recorded and args.receipt_namespace:
+                    log.warning("Worker receipt rejected for run_id=%s", args.run_id)
+                    exit_code = exit_code or 1
             except Exception as exc:
+                if args.receipt_namespace:
+                    exit_code = exit_code or 1
                 log.warning(
                     "Worker failed to persist terminal receipt to RunStore for run_id=%s: %s",
                     args.run_id,

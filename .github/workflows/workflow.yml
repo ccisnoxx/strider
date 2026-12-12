@@ -103,7 +103,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
-          # Cutover tests export the actual 7ec3043 and 3cca7fc packages.
+          # Cutover tests export prior Strider packages from Git history.
           fetch-depth: 0
 
       - name: Set up Python 3.12
@@ -129,7 +129,8 @@ jobs:
           pytest tests/test_mysql8_integration.py tests/review3_cutover.py tests/review4_cutover.py \
             tests/test_review4_settlement.py tests/test_review4_intent*.py \
             tests/test_review4_sink.py tests/test_review4_layout.py \
-            tests/review5_cutover.py tests/test_review5_dispatch.py tests/test_review5_sink.py -v
+            tests/review5_cutover.py tests/test_review5_dispatch.py tests/test_review5_sink.py \
+            tests/review6_cutover.py tests/test_review6_sink.py tests/test_review6_tasks.py -v
 
   lint-and-wheel-clean-install:
     runs-on: ubuntu-latest
@@ -209,9 +210,10 @@ jobs:
             tests/test_review2_v2_p2_p3_fixes.py \
             tests/test_review4_*.py \
             tests/test_review5_*.py tests/review5_cutover.py \
+            tests/test_review6_*.py tests/review6_cutover.py \
             tests/test_review3_*.py \
             tests/review3_cutover.py tests/review4_cutover.py \
-            scripts/benchmark_phase4.py
+            scripts/benchmark_phase4.py scripts/benchmark_review6.py
 
       - name: Build wheel and sdist and verify clean-install in isolated venvs
         run: |
@@ -356,5 +358,6 @@ jobs:
           done
           export STRIDER_REDIS_CLUSTER_URL="redis://127.0.0.1:7001"
           pytest tests/test_phase4_distributed_and_governance_fault_injection.py -k fi25 -v
+          pytest tests/test_review6_queue.py tests/test_review6_performance.py -k cluster -v
           pytest tests/review3_cutover.py::test_redis_cold_cutover_and_rollback \
             tests/review5_cutover.py::test_drain_administrative_resolution_before_rollback -v

@@ -30,7 +30,7 @@ from strider.core.schema_limits import (
 from strider.db.identity import (
     MYSQL_IDENTITY_COLLATION, migrate_mysql_identity_columns, validate_mysql_identity_columns,
 )
-from strider.pipelines import BasePipeline
+from strider.pipelines import BasePipeline, InsertPolicy
 from strider.queue.base import QueueBackend
 from strider.utils.item_serialization import dumps_item_payload
 from strider.utils.log import log
@@ -65,6 +65,8 @@ class SinkExecutionContext:
     fencing_token: int = 0
     deadline: Optional[float] = None
     cancel_event: Optional[threading.Event] = None
+    item_start: Optional[int] = None
+    target_id: str = ""
 
     def remaining_seconds(self) -> Optional[float]:
         if self.deadline is None:
@@ -88,6 +90,8 @@ def sink_execution_context(
     fencing_token: int = 0,
     deadline: Optional[float] = None,
     cancel_event: Optional[threading.Event] = None,
+    item_start: Optional[int] = None,
+    target_id: str = "",
 ):
     prev = getattr(_EXEC_CTX, "current", None)
     _EXEC_CTX.current = SinkExecutionContext(
@@ -96,6 +100,8 @@ def sink_execution_context(
         fencing_token=int(fencing_token or 0),
         deadline=deadline,
         cancel_event=cancel_event,
+        item_start=item_start,
+        target_id=target_id,
     )
     try:
         yield _EXEC_CTX.current
@@ -128,6 +134,29 @@ def item_operation_key(raw_key: str, operation: str, update_keys: Tuple[str, ...
     return f"update:{','.join(fields)}:{raw_key}"
 
 
+def is_ordered_write(pipeline: BasePipeline, operation: str) -> bool:
+    inner = getattr(pipeline, "_inner", pipeline)
+    return operation == "update" or getattr(inner, "insert_policy", None) == InsertPolicy.UPSERT
+
+
+def sink_item_key(
+    ctx: SinkExecutionContext, pipeline: BasePipeline, table: str, row: Dict[str, Any],
+    index: int, operation: str, update_keys: Tuple[str, ...],
+    item_key_fn: Callable[[str, Dict[str, Any], int], str] = default_item_key,
+) -> str:
+    """Use the same logical operation for transactional, wrapped and native writes."""
+    position = None
+    if ctx.item_start is not None and is_ordered_write(pipeline, operation):
+        position = ctx.item_start + index
+    raw_key = str(item_key_fn(table, row, index if position is None else position))
+    if position is not None or ctx.target_id:
+        # Ordinary saves keep set semantics (position=None). The target also
+        # scopes shared native key spaces and explicitly pre-wrapped pipelines.
+        payload = dumps_item_payload([ctx.target_id, operation, table, sorted(update_keys), position, raw_key])
+        return "op3:" + hashlib.sha256(payload.encode()).hexdigest()[:48]
+    return item_operation_key(raw_key, operation, update_keys)
+
+
 def native_idempotency_key(run_id: str, request_id: str, item_key: str) -> str:
     """Frame ambiguous identities; retain legacy keys for unambiguous fields.
 
@@ -143,7 +172,7 @@ def native_idempotency_key(run_id: str, request_id: str, item_key: str) -> str:
     )
     scope_separators = 2 if item_key.startswith("update:") else 1
     ambiguous = (
-        ":" in run_id or request_has_scope_tag or item_key.startswith("upd2:")
+        ":" in run_id or request_has_scope_tag or item_key.startswith(("upd2:", "op3:"))
         or item_key.count(":") > scope_separators
     )
     raw = (
@@ -454,6 +483,7 @@ class MysqlReceiptStore(SinkReceiptStore):
                 `fencing_token` BIGINT NOT NULL DEFAULT 0,
                 `updated_at` DOUBLE NOT NULL,
                 `seed_batch_size` INT NULL DEFAULT NULL,
+                `seed_plan_version` TINYINT NULL DEFAULT NULL,
                 PRIMARY KEY (`run_id`, `request_id`)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE={MYSQL_IDENTITY_COLLATION}
             """
@@ -479,11 +509,18 @@ class MysqlReceiptStore(SinkReceiptStore):
             try:
                 # A failed SELECT on a legacy table triggers DBUtils retries while
                 # a concurrent ALTER may be waiting for the original metadata lock.
-                cursor.execute(f"SHOW COLUMNS FROM `{self._fence_table}` WHERE Field = 'seed_batch_size'")
-                if not cursor.fetchall():
+                cursor.execute(
+                    f"SHOW COLUMNS FROM `{self._fence_table}` WHERE Field IN ('seed_batch_size','seed_plan_version')"
+                )
+                existing = {row[0] for row in cursor.fetchall()}
+                for name, sql_type in (("seed_batch_size", "INT"), ("seed_plan_version", "TINYINT")):
+                    if name in existing:
+                        continue
                     conn.commit()  # Release the probe's locks before competing for DDL.
                     try:
-                        cursor.execute(f"ALTER TABLE `{self._fence_table}` ADD COLUMN seed_batch_size INT NULL DEFAULT NULL")
+                        cursor.execute(
+                            f"ALTER TABLE `{self._fence_table}` ADD COLUMN {name} {sql_type} NULL DEFAULT NULL"
+                        )
                     except Exception as alter_exc:
                         if not alter_exc.args or alter_exc.args[0] != 1060:  # Another instance added it.
                             raise
@@ -495,23 +532,30 @@ class MysqlReceiptStore(SinkReceiptStore):
     def get_or_create_seed_batch_size(
         self, run_id: str, request_id: str, batch_size: int
     ) -> int:
+        return self.get_or_create_seed_layout(run_id, request_id, batch_size)[0]
+
+    def get_or_create_seed_layout(
+        self, run_id: str, request_id: str, batch_size: int
+    ) -> Tuple[int, int]:
+        """Only new seed runs use positional keys. Never relabel an old layout."""
         self._ensure_seed_layout_schema()
         conn, cursor = self._db.get_connection()
         try:
             self._begin_explicit_transaction(conn)
             cursor.execute(
                 f"INSERT INTO `{self._fence_table}` "
-                "(run_id,request_id,fencing_token,updated_at,seed_batch_size) VALUES (%s,%s,0,%s,%s) "
+                "(run_id,request_id,fencing_token,updated_at,seed_batch_size,seed_plan_version) "
+                "VALUES (%s,%s,0,%s,%s,1) "
                 "ON DUPLICATE KEY UPDATE seed_batch_size=COALESCE(seed_batch_size,VALUES(seed_batch_size))",
                 (run_id, request_id, time.time(), batch_size),
             )
             cursor.execute(
-                f"SELECT seed_batch_size FROM `{self._fence_table}` WHERE run_id=%s AND request_id=%s",
+                f"SELECT seed_batch_size,seed_plan_version FROM `{self._fence_table}` WHERE run_id=%s AND request_id=%s",
                 (run_id, request_id),
             )
             row = self._fetch_one_drained(cursor)
             conn.commit()
-            return int(row[0])
+            return int(row[0]), int(row[1] or 0)
         except Exception as exc:
             self._safe_rollback_after_error(conn, exc)
             raise
@@ -977,18 +1021,6 @@ class IdempotentPipelineWrapper(BasePipeline):
     def pipeline_id(self) -> Optional[str]:
         return getattr(self._inner, "pipeline_id", None)
 
-    def _scoped_item_key(
-        self, table: str, row: Dict[str, Any], idx: int, operation: str,
-        update_keys: Tuple[str, ...],
-    ) -> str:
-        raw_key = str(self._item_key_fn(table, row, idx))
-        scoped = item_operation_key(raw_key, operation, update_keys)
-        if len(scoped) <= 64:
-            return scoped
-        digest = hashlib.sha256(scoped.encode("utf-8")).hexdigest()[:48]
-        prefix = "upd" if operation == "update" else "save"
-        return f"{prefix}:{digest}"
-
     def _run_guarded(
         self,
         table: str,
@@ -1014,7 +1046,12 @@ class IdempotentPipelineWrapper(BasePipeline):
         deduped_keys: List[str] = []
         seen_batch_keys: Set[str] = set()
         for idx, row in enumerate(items):
-            ikey = self._scoped_item_key(table, row, idx, operation, update_keys)
+            ikey = sink_item_key(ctx, self._inner, table, row, idx, operation, update_keys, self._item_key_fn)
+            # Only stored receipts historically compressed long keys, never
+            # the direct native path. Keep that distinction on v0 recovery.
+            if len(ikey) > MAX_ITEM_KEY_LENGTH:
+                prefix = "upd" if operation == "update" else "save"
+                ikey = f"{prefix}:" + hashlib.sha256(ikey.encode()).hexdigest()[:48]
             if ikey in seen_batch_keys:
                 continue
             seen_batch_keys.add(ikey)

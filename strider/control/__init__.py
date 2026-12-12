@@ -4,6 +4,7 @@
 from strider.control.execution import (
     DockerExecutionBackend,
     ExecutionBackend,
+    ExecutionCreateRejected,
     ExecutionProbeResult,
     ExecutionState,
     HostAgentExecutionBackend,
@@ -66,6 +67,7 @@ __all__ = [
     "DeadCommandEntry",
     "DockerExecutionBackend",
     "ExecutionBackend",
+    "ExecutionCreateRejected",
     "ExecutionProbeResult",
     "ExecutionState",
     "HostAgentExecutionBackend",

@@ -28,6 +28,7 @@ import warnings
 from strider.core.events import (
     DEFERRED_CHILD_PUBLISH_HANDLER,
     RuntimeEvent,
+    TaskStateConflictError,
     bind_runtime_event_with_task_context,
 )
 from strider.core.exceptions import (
@@ -97,6 +98,7 @@ _NON_RETRYABLE_ERRORS = (
     DeserializationError,
     TaskResultConflictError,
     TaskDispatchDuplicateConflictError,
+    TaskStateConflictError,
     RunIdMismatchError,
     MigrationError,
     QueueResetConflictError,
@@ -200,8 +202,9 @@ class LeaseRequestLoader:
         except (DeserializationError, ValueError, TypeError) as exc:
             redacted_err = redact_exception(exc)
             log.error("Invalid Request V2 payload %s: %s", lease.request_id, redacted_err)
+            code = 0
             try:
-                queue.nack(
+                code = queue.nack(
                     lease.request_id,
                     lease.lease_token,
                     error=redacted_err,
@@ -215,7 +218,10 @@ class LeaseRequestLoader:
                     redact_exception(nack_exc),
                 )
             self.context.record_failure()
-            self.context.notify_task_finished(lease.request_id, "dead", redacted_err, lease_token=lease.lease_token)
+            self.context.notify_task_finished(
+                lease.request_id, "dead", redacted_err, lease_token=lease.lease_token,
+                failure_run_id=lease.failure_run_id if code == 2 else None,
+            )
             return None
 
         # Enforce strict Run ownership on every claimed task so different Runs never
@@ -228,8 +234,9 @@ class LeaseRequestLoader:
                     f"run_id={payload_run_id!r}, rejected by run_id={self.context.run_id!r}"
                 )
                 log.error("Worker %s %s", self.worker_id, err_msg)
+                code = 0
                 try:
-                    queue.nack(
+                    code = queue.nack(
                         lease.request_id,
                         lease.lease_token,
                         error=err_msg,
@@ -243,7 +250,10 @@ class LeaseRequestLoader:
                         redact_exception(nack_exc),
                     )
                 self.context.record_failure()
-                self.context.notify_task_finished(lease.request_id, "dead", err_msg, lease_token=lease.lease_token)
+                self.context.notify_task_finished(
+                    lease.request_id, "dead", err_msg, lease_token=lease.lease_token,
+                    failure_run_id=lease.failure_run_id if code == 2 else None,
+                )
                 return None
 
         parser_name = request.parser_name
@@ -253,7 +263,7 @@ class LeaseRequestLoader:
                 parser_name = names[0]
                 request.parser_name = parser_name
             else:
-                queue.nack(
+                code = queue.nack(
                     lease.request_id,
                     lease.lease_token,
                     error="Missing parser_name",
@@ -263,6 +273,7 @@ class LeaseRequestLoader:
                 self.context.notify_task_finished(
                     lease.request_id, "dead", "Missing parser_name",
                     lease_token=lease.lease_token,
+                    failure_run_id=lease.failure_run_id if code == 2 else None,
                 )
                 return None
 
@@ -279,14 +290,31 @@ class TaskResultManager:
         self.context = context
 
     def _is_compatible_with_sinks(self, tr: TaskResult) -> Tuple[bool, str]:
+        if tr.replayable and self.context.check_item_targets is not None:
+            self.context.check_item_targets(tr.item_events)
+            if tr.item_dedup_decisions.count("0") > sum(
+                ev.get("filtered_count", 0) for ev in tr.item_events
+            ):
+                raise TaskResultConflictError(
+                    "Legacy TaskResult lacks route evidence for filtered Items; "
+                    "reconcile before enabling require_item_targets"
+                )
         stored_ver = str(getattr(tr, "pipeline_config_version", "") or "")
         cur_ver = str(self.context.pipeline_config_version or "")
         if stored_ver and cur_ver and stored_ver != cur_ver:
+            if tr.sink_plan_version == 0 and (tr.item_events or not tr.replayable):
+                # The old route:id may have referred to two different targets.
+                # An empty progress set does not rule out an external commit.
+                raise TaskResultConflictError(
+                    "Legacy pipeline_config_version changed; verify prior writes before replay"
+                )
             return (
                 False,
                 f"pipeline_config_version changed (previous={stored_ver} current={cur_ver})",
             )
         for ev in tr.item_events:
+            if "filtered_count" in ev:
+                continue
             for rname in ev.get("route_names") or ():
                 if not self.context.has_pipeline_route(str(rname)):
                     return (
@@ -368,6 +396,7 @@ class TaskResultManager:
                 request_id=lease.request_id,
                 payload_digest=result_digest,
                 digest_version=3,
+                sink_plan_version=1,
                 children=tuple(child_entries),
                 item_events=tuple(item_events),
                 replayable=True,
@@ -380,7 +409,7 @@ class TaskResultManager:
                 sink_batch_size=sink_batch_size,
             )
             try:
-                candidate = safe_dumps(full_tr.to_dict(), allow_bytes_envelope=True)
+                candidate = safe_dumps(full_tr.to_dict(), allow_item_types=True)
                 if not max_prog or len(candidate.encode("utf-8")) <= max_prog:
                     tr_json = candidate
             except SerializationError:
@@ -398,6 +427,7 @@ class TaskResultManager:
                 request_id=lease.request_id,
                 payload_digest=result_digest,
                 digest_version=3,
+                sink_plan_version=1,
                 children=tuple(child_entries),
                 item_events=(),
                 replayable=False,
@@ -424,6 +454,7 @@ class TaskResultManager:
                 request_id=lease.request_id,
                 payload_digest=result_digest,
                 digest_version=3,
+                sink_plan_version=1,
                 children=(),
                 item_events=(),
                 replayable=False,
@@ -448,7 +479,7 @@ class TaskResultManager:
         limit = self.context.queue.governance.max_progress_bytes
         for candidate in (result, children_only, digest_only):
             try:
-                raw = safe_dumps(candidate.to_dict(), allow_bytes_envelope=True)
+                raw = safe_dumps(candidate.to_dict(), allow_item_types=True)
             except SerializationError:
                 continue
             if not limit or len(raw.encode("utf-8")) <= limit:
@@ -489,7 +520,7 @@ class TaskResultManager:
                     safe_loads(
                         existing_tr_raw,
                         allow_legacy_literal=False,
-                        restore_bytes=True,
+                        restore_item_types=True,
                     )
                 )
             except Exception as tr_exc:
@@ -662,6 +693,7 @@ class TaskResultManager:
                 invoke_pre_to_db=True,
                 item_dedup=self.context.item_dedup,
                 allow_legacy_item_pipelines=cfg.pipeline.allow_legacy_item_pipelines,
+                check_targets=self.context.check_item_targets,
                 dedup_plan=(
                     dedup_plan
                     if self.context.item_dedup is not None or replay_decisions is not None
@@ -688,6 +720,7 @@ class TaskResultManager:
                     invoke_pre_to_db=False,
                     item_dedup=self.context.item_dedup,
                     allow_legacy_item_pipelines=cfg.pipeline.allow_legacy_item_pipelines,
+                    check_targets=self.context.check_item_targets,
                     dedup_plan=dedup_plan,
                 )
             now_ev_ts = time.time()
@@ -737,6 +770,18 @@ class TaskResultManager:
                 child_entries,
                 child_payload_digests=child_payload_digests,
             )
+            # A pre-plan digest-only retry has no stored rows. Only use its
+            # original progress/receipt format if this exact order was recorded.
+            legacy_plan = (
+                existing_task_result is not None
+                and not existing_task_result.sink_plan_version
+                and not force_overwrite_result and bool(item_events)
+            )
+            if legacy_plan:
+                for event in item_events:
+                    event.pop("item_start", None)
+                for bucket in buckets:
+                    del bucket["item_start"]
             result_digest = _compute_result_digest(
                 child_entries,
                 item_events,
@@ -744,6 +789,14 @@ class TaskResultManager:
                 post_commit_events=post_commit_event_dicts or None,
                 include_task_credentials=legacy_event_digest,
             )
+            if (
+                legacy_plan and existing_task_result is not None
+                and existing_task_result.payload_digest != result_digest
+            ):
+                raise TaskResultConflictError(
+                    f"Cannot verify legacy sink order for request_id={lease.request_id}; "
+                    "reconcile prior writes before replay"
+                )
 
             # D12 L2 children lock: if a prior non-replayable attempt persisted its
             # child request list (e.g. legacy custom pipelines or oversized items),
@@ -845,7 +898,7 @@ class TaskResultManager:
                         safe_loads(
                             stored_raw,
                             allow_legacy_literal=False,
-                            restore_bytes=True,
+                            restore_item_types=True,
                         )
                     )
                     stored_ok, stored_reason = self._is_compatible_with_sinks(stored_tr)
@@ -1425,7 +1478,7 @@ class LeaseFailureHandler:
             if nack_code == 2:
                 self.context.notify_task_finished(
                     lease.request_id, "dead", redacted_u,
-                    lease_token=lease.lease_token,
+                    lease_token=lease.lease_token, failure_run_id=lease.failure_run_id,
                 )
             if nack_code == 0 and not nack_conn_failed:
                 self.context.record_stale()
@@ -1611,7 +1664,7 @@ class LeaseFailureHandler:
                 )
             self.context.notify_task_finished(
                 lease.request_id, "dead", redacted_exc,
-                lease_token=lease.lease_token,
+                lease_token=lease.lease_token, failure_run_id=lease.failure_run_id,
             )
 
         if nack_code == 0 and not nack_conn_failed:
