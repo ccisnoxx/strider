@@ -601,7 +601,7 @@ def test_p4_legacy_scheduler_location_and_zero_global_setting_below_runtime():
     strict_setting_free_files = (
         list((repo_root / "strider" / "queue").glob("*.py"))
         + list((repo_root / "strider" / "control").glob("*.py"))
-        + [repo_root / "strider" / "core" / "task_runtime.py"]
+        + list((repo_root / "strider" / "core").glob("task_*.py"))
     )
     for py_file in strict_setting_free_files:
         tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
@@ -622,9 +622,7 @@ def test_p4_legacy_scheduler_location_and_zero_global_setting_below_runtime():
                             f"Forbidden global setting import in {py_file}: from strider import setting"
                         )
 
-    # 2. strider/core/runtime.py may ONLY import strider.setting inside RuntimeConfig.from_setting()
-    runtime_file = repo_root / "strider" / "core" / "runtime.py"
-    rt_tree = ast.parse(runtime_file.read_text(encoding="utf-8"), filename=str(runtime_file))
+    # 2. 运行时所有组件只有 RuntimeConfig.from_setting() 可以读取全局设置。
 
     def _collect_setting_imports(node, current_fn=None):
         found = []
@@ -644,7 +642,9 @@ def test_p4_legacy_scheduler_location_and_zero_global_setting_below_runtime():
             found.extend(_collect_setting_imports(child, current_fn))
         return found
 
-    rt_imports = _collect_setting_imports(rt_tree)
-    assert all(fn == "from_setting" for fn, _ in rt_imports), (
-        f"strider/core/runtime.py imported strider.setting outside RuntimeConfig.from_setting: {rt_imports}"
-    )
+    for runtime_file in (repo_root / "strider" / "core").glob("runtime*.py"):
+        rt_tree = ast.parse(runtime_file.read_text(encoding="utf-8"), filename=str(runtime_file))
+        rt_imports = _collect_setting_imports(rt_tree)
+        assert all(runtime_file.name == "runtime_config.py" and fn == "from_setting" for fn, _ in rt_imports), (
+            f"{runtime_file} imported strider.setting outside RuntimeConfig.from_setting: {rt_imports}"
+        )

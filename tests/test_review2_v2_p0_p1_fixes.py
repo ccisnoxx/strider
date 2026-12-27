@@ -598,7 +598,7 @@ def test_v2_p1_6_handle_stop_remote_failure_never_falls_through_to_local_pid():
 
 def test_v2_p1_7_mysql_register_child_locks_parent_row_and_handles_migration_or_abort():
     store = MysqlTaskDispatchStore(mock.MagicMock())
-    store.ensure_schema = lambda: None  # type: ignore[method-assign]
+    store._schema_ensured = True  # 事务替身只模拟已建表后的父节点加锁和登记。
 
     # Case A: Parent migrated from D1 -> D2 concurrently between discovery read and FOR UPDATE!
     inserted_dispatch_ids = []

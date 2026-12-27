@@ -1353,27 +1353,38 @@ class ParserRegistry:
         self._validate_method_name(parser_name, method_name, kind="download_midware")
 
 
+def resolve_request_id(request: Any, request_id: Optional[str]) -> str:
+    return request_id or getattr(request, "request_id", None) or f"req_{uuid.uuid4().hex}"
+
+
+def canonical_request_payload(request: Any) -> Dict[str, Any]:
+    """自动身份排除运行与请求的传输字段，外层作用域由调用方给出。"""
+    encoded = serialize_request_v2(request, request_id="_canonical_", run_id="_canonical_")
+    payload = json.loads(encoded)
+    payload.pop("request_id", None)
+    payload.pop("run_id", None)
+    return payload
+
+
 def compute_deterministic_child_request_id(
     run_id: str,
     parent_request_id: str,
     child_request: Any,
     child_index: int = 0,
+    *,
+    parent_generation: str = "",
 ) -> str:
     """
     Compute a deterministic, collision-resistant request_id for a child Request
     derived from a parent task so parent retries do not multiply child tasks.
     """
-    encoded = serialize_request_v2(
-        child_request, request_id="_canonical_", run_id="_canonical_"
-    )
-    payload_obj = json.loads(encoded)
-    payload_obj.pop("request_id", None)
-    payload_obj.pop("run_id", None)
+    payload_obj = canonical_request_payload(child_request)
     canonical = json.dumps(
         {
             "run_id": run_id or "",
             "parent_request_id": parent_request_id or "",
             "child_index": int(child_index),
+            **({"parent_generation": parent_generation} if parent_generation else {}),
             "payload": payload_obj,
         },
         ensure_ascii=False,
@@ -1397,12 +1408,7 @@ def compute_deterministic_compensation_request_id(
     `exception_request()` so crashes around the same failing attempt never spawn
     unbounded duplicate random-UUID compensation requests.
     """
-    encoded = serialize_request_v2(
-        comp_request, request_id="_canonical_", run_id="_canonical_"
-    )
-    payload_obj = json.loads(encoded)
-    payload_obj.pop("request_id", None)
-    payload_obj.pop("run_id", None)
+    payload_obj = canonical_request_payload(comp_request)
     canonical = json.dumps(
         {
             "kind": "compensation",
@@ -1517,9 +1523,7 @@ def serialize_request_v2(
 
     payload = {
         "schema_version": REQUEST_SCHEMA_VERSION,
-        "request_id": request_id
-        or getattr(request, "request_id", None)
-        or f"req_{uuid.uuid4().hex}",
+        "request_id": resolve_request_id(request, request_id),
         "run_id": run_id or getattr(request, "run_id", None),
         "method": str(method).upper(),
         "url": url,

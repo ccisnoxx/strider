@@ -44,13 +44,24 @@ if mode == "purge_expired" then
     local t = redis.call("TIME")
     local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
     local cutoff = now - max_age_seconds
-    local expired_ids = redis.call("ZRANGEBYSCORE", dead_key, "-inf", cutoff, "LIMIT", 0, limit)
-    for _, req_id in ipairs(expired_ids) do
-        redis.call("ZREM", dead_key, req_id)
-        redis.call("HDEL", payload_key, req_id)
-        redis.call("HDEL", meta_key, req_id)
-    end
-    return expired_ids
+    -- 先选候选，声明各请求的进度键后在同一槽内复验并删除。
+    local out = {}
+    -- 已被回放占用的前缀不能饿死后续过期记录。
+    local offset = 0
+    repeat
+        local ids = redis.call("ZRANGEBYSCORE", dead_key, "-inf", cutoff, "LIMIT", offset, limit, "WITHSCORES")
+        for i = 1, #ids, 2 do
+            local id = ids[i]
+            if redis.call('HEXISTS', KEYS[7], id) == 0 then
+                local raw = redis.call("HGET", meta_key, id)
+                local meta = raw and cjson.decode(raw) or {}
+                out[#out+1] = {id, ids[i+1], meta.generation or ''}
+                if #out == limit then return out end
+            end
+        end
+        offset = offset + limit
+    until #ids < limit * 2
+    return out
 end
 
 local request_id = ARGV[2]
@@ -61,6 +72,16 @@ local dead_ttl = tonumber(ARGV[6]) or 0
 
 local dead_score = redis.call("ZSCORE", dead_key, request_id)
 if not dead_score then
+    -- 空闲分片共享正文可自然过期，显式删除仍须能撤销原回放。
+    if mode ~= "delete" then return 0 end
+    local raw = redis.call("HGET", KEYS[10], request_id)
+    local staged = raw and cjson.decode(raw)
+    if not staged or not staged.replay or staged.replay_source == 'uncertain'
+       or redis.call("HEXISTS", payload_key, request_id) == 1 then return 0 end
+end
+
+-- 过期不能撤销尚未激活的回放。显式删除仍在本脚本内一起撤销。
+if mode ~= "delete" and redis.call("HEXISTS", KEYS[10], request_id) == 1 then
     return 0
 end
 
@@ -71,8 +92,20 @@ if mode == "delete" or mode == "expire" then
         if dead_ttl <= 0 or now - tonumber(dead_score) < dead_ttl then return 0 end
     else
         -- Explicit deletion cancels an accepted but not yet activated replay.
-        redis.call('HDEL', KEYS[10], request_id)
-        redis.call('ZREM', KEYS[11], request_id)
+        local expected = tonumber(ARGV[7])
+        local raw = redis.call('HGET', KEYS[10], request_id)
+        if expected and raw then
+            local staged = cjson.decode(raw)
+            if staged.publish_epoch ~= expected or staged.cancelled then return 0 end
+            staged.cancelled = true
+            redis.call('ZADD', KEYS[11], -1, request_id)
+            redis.call('HSET', KEYS[10], request_id, cjson.encode(staged))
+        else
+            local m = redis.call('HGET', meta_key, request_id)
+            if expected and m and (cjson.decode(m).publish_epoch or 0) > expected then return 0 end
+            redis.call('HDEL', KEYS[10], request_id)
+            redis.call('ZREM', KEYS[11], request_id)
+        end
     end
     redis.call("ZREM", dead_key, request_id)
     redis.call("HDEL", payload_key, request_id)
@@ -114,18 +147,29 @@ if mode == "replay" then
         end
     end
 
+    local mraw = redis.call("HGET", meta_key, request_id)
+    local meta = mraw and cjson.decode(mraw) or {}
+    if not meta.generation or meta.generation == "" or
+       not meta.has_result or not meta.child_count or not meta.sink_count or
+       (meta.has_result and redis.call('EXISTS', KEYS[9]) ~= meta.has_result) or
+       (meta.child_count and redis.call('SCARD', KEYS[7]) ~= meta.child_count) or
+       (meta.sink_count and redis.call('SCARD', KEYS[8]) ~= meta.sink_count) then
+        return -5
+    end
+
     if ARGV[8] == "1" then
         local staged_key = KEYS[10]
         local epoch = tonumber(ARGV[7]) or 0
         local old = redis.call("HGET", staged_key, request_id)
         if old and (tonumber(cjson.decode(old).publish_epoch) or 0) >= epoch then return 0 end
-        local mraw = redis.call("HGET", meta_key, request_id)
-        local meta = mraw and cjson.decode(mraw) or {}
         redis.call("HSET", staged_key, request_id, cjson.encode({
             payload = redis.call("HGET", payload_key, request_id),
             priority = meta.priority or 300, max_retries = meta.max_retries or 3,
             attempts = meta.attempts or 0, last_error = meta.last_error,
             available_at = now + delay_seconds, staged_at = now, publish_epoch = epoch,
+            generation = meta.generation, root_identity = meta.root_identity,
+            child_count = redis.call('SCARD', KEYS[7]), sink_count = redis.call('SCARD', KEYS[8]),
+            has_result = redis.call('EXISTS', KEYS[9]),
             replay = true, failed_at = dead_score, reset_attempts = reset_attempts
         }))
         if KEYS[11] and KEYS[11] ~= "" then redis.call("ZADD", KEYS[11], now, request_id) end
@@ -138,18 +182,12 @@ if mode == "replay" then
 
     redis.call("ZREM", dead_key, request_id)
     redis.call('HDEL', KEYS[12], request_id)
-    local meta_obj = { priority = 300, attempts = 0, max_retries = 3, last_error = cjson.null }
-    local meta_raw = redis.call("HGET", meta_key, request_id)
-    if meta_raw then
-        meta_obj = cjson.decode(meta_raw)
-    end
     if reset_attempts then
-        meta_obj.attempts = 0
-        meta_obj.last_error = cjson.null
-        clear_progress_keys()
+        meta.attempts = 0
+        meta.last_error = cjson.null
     end
-    local priority = tonumber(meta_obj.priority) or 300
-    redis.call("HSET", meta_key, request_id, cjson.encode(meta_obj))
+    local priority = tonumber(meta.priority) or 300
+    redis.call("HSET", meta_key, request_id, cjson.encode(meta))
 
     if delay_seconds > 0 then
         redis.call("ZADD", delayed_key, now + delay_seconds, request_id)

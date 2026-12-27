@@ -173,6 +173,11 @@ def _replay_case(source, store, outbox, queue, expire, *, size, partial=False, l
             lease = queue.claim("w")[0]
             assert lease.request_id == "a"
             worker.process_lease(lease)
+            # Capacity now leaves the original claim alive. Simulate the
+            # publisher actually going away before testing claim takeover.
+            assert source.get_task_lease_state(task.task_id)[0] == 2
+            expire()
+            assert source.reap_expired_tasks()[0] == 1
         else:
             lease = queue.claim("w")[0]
             with ExitStack() as stack:
@@ -183,9 +188,9 @@ def _replay_case(source, store, outbox, queue, expire, *, size, partial=False, l
                         return replace(current, idempotency_key=raw.idempotency_key, event_id=raw.event_id).bind_context(
                             **{k: v for k, v in kw.items() if k != "task_ctx"}
                         )
-                    stack.enter_context(patch("strider.core.lease_processor.bind_runtime_event_with_task_context",
+                    stack.enter_context(patch("strider.core.delivery.bind_runtime_event_with_task_context",
                                               side_effect=legacy_bind))
-                    stack.enter_context(patch("strider.core.lease_processor._compute_result_digest",
+                    stack.enter_context(patch("strider.core.delivery._compute_result_digest",
                                               side_effect=lambda *a, **kw: compute_result_digest(
                                                   *a, **{**kw, "include_task_credentials": True})))
                     original = worker._result_manager._build_serialized_task_result

@@ -2,7 +2,8 @@
 -- Cleans processing, lease, payload, meta, per-task progress keys, and records completed tombstone.
 -- KEYS: [1] processing, [2] lease, [3] payload, [4] meta, [5] progress_children,
 --       [6] progress_sinks, [7] progress_result, [8] completed, [9] ready, [10] delayed, [11] dead, [12] uncertain,
---       [13] tombstone_evictions (optional)
+--       [13] tombstone_evictions, [14] acknowledged epochs, [15] completed root, [16] pending root ACKs,
+--       [17] run outcomes, [18] eviction baseline
 -- ARGV: [1] request_id, [2] lease_token, [3] tombstone_ttl_seconds, [4] max_completed_tombstones, [5] dead_letter_ttl_seconds
 
 if redis.replicate_commands then
@@ -43,9 +44,49 @@ local t = redis.call("TIME")
 local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
 
 local meta_raw = redis.call('HGET', meta_key, request_id)
-local epoch = meta_raw and tonumber(cjson.decode(meta_raw).publish_epoch) or 0
+local meta = meta_raw and cjson.decode(meta_raw)
+local epoch = meta and tonumber(meta.publish_epoch) or 0
+local root = meta and meta.root_identity
+local binding = ack_member(19, ARGV[6], now)
+if binding == false or (not binding and lease_obj.cooperation) then return 0 end
+local evidence = nil
+if binding then
+    local score = tonumber(redis.call('ZSCORE', processing_key, request_id))
+    if binding.seal ~= '' or binding.member ~= lease_obj.cooperation
+        or not score or score <= now or type(lease_obj.lease_expires_at) ~= 'number' or lease_obj.lease_expires_at <= now
+        or not valid_ack_origin(supplied_token, lease_obj.attempt, lease_obj.fencing_token)
+        or not meta or not meta.generation or meta.generation == '' or meta.generation ~= lease_obj.generation
+        or lease_obj.request_id ~= request_id or lease_obj.attempt ~= meta.attempts then return 0 end
+    local payload = redis.call('HGET', payload_key, request_id)
+    if not payload or meta.cooperation_claim ~= ack_claim(lease_obj, payload) then return 0 end
+    local body = cjson.decode(payload)
+    if body.run_id ~= binding.runtime or body.request_id ~= request_id then return 0 end
+    local ref = #binding.runtime .. ':' .. binding.runtime .. ':' .. meta.generation .. ':' .. request_id
+    if redis.call('SISMEMBER', KEYS[21], ref) == 1 then return 0 end
+    local previous = redis.call('HGET', KEYS[17], ref)
+    if previous and cjson.decode(previous).state == 'succeeded' then return 0 end
+    evidence = {member=binding.member, index=binding.index, attempt=lease_obj.attempt,
+                fence=lease_obj.fencing_token, position=binding.count+1,
+                previous=binding.tail, digest=binding.digest}
+    if meta.cooperation_input and not meta.cooperation_seed then return 0 end
+    if meta.cooperation_seed then
+        local seed = redis.call('HGET', KEYS[22], meta.cooperation_seed)
+        if not seed or meta.cooperation_input ~= redis.sha1hex(cjson.encode({
+                meta.generation, meta.cooperation_seed, seed, payload, binding.dataset
+            })) or cjson.decode(seed)[1] ~= request_id
+            or redis.call('HGET', KEYS[22], 'id:' .. request_id) ~= meta.cooperation_seed then return 0 end
+        evidence.seed = meta.cooperation_seed
+        evidence.seed_digest = redis.sha1hex(seed)
+    end
+    -- Lua 出错不会自动撤销已写数据，完成全部原队列变更前禁止封存残缺结果。
+    redis.call('HSET', KEYS[20], 'pending', ref)
+end
+local result_ref = record_outcome(KEYS[17], payload_key, request_id, meta, 'succeeded', supplied_token, evidence)
 if epoch and epoch > 0 then
     redis.call('HSET', KEYS[14], request_id, tostring(epoch))
+elseif root and root ~= '' then
+    -- A tree ACK is owed even if ordinary duplicate suppression is disabled.
+    redis.call('HSET', KEYS[16], request_id, root)
 end
 
 redis.call("ZREM", processing_key, request_id)
@@ -63,6 +104,11 @@ if progress_result_key and progress_result_key ~= "" then
 end
 
 if completed_key and completed_key ~= "" and tombstone_ttl > 0 then
+    if root and root ~= "" then
+        redis.call('SET', KEYS[15], root, 'PX', math.ceil(tombstone_ttl * 1000))
+    else
+        redis.call('DEL', KEYS[15])
+    end
     redis.call("ZADD", completed_key, now, request_id)
     redis.call("ZREMRANGEBYSCORE", completed_key, "-inf", now - tombstone_ttl)
     if max_tombstones > 0 then
@@ -70,6 +116,8 @@ if completed_key and completed_key ~= "" and tombstone_ttl > 0 then
         if total > max_tombstones then
             local evicted = tonumber(redis.call("ZREMRANGEBYRANK", completed_key, 0, total - max_tombstones - 1)) or 0
             if evicted > 0 and evictions_key and evictions_key ~= "" then
+                -- 保留原有增量遥测，丢键后不得再把局部计数当作累计值。
+                if not redis.call("GET", evictions_key) then redis.call("DEL", KEYS[18]) end
                 redis.call("INCRBY", evictions_key, evicted)
             end
         end
@@ -91,4 +139,11 @@ if dead_ttl > 0 and ready_key and delayed_key and dead_key then
     end
 end
 
+if binding then
+    local raw = redis.call('HGET', KEYS[17], result_ref)
+    redis.call('SADD', KEYS[21], result_ref)
+    if evidence.seed then redis.call('HINCRBY', KEYS[20], 'roots', 1) end
+    redis.call('HSET', KEYS[20], 'count', binding.count + 1, 'tail', result_ref, 'digest', ack_digest(result_ref, raw))
+    redis.call('HDEL', KEYS[20], 'pending')
+end
 return 1

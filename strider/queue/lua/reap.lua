@@ -1,6 +1,7 @@
 -- Atomically reap expired leases (processing score <= Redis server TIME) to delayed/ready or dead letter.
 -- Clears lease metadata so stale workers' ack/renew/nack calls are guaranteed to fail.
--- KEYS: [1] ready, [2] delayed, [3] processing, [4] lease, [5] meta, [6] dead, [7] payload, [8] uncertain
+-- KEYS: [1] ready, [2] delayed, [3] processing, [4] lease, [5] meta, [6] dead, [7] payload, [8] uncertain,
+--       [9] delivery receipts, [10] run outcomes
 -- ARGV: [1] retry_delay_seconds, [2] limit, [3] dead_letter_ttl_seconds
 
 if redis.replicate_commands then
@@ -50,7 +51,9 @@ for _, req_id in ipairs(expired_ids) do
     if attempts > max_retries then
         redis.call("ZADD", dead_key, now, req_id)
         redis.call('HSET', KEYS[9], req_id, cjson.encode({
-            state = 'dead', publish_epoch = tonumber(meta_obj.publish_epoch) or 0,
+            result_ref = record_outcome(KEYS[10], payload_key, req_id, meta_obj, 'dead', lease_obj.lease_token or ''),
+            state = 'dead', root_identity = meta_obj.root_identity,
+            generation = meta_obj.generation, publish_epoch = tonumber(meta_obj.publish_epoch) or 0,
             lease_token = lease_obj.lease_token or '', failed_at = now, tree_pending = true,
             coordinator_pending = (tonumber(meta_obj.publish_epoch) or 0) > 0
         }))

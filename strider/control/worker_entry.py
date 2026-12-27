@@ -26,6 +26,10 @@ from typing import Any, Callable, Dict, Optional, Tuple
 
 from strider.control.models import RunStatus
 from strider.control.process_identity import get_process_birth_time
+from strider.control.recovery import (
+    CooperationMember, CooperationPlan, RecoveryPlan, RecoveryRejectedError, RunContext,
+)
+from strider.control.seed_stream import RecoverySeedStream
 from strider.core.exceptions import SpiderRuntimeError
 from strider.core.runtime import RunResult, RuntimeExecutor
 from strider.utils.log import log
@@ -204,6 +208,7 @@ def _execute_worker_detailed(
     target_spec: str,
     run_id: str,
     parameters: Dict[str, Any],
+    *, recovery: Optional[RecoverySeedStream] = None,
 ) -> Tuple[int, RunStatus, Optional[str], Optional[Dict[str, Any]]]:
     stop_event = threading.Event()
     signal_received = [False]
@@ -258,7 +263,37 @@ def _execute_worker_detailed(
             stop_event.set()
             return 0, RunStatus.STOPPED, None, None
         target = _load_target(target_spec)
-        obj = target(run_id=run_id, parameters=parameters, stop_event=stop_event)
+        if recovery is None:
+            obj = target(run_id=run_id, parameters=parameters, stop_event=stop_event)
+        elif isinstance(recovery.context, CooperationMember):
+            member = recovery.context
+            plan = member.plan
+            binding = getattr(target, "__strider_cooperation_binding__", None)
+            if isinstance(binding, str):
+                meta = getattr(target, "__strider_cooperation_plan__", None)
+                if isinstance(meta, dict) and "binding_id" not in meta:
+                    binding = {"binding_id": binding, **meta}
+            if (
+                member.control_run_id != run_id or not isinstance(binding, dict)
+                or type(binding.get("seed_count")) is not int
+                or binding != dict(binding_id=plan.binding_id, snapshot_id=plan.snapshot_id, seed_count=plan.seed_count)
+            ):
+                raise ValueError("工厂未声明该冻结协作计划")
+            obj = target(
+                run_id=plan.runtime_run_id, control_run_id=run_id, parameters=parameters, stop_event=stop_event,
+            )
+            recovery.bind(obj)
+        else:
+            context = recovery.context
+            plans = getattr(target, "__strider_recovery_plans__", ())
+            declared = [p for p in plans if isinstance(p, RecoveryPlan) and p.mode == context.plan.mode]
+            if context.control_run_id != run_id or declared != [context.plan]:
+                raise RecoveryRejectedError("工厂未声明该冻结恢复计划")
+            obj = target(
+                run_id=context.runtime_run_id, parameters=parameters,
+                stop_event=stop_event, run_context=context,
+            )
+            recovery.bind(obj)
         active_executor["obj"] = obj
 
         if stop_event.is_set() or signal_received[0]:
@@ -267,7 +302,11 @@ def _execute_worker_detailed(
                 obj.stop()
             return 0, RunStatus.STOPPED, None, None
 
-        if isinstance(obj, RuntimeExecutor):
+        if recovery is not None:
+            obj.run_blocking(seed=recovery.context.should_seed)
+            if not recovery.complete and not signal_received[0]:
+                raise RecoveryRejectedError("Worker 未确认投种完成")
+        elif isinstance(obj, RuntimeExecutor):
             obj.run_blocking()
         elif obj is not None and hasattr(obj, "run_blocking"):
             obj.run_blocking()
@@ -309,9 +348,16 @@ def _execute_worker_detailed(
     if signal_received[0]:
         return exit_code, RunStatus.STOPPED, error_msg, run_result_dict
     if exit_code == 0:
+        if recovery is not None and run_result_dict is None:
+            return 1, RunStatus.FAILED, "恢复执行缺少运行结果", None
         if run_result_dict is not None:
             delivery_status = str(run_result_dict.get("delivery_status") or "complete")
             if delivery_status == "complete" and not run_result_dict.get("pending_events"):
+                if recovery is not None and recovery.group:
+                    try:
+                        run_result_dict["cooperation_seal"] = recovery.seal_acks()
+                    except Exception as exc:
+                        return 1, RunStatus.FAILED, redact_exception(exc), run_result_dict
                 return 0, RunStatus.SUCCEEDED, None, run_result_dict
             allow_partial = bool(
                 getattr(
@@ -452,6 +498,7 @@ def main(argv=None) -> None:
     store_config: Optional[Dict[str, Any]] = None
     heartbeat_interval = 5.0
 
+    envelope: Optional[Dict[str, Any]] = None
     if args.activation_handshake:
         if not args.ready_file:
             sys.exit(2)
@@ -514,10 +561,27 @@ def main(argv=None) -> None:
     terminal_error: Optional[str] = None
     run_result_dict: Optional[Dict[str, Any]] = None
     try:
+        recovery = None
+        if envelope is not None and ("run_context" in envelope or "cooperation" in envelope):
+            context: RunContext | CooperationMember
+            if "cooperation" in envelope:
+                if "run_context" in envelope:
+                    raise ValueError("协作与原地恢复不能同时激活")
+                context = CooperationMember(args.run_id, CooperationPlan.from_dict(envelope["cooperation"]))
+            else:
+                context = RunContext.from_dict(envelope["run_context"])
+            if worker_store is None or not activation_token or context.control_run_id != args.run_id:
+                raise RecoveryRejectedError("恢复 Worker 缺少控制存储或激活身份")
+            recovery = RecoverySeedStream(worker_store, context, owner_epoch, activation_token, parameters)
         exit_code, terminal_status, terminal_error, run_result_dict = (
-            _execute_worker_detailed(args.target, args.run_id, parameters)
+            _execute_worker_detailed(args.target, args.run_id, parameters, recovery=recovery)
         )
     finally:
+        if recovery is not None and terminal_status != RunStatus.SUCCEEDED:
+            try:
+                recovery.abort()
+            except Exception as exc:
+                log.warning("协作中断未确认，需按成员和代次核对: %s", redact_exception(exc))
         hb_stop.set()
         if hb_thread is not None and hb_thread.is_alive():
             hb_thread.join(timeout=1.0)

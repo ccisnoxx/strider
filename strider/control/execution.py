@@ -110,6 +110,8 @@ class ExecutionProbeResult:
     exit_code: Optional[int] = None
     reason: str = ""
     state: Optional[ExecutionState] = None
+    container_id: Optional[str] = None
+    finished_at: Optional[str] = None
 
     @property
     def resolved_state(self) -> ExecutionState:
@@ -409,8 +411,7 @@ class LocalProcessExecutionBackend(ExecutionBackend):
                     "strider.control.worker_entry",
                     "--target",
                     target,
-                    "--run-id",
-                    run_id,
+                    f"--run-id={run_id}",
                     "--params-stdin",
                     "--activation-handshake",
                     "--ready-file",
@@ -692,8 +693,7 @@ def _default_command_runner(
 
 class DockerExecutionBackend(ExecutionBackend):
     """
-    Docker container execution backend supporting remote inspection and forced
-    container removal (`docker stop` + `docker rm -f`).
+    Docker execution with identity-bound inspection before container cleanup.
     """
 
     def __init__(
@@ -732,6 +732,9 @@ class DockerExecutionBackend(ExecutionBackend):
                 return tok.split("=", 1)[1].strip() or None
         return None
 
+    def launch_ref(self, run_id: str, owner_epoch: int) -> str:
+        return f"docker:{self._deterministic_container_name(run_id, owner_epoch)}"
+
     def _deterministic_container_name(self, run_id: str, owner_epoch: int) -> str:
         explicit = self._explicit_container_name()
         if explicit:
@@ -747,7 +750,7 @@ class DockerExecutionBackend(ExecutionBackend):
     ) -> Optional[str]:
         if self._explicit_container_name() is not None:
             return None
-        return f"docker:{self._deterministic_container_name(run_id, owner_epoch)}"
+        return self.launch_ref(run_id, owner_epoch)
 
     @staticmethod
     def _container_id_from_ref(ref: Optional[str]) -> Optional[str]:
@@ -781,6 +784,8 @@ class DockerExecutionBackend(ExecutionBackend):
                 f"strider.run_id={run_id}",
                 "--label",
                 f"strider.owner_epoch={owner_epoch}",
+                "--label",
+                f"strider.launch={hashlib.sha256(activation_token.encode()).hexdigest()}",
             ]
         )
         for k, v in _filter_container_env(env).items():
@@ -794,8 +799,7 @@ class DockerExecutionBackend(ExecutionBackend):
                 "strider.control.worker_entry",
                 "--target",
                 target,
-                "--run-id",
-                run_id,
+                f"--run-id={run_id}",
                 "--params-json",
                 safe_dumps(bootstrap_envelope.get("parameters") or {}),
             ]
@@ -814,11 +818,13 @@ class DockerExecutionBackend(ExecutionBackend):
             else str(res.stdout or "")
         )
         container_id = out_txt.strip().splitlines()[-1].strip() if out_txt.strip() else ""
-        if not container_id:
-            raise RuntimeError("docker run did not return a container ID")
+        if not container_id or (bootstrap_envelope.get("require_container_id")
+                                and not re.fullmatch(r"[0-9a-f]{64}", container_id)):
+            raise RuntimeError("docker run did not return a valid container ID")
         return SpawnedExecution(
             execution_backend=self.backend_name,
             execution_ref=f"docker:{container_id}",
+            metadata={"run_id": run_id, "owner_epoch": owner_epoch},
             pid=None,
             process_birth_time=None,
         )
@@ -830,6 +836,7 @@ class DockerExecutionBackend(ExecutionBackend):
                 spider_name="",
                 execution_backend=self.backend_name,
                 execution_ref=execution.execution_ref,
+                owner_epoch=int(execution.metadata.get("owner_epoch", 0)),
             )
         )
         if not probe_res.alive and probe_res.verified:
@@ -858,7 +865,8 @@ class DockerExecutionBackend(ExecutionBackend):
                     self.docker_bin,
                     "inspect",
                     "--format",
-                    "{{.State.Running}}|{{.State.ExitCode}}",
+                    '[{{json .Id}},{{json .State.Status}},{{json .State.Running}},'
+                    '{{json .State.ExitCode}},{{json .State.FinishedAt}},{{json .Config.Labels}}]',
                     cid,
                 ],
                 None,
@@ -896,28 +904,35 @@ class DockerExecutionBackend(ExecutionBackend):
             if isinstance(res.stdout, (bytes, bytearray))
             else str(res.stdout or "")
         ).strip()
-        parts = stdout_txt.split("|", 1)
-        running = parts[0].strip().lower() == "true"
-        exit_code = None
-        if len(parts) > 1:
-            try:
-                exit_code = int(parts[1].strip())
-            except ValueError:
-                exit_code = None
-        if running:
-            state = ExecutionState.RUNNING
-        elif exit_code is None:
-            state = ExecutionState.LOST
-        elif exit_code == 0:
-            state = ExecutionState.SUCCEEDED
-        else:
-            state = ExecutionState.FAILED
+        # 旧 runner 的二字段输出只能说明存活，不能生成退出证明。
+        if re.fullmatch(r"true\|-?[0-9]+", stdout_txt) and not record.launch_pending:
+            return ExecutionProbeResult(True, True, reason="running")
+        unknown = ExecutionProbeResult(True, False, reason="unverified_container")
+        try:
+            actual, status, running, code, finish, labels = json.loads(stdout_txt)
+        except (TypeError, ValueError):
+            return unknown
+        if not isinstance(actual, str) or not re.fullmatch(r"[0-9a-f]{64}", actual):
+            return unknown
+        if record.launch_pending:
+            # 命名冲突或创建响应丢失时，名称只能定位，需核实本次启动的标签。
+            if (not isinstance(labels, dict) or not record.activation_token
+                    or labels.get("strider.run_id") != record.run_id
+                    or labels.get("strider.owner_epoch") != str(record.owner_epoch)
+                    or labels.get("strider.launch") != hashlib.sha256(
+                        record.activation_token.encode()
+                    ).hexdigest()):
+                return unknown
+        elif cid != actual:
+            return unknown
+        if running is True:
+            return ExecutionProbeResult(True, True, reason="running", container_id=actual)
+        if (running is not False or status != "exited" or type(code) is not int
+                or not isinstance(finish, str)):
+            return unknown
         return ExecutionProbeResult(
-            alive=running,
-            verified=True,
-            exit_code=None if running else exit_code,
-            reason="running" if running else "exited",
-            state=state,
+            alive=False, verified=True, exit_code=code, reason="exited",
+            container_id=actual, finished_at=finish,
         )
 
     def terminate(
@@ -929,6 +944,18 @@ class DockerExecutionBackend(ExecutionBackend):
                 terminated=False, verified=False, reason="missing_container_ref"
             )
         grace_int = max(1, int(round(grace_period_seconds)))
+        if re.fullmatch(r"[0-9a-f]{64}", cid):
+            # 保留实际容器供 inspect。终止信号的结果不能代替退出观测。
+            try:
+                stopped = self._runner(
+                    [self.docker_bin, "stop", "-t", str(grace_int), cid],
+                    None, self.command_timeout_seconds + grace_int,
+                )
+                if stopped.returncode:
+                    return TerminateResult(False, False, "docker_stop_failed")
+            except (OSError, subprocess.SubprocessError) as exc:
+                return TerminateResult(False, False, f"docker_stop:{redact_exception(exc)}")
+            return TerminateResult(False, False, "docker_inspect_pending")
         try:
             self._runner(
                 [self.docker_bin, "stop", "-t", str(grace_int), cid],
@@ -969,6 +996,16 @@ class DockerExecutionBackend(ExecutionBackend):
             verified=False,
             reason=f"docker_rm_failed:{stderr_txt.strip()}",
         )
+
+    def remove_exited(self, container_id: str) -> None:
+        """只移除已完成持久化与释放的实际容器，不强制删除运行中的对象。"""
+        if not re.fullmatch(r"[0-9a-f]{64}", container_id):
+            raise ValueError("需要完整容器 ID")
+        result = self._runner(
+            [self.docker_bin, "rm", container_id], None, self.command_timeout_seconds,
+        )
+        if result.returncode:
+            log.warning("Docker 已退出容器清理未确认 id=%s", container_id)
 
 
 K8sApiTransport = Callable[
@@ -1066,8 +1103,7 @@ class KubernetesJobExecutionBackend(ExecutionBackend):
                 "strider.control.worker_entry",
                 "--target",
                 target,
-                "--run-id",
-                run_id,
+                f"--run-id={run_id}",
                 "--params-json",
                 safe_dumps(parameters),
             ],

@@ -7,6 +7,7 @@ venv/*
 venv2/*
 *.pyc
 *test.py
+!/tests/contracts/conftest.py
 *.log
 **/proxy_file
 build/

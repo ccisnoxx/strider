@@ -434,10 +434,11 @@ def test_p0_1_deterministic_reject_aborts_but_prewrite_error_survives_reconciler
             claim_token=t.lease_token,
             status=TaskDispatchStatus.STAGED,
             request_events=(
-                {"request_id": "p_s", "payload_json": "{}", "priority": 1, "explicit_id": True},
+                {"request_id": "p_s", "payload_json": "{}", "priority": 1,
+                 "explicit_id": True, "root_identity": "stale-parent"},
             ),
         )
-        q_stale.enqueue("p_s", "{}")
+        assert q_stale.enqueue("p_s", "{}", _root_identity="stale-parent")
         tree_stale.stage_dispatch(d)
         tree_stale.mark_published("dsp_stale", claim_token=t.lease_token)
         # Stale worker pre-registered ghost child but never enqueued it
@@ -445,7 +446,7 @@ def test_p0_1_deterministic_reject_aborts_but_prewrite_error_survives_reconciler
         # Winning worker finishes p_s without c_ghost in progress
         pl = q_stale.claim("w")[0]
         q_stale.ack("p_s", pl.lease_token)
-        runner_stale.context.notify_task_finished("p_s", "succeeded")
+        assert runner_stale.context.notify_task_finished("p_s", "succeeded")
         assert src_stale.get_state("t_stale") == 2
         # Reconciler detects p_s SUCCEEDED + c_ghost not in progress + not in queue -> prunes cleanly
         assert runner_stale._reconcile_orphaned_tracked_requests() == 1

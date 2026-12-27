@@ -74,7 +74,7 @@ class _StubDownloader:
 # ===========================================================================
 
 
-def test_p3_per_sink_isolation_deadline_circuit_breaker_and_deferred_queue_close():
+def test_p3_per_sink_isolation_deadline_circuit_breaker_and_deferred_queue_close(request):
     sink_a_started = threading.Event()
     sink_a_release = threading.Event()
     sink_b_rows = []
@@ -140,6 +140,13 @@ def test_p3_per_sink_isolation_deadline_circuit_breaker_and_deferred_queue_close
         pipelines=[],
         pipeline_routes={"sink_a": [sink_a], "sink_b": [sink_b]},
     )
+
+    # 提前断言失败也要释放阻塞点并收回非守护线程。正常路径仍先验证延迟关闭。
+    def cleanup_sinks():
+        sink_a_release.set()
+        ctx.close()
+
+    request.addfinalizer(cleanup_sinks)
 
     # Worker 1 starts committing to hung Sink A (will time out after 0.15s)
     err_holder = []

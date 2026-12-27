@@ -45,21 +45,68 @@ def resolve_delivery_guarantee(
     2. `"native_idempotent"` iff the pipeline implements `write_with_idempotency_keys`.
     3. `"at_least_once"` otherwise.
     """
-    inner = getattr(pipeline, "_inner", pipeline)
-    wrapper_store = getattr(pipeline, "_store", None)
-    effective_store = wrapper_store if wrapper_store is not None else receipt_store
-    if effective_store is not None:
-        from strider.pipelines.receipt import TransactionalPipeline
+    from strider.pipelines.receipt import IdempotentPipelineWrapper, TransactionalPipeline
 
-        if isinstance(inner, TransactionalPipeline):
-            try:
-                if inner.supports_receipt_store(effective_store):
-                    return DELIVERY_GUARANTEE_TRANSACTIONAL
-            except Exception:
-                pass
+    wrapped = isinstance(pipeline, IdempotentPipelineWrapper)
+    inner = pipeline._inner if wrapped else pipeline
+    wrapper_store = pipeline._store if wrapped else None
+    effective_store = wrapper_store if wrapper_store is not None else receipt_store
+    if (effective_store is not None and isinstance(inner, TransactionalPipeline)
+            and inner._bound_transaction(effective_store)):
+        return DELIVERY_GUARANTEE_TRANSACTIONAL
     if callable(getattr(inner, "write_with_idempotency_keys", None)):
         return DELIVERY_GUARANTEE_NATIVE_IDEMPOTENT
     return DELIVERY_GUARANTEE_AT_LEAST_ONCE
+
+
+def resolve_commit_evidence(pipe: "BasePipeline", receipt_store: Any) -> bool:
+    """只认可绑定到同一收据库、已具备事务表和原生写入路径的 MySQL 目标。"""
+    from pymysql import MySQLError
+    from pymysql.connections import Connection
+    from pymysql.constants import CLIENT
+    from strider.db.identity import require_innodb, validate_mysql_identity_columns
+    from strider.db.mysqldb import MysqlConnectionError
+    from strider.pipelines.identity import resolve_pipeline_id
+    from strider.pipelines.mysql_pipeline import MysqlPipeline
+    from strider.pipelines.receipt import IdempotentPipelineWrapper, MysqlReceiptStore, _validate_sql_identifier
+
+    if not isinstance(receipt_store, MysqlReceiptStore):
+        return False
+    inner = pipe
+    if isinstance(pipe, IdempotentPipelineWrapper):
+        if pipe._store is not receipt_store or pipe._pipeline_name != resolve_pipeline_id(pipe):
+            return False
+        inner = pipe._inner
+    if (not isinstance(inner, MysqlPipeline)
+            or getattr(inner.commit_with_receipts, "__func__", None) is not MysqlPipeline.commit_with_receipts
+            or not MysqlPipeline._native_sql(inner) or not MysqlPipeline._evidence_binding(inner, receipt_store)
+            or not inner._bound_transaction(receipt_store)):
+        return False
+    targets = inner._declared_targets()
+    if len(targets) != 1:
+        return False
+    db = receipt_store._db
+    try:
+        target = _validate_sql_identifier(targets.pop(), "target_table")
+        validate_mysql_identity_columns(db, receipt_store._receipt_table,
+                                        ("run_id", "request_id", "item_key", "pipeline_name"))
+        validate_mysql_identity_columns(db, receipt_store._fence_table, ("run_id", "request_id"))
+        validate_mysql_identity_columns(db, receipt_store.commit_table, ("run_id", "sink_id", "request_id"))
+        conn, cursor = db.get_connection()
+        try:
+            raw = getattr(cursor, "connection", None)
+            if not isinstance(raw, Connection) or raw.client_flag & CLIENT.FOUND_ROWS:
+                return False
+            require_innodb(cursor, target, receipt_store._receipt_table,
+                           receipt_store._fence_table, receipt_store.commit_table)
+            cursor.execute(f"SELECT run_id,sink_id,commit_id,request_id,target_table,fencing_token,"
+                           f"write_policy,result FROM `{receipt_store.commit_table}` LIMIT 0")
+            cursor.fetchall()
+            return True
+        finally:
+            db.close_connection(conn, cursor)
+    except (MySQLError, MysqlConnectionError, ValueError):
+        return False
 
 
 class BasePipeline(metaclass=abc.ABCMeta):

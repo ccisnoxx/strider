@@ -18,6 +18,12 @@ def quick_run_target(*, run_id, parameters, stop_event):
     return None
 
 
+def counted_run_target(*, run_id, parameters, stop_event):
+    """每次真实执行追加一行，使重复激活不会被覆盖。"""
+    with Path(parameters["output_file"]).open("a", encoding="utf-8") as output:
+        output.write(json.dumps({"run_id": run_id, "pid": os.getpid()}) + "\n")
+
+
 class _GracefulLongRunner:
     def __init__(self, *, run_id, parameters, stop_event):
         self.run_id = run_id

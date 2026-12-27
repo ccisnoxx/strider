@@ -1,6 +1,6 @@
 # Strider API 使用文档
 
-本文档涵盖 Strider（`1.0.0a2`）的核心模块 API、配置项、运行契约与典型用法示例。
+本文档涵盖 Strider（`1.0.0a3` 候选）的核心模块 API、配置项、运行契约与典型用法示例。
 
 ---
 
@@ -187,6 +187,7 @@ receipt_store = MysqlReceiptStore(
     db,
     receipt_table="strider_sink_receipts",  # 默认收据表名
     fence_table="strider_task_fences",      # 默认围栏表名
+    commit_table="strider_sink_commits",    # 原生提交证据表名
 )
 receipt_store.ensure_schema()
 
@@ -199,10 +200,116 @@ pipeline = IdempotentPipelineWrapper(
 
 - 当 Worker 租约过期并被新 Worker 接管时，旧 Worker 携带过期 `fencing_token` 触发 `StaleFencingTokenError`，不会污染目标库。
 - `MysqlReceiptStore` 支持 `execute_in_transaction()` / `execute_batch_in_transaction()`，并在批处理中通过 `SAVEPOINT strider_receipt_batch` 与业务 SQL 置于同一事务内提交。
+- [F06](#f06-同事务提交证据) 接入 Console 时，用 `MysqlPipeline(db=db, pipeline_id="products", target_table="products")` 声明目标，交给运行时按 `resolve_pipeline_id` 包装。手工指定包装器名称须与解析结果完全一致。
 - MySQL 标识列按 `utf8mb4_0900_bin` 精确区分大小写、重音和尾空格。使用旧表时先按[第五轮升级清单](review5-acceptance.md#升级和回滚)停写并显式迁移，勿将迁移放入 Worker 启动或业务事务。原生 Sink 的请求与操作标识含分隔符时也要检查历史幂等键。
-- 自动收据键和进度摘要保留值类型。例如，字节串 `b"X"` 与文本 `"b'X'"` 是两条不同的记录。普通 JSON 行沿用原键；涉及二进制值的旧作业切换前要按原始数据核对，不能用旧键证明两条记录都已写入。
+- 自动收据键和进度摘要保留值类型。例如，字节串 `b"X"` 与文本 `"b'X'"` 是两条不同的记录。普通 JSON 的基础行键沿用原算法。完整的自动收据键还要区分新入队的代次和同一目标上的重复写入。涉及二进制值的旧作业切换前要按原始数据核对，不能用旧键证明两条记录都已写入。
 - MySQL 更新只修改该行实际提供的字段。比如先更新价格、再更新库存，后者不会清空价格。显式传入 `None` 才会写入 SQL `NULL`（仍受列约束和 `update_keys` 限制）。相同列集的相邻行可以合并，跨列集仍按原顺序执行。
-- 普通请求恢复时按首次保存的 `TaskResult.sink_batch_size` 分块。同一运行的普通种子 Item 则从共享的内存或 MySQL 收据存储取回首次布局。自定义收据存储可实现 `get_or_create_seed_batch_size()`。旧数据没有布局时，首次恢复仍须使用原 `batch_max_size`。
+- 普通请求恢复时按首次保存的 `TaskResult.sink_batch_size` 分块。同一运行的普通种子 Item 则从共享的内存或 MySQL 收据存储取回首次布局。自定义收据存储可实现 `get_or_create_seed_batch_size()`。能核实归属且没有布局的旧数据首次恢复仍须使用原 `batch_max_size`。
+
+### ItemDedup 的并发边界
+
+`PipelineConfig(enable_item_dedup=True)` 或注入 `item_dedup` 后，运行时按表、路由、结构版本与行指纹过滤已登记的历史和本批重复项。更新行及无有效指纹的行保留。所有必要目标确认成功后才登记指纹。查询和登记之间有时间窗口，两个请求可以同时未命中、各调用一次目标，最后只留下一个指纹。请求级收据和原生请求键区分请求 ID，不能据此推断同一商品只处理一次。
+
+- 同一业务键只保留一行时，在业务表上定义符合实际作用域的唯一约束，例如店铺和商品 ID 的组合。希望保留首次插入内容时用 `InsertPolicy.IGNORE_DUPLICATE`，需要用到达数据库的新写入更新已有行时用 `InsertPolicy.UPSERT`。并发到达次序未必等于业务版本顺序。若价格变化也应写入，避免用单独的商品 ID 长期过滤这些变化，可显式生成更新或使用包含版本的指纹。
+- 外部服务需要跨请求去重时，由业务适配层按租户、对象、动作及版本生成稳定业务键，目标端将键判重和实际操作原子提交。框架下推的请求级键仍用于同一请求的重试。没有目标端确认能力的普通调用在写后失联时可能重复生效。
+- 已确认的目标在同代恢复时沿用进度，未确认的目标依靠收据、业务键或人工核对。指纹登记失败时仍需重试登记。默认没有跨请求的指纹预占，不应在提交前永久占用指纹。
+
+### ItemDedup 的批量查询与重放
+
+Redis 去重在一次解析中按首次出现的位置收集有作用域的指纹，最多 500 个查一次。查询以本次输出为界，不跨请求等待凑批。历史命中和未命中都会沿用该指纹在本批的首次判断，重复位置跳过。更新行及无指纹行保持原位置。保存到 `TaskResult` 的原始摘要、选择位和分块布局在同代恢复时继续有效。
+
+即使没有子请求、事件或待写行，只要输入行全部被过滤，Worker 也会在 ACK 前保存本代的全零选择。例如一行命中历史后保存 `"0"`，同批再重复两次则保存 `"000"`。真正空批不增加快照。完整快照直接恢复，`persist_task_result=False` 时仍保存摘要，重解析须核对输入代次、行数和原始摘要。相同输入沿用首次选择，指纹过期不会触发第二次查询、登记或写入。独立请求及同 ID 新代按自己的历史判断。跨请求没有新增预占。
+
+纯全过滤结果要求队列声明 `durable_task_result`，显式降级也不能代替持久化。摘要超过 `max_progress_bytes`、首次决定缺证或保存返回未确认状态时，Worker 不会按成功结算。Redis 领取时若该代已标记保存结果，读取时却已过期，按冲突处理。完整快照无需因为目标版本变化重新查询。仅摘要重解析时，行数或原始内容变化默认进入死信，显式 `reset_progress` 仍受不可逆副作用约束。旧写入方完全没留下快照的未决请求须先[排空或隔离](review6-acceptance.md#第四阶段补充切换步骤)。
+
+保存全过滤结果时，若连接或响应中断，Worker 保留原令牌和已序列化的选择，先用 `read_task_recovery` 核对同代快照及进度。只有确认结果为空且没有子请求或目标进度，才在 `RetryConfig.max_retries` 内按原值补存，使用 `retry_delay_seconds` 间隔。最后一次写入丢回复仍会核对一次。并发结果必须能证明相同输入和全过滤选择，布局有效，完整快照胜出时丢弃本次解析的迁移回调。失租者停止写入和 ACK。无法确认时进入冲突处理，强制 NACK 也未确认时保留缺证状态。
+
+内置队列对首次、仅含行且启用 ItemDedup 的请求，在规范化前将 `selection_owner` 写到请求元数据，保存快照时一并解除。它绑定租约和该次选择，防止同令牌的另一次调用误撤销。后继租约若发现未解决的选择会拒绝重查，须按请求 ID、代次、原输入及提交证据核对。仅凭指纹已过期无法认定当时未命中。自定义队列可实现 `set_item_selection_pending(lease, pending, selection_id)` 及对应的原子读取、保存和撤销检查。沿用旧接口时没有这一跨租约保证。任何证据持久化前进程消失，无法恢复当时的选择。详见[第三阶段切换与回退](review7-acceptance.md#第三阶段切换与回退)。
+
+自定义去重器可只提供原有的 `get(str)` 和 `add(...)`。可选的 `get_many(fingerprints)` 接收有序列表，按原顺序返回等长的列表或元组，每项为 0 或 1。批量查询失败、响应缺项或值无效会中止本次规范化，避免把未查明的行送到目标。Redis 批查减少往返，同时会暂存未决行，具体成本见[第三阶段测量](review6-acceptance.md#第三阶段)。
+
+### Redis 请求树恢复
+
+`TaskBatchRunner.run_blocking()` 仍是正常入口。Redis 派发存储在恢复和续租时按页消费任务与请求树，每页最多 128 条。单 Redis 按页查询，分片队列按持久化路由和候选分片分组。没有批查能力的后端保留单查。成功只归入相同运行、派发及待处理节点，子请求不能借用其他根的身份。失败、状态缺失和延后发布仍需核实回执或 Outbox。
+
+分页不改变外部列表方法的完整返回值。Redis 扫描的 `COUNT` 允许超量返回，客户端会分批消费。旧树的单条 JSON 及待重新发布的种子仍可能很大。中断后可从头重扫，不能把空页当作完成。待发布、待核销或归属不明的记录须保留，切换前参照[升级与回滚](review6-acceptance.md#第三阶段升级与回滚)。
+
+### 运行时身份与状态归属
+
+以下约定适用于采用第六轮 A1 拆分的 Runtime V2。普通运行仍从 `strider.core.runtime.RuntimeExecutor.run_blocking()` 进入，任务和批次使用 `strider.core.task_runtime.TaskBatchRunner.run_blocking()`。原模块继续导出原有类和函数。自定义实现应依赖这些入口及协议，类定义所在文件可以变化。传输格式仍是原有 JSON，不能把 Python 类的模块路径当成持久化类型编号。
+
+#### 身份字段与兼容读取
+
+同一请求重试可复用已确认进度。用相同 ID 接纳一份独立新请求时，队列开启新代次并隔离旧进度。重新领取只改变执行凭据。下表中的长度按字符计，摘要长度指十六进制字符数。列上限见[公共约束](../strider/core/schema_limits.py)。
+
+| 字段与归属 | 作用域和输入 | 当前表示与历史读取 |
+|---|---|---|
+| `request_id`　[序列化](../strider/core/serialization.py)与[任务身份](../strider/core/task_identity.py) | 普通入口依次使用显式参数、请求自身 ID、随机 ID。任务根取运行、批次、稳定键、解析器、序号、规范化正文和重排轮次。子请求取运行、父 ID、父代次、序号和正文。补偿另含尝试次数。 | 默认上限 128。普通与根、子为 `req_` 加 32 位，补偿为 `cmp_` 加 32 位。任务种子为 `seed_` 加 32 位，按运行、批次、稳定键和轮次生成。过滤子请求为 `fp_` 加 32 位，另计批次代次与指纹。零轮根与种子省略轮次，旧子请求省略空父代次。显式根仍须核对 `root1` 中的运行、任务行、批次代次和规范 ID。 |
+| `task_stable_key`　[任务源](../strider/core/task_source.py)及[键生成](../strider/core/task_identity.py) | 内存取任务 ID，MySQL 取表和行 ID，Redis 取原始任务正文。跨领取稳定。 | 内置源最多 128。保留普通前缀键，超长或有控制字符时使用安全前缀、`:h:` 和 32 位摘要。Redis 仍为 `redis:` 加 24 位。已有派发沿用所存值。 |
+| `dispatch_id`　[派发身份](../strider/core/task_identity.py) | 运行、批次、稳定键和本次任务领取令牌。换令牌创建新的执行记录。 | `dsp_` 加 32 位，列上限 64。旧派发直接读原 ID，接管须复核同一业务轮次。 |
+| `pipeline_id`　[目标身份](../strider/pipelines/identity.py) | 路由与显式目标名，未指定时用底层类型全名。工厂槽和包装器须保持目标一致。 | 上限 255。无歧义且能放入时沿用 `route:name`，否则用 `pid2_` 加 64 位。旧歧义组合须按原配置核对，禁止猜测拆分。 |
+| `item_key`　[行操作](../strider/pipelines/identity.py)与[事务收据](../strider/pipelines/receipt.py) | 默认取表和带类型的行内容，原始键 32 位。有序输出再区分请求代次与同目标、同操作的重复次序。保存和更新区分操作与更新字段。 | 收据列最多 64。沿用可区分的 `save:`、`update:`，歧义字段用 `upd2:`，过长时用 `sav2:` 或 `upd:` 加 48 位。旧 48 位自定义保存键另用 `sav1:`。历史歧义值先核对目标。 |
+| `progress_key`　[分块进度](../strider/pipelines/progress.py) | 每请求、每目标按结果摘要、目标、操作、表、字段序列、结构版本、块序号与 24 位块摘要定位。 | 总长可变，不套用收据列上限。有序重复块从 `:repeat1` 起编号，已确认块仍占顺序。旧记录缺有序标记时保留原键，缺首次布局时使用原批大小恢复。 |
+| `event_id`　[事件身份](../strider/core/event_identity.py) | 显式事件 ID 优先，否则依据事件幂等键。延后发布取运行和子请求 ID。 | 自动格式 `evt_` 加 32 位，延后子请求沿用 `ev_def_` 加 24 位。显式 ID 依存储约束，恢复沿用快照原值。 |
+| `idempotency_key`　[事件](../strider/core/events.py)与[原生目标](../strider/pipelines/identity.py) | 事件取运行、请求、作用域、序号、类型、处理器和业务载荷。任务作用域含批次、代次、稳定键和轮次，状态事件排除领取令牌和派发 ID。原生写入取运行、请求、完整行操作键，命名或多目标另含目标身份。 | 事件默认 `ek_` 加 40 位，显式值和延后事件键长度可变。原生写入为 48 位，无歧义的单默认目标沿用旧编码，其余按版本分隔。旧长键未经核实不得自动重放。 |
+| `requeue_epoch`　[派发存储](../strider/core/task_dispatch.py) | 运行、批次和任务稳定键内的显式重排轮次。同一派发重复推进只到同一后继。 | 非负整数，缺失读 0，不使用固定长度字符串。租约接管、队列容量等待均不推进。 |
+| `publish_epoch`　[分片协调器](../strider/queue/partition_coordinator.py) | 协调器为新准入或回放分配的发布序号，限定同 ID、同路由的激活与回执核销。 | 整数，无固定字符宽度。旧三段路由按已发布 `P`、序号 0 读取。恢复暂存沿用原序号。不能用旧回执释放后继名额。 |
+
+请求的 `generation` 是队列内部的业务代次，内置新准入通常生成 32 位标识，旧记录可为空。同代重试和显式回放保留它。每次领取变化的 `lease_token` 只证明当前执行权限。分片回放可拥有新 `publish_epoch`，同时保留业务代次。
+
+#### 交付与恢复边界
+
+- 队列确认请求终态，分片协调器先核销同代路由再消费回执。派发树核对归属并聚合父子节点，任务源确认本轮 ACK 或永久 NACK，事件存储保留通知意图与结果。遇到未知归属保留证据。
+- 写入由目标或事务收据证明。旧预分桶的 `update_keys` 即使是一次性迭代器，当前入口也会先固定字段序列。若历史调用未传 `result_digest`，且旧进度只记下空字段，应先向目标核对实际写入，不能将其认定为指定字段已完成。
+- `TaskResult` 保留原字典格式。缺少 `digest_version` 时按 1 读，旧 2 版和当前 3 版按各自摘要验证。执行器在资源可读时合并同代运行记录和未解决的本地证据，最后一个资源所有者退出后才完成回调。清空库存或看到新代成功都不足以消除旧代失败。
+
+固定身份样本、跨后端验证和切换条件见[第四阶段验收](review6-acceptance.md#第四阶段)。
+
+### 同一输出的顺序与目标身份
+
+一次解析或一次种子输出中，只有相邻且操作、表、路由、更新字段和版本一致的行才能合并。每个目标按输入中属于它的先后顺序处理。例如同一主键先写价格 10，再写价格 20 与库存 5，最后写回价格 10，缺列规则保证结果为价格 10、库存 5。不同请求之间没有全局顺序保证。
+
+- 解析输出在发布第一条子请求前就解析所有分段。静态、命名、工厂及动态目标须全部可用，收据存储、名称和交付保证须相容。失败信息包含请求、分段号和路由。快照、任务种子和 `RuntimeContext.commit_items()` 在写入前进行同样核对。同步直写助手只能解析默认及显式传入的动态实例，不能把未知命名路由投到默认管道。空输出仍允许成功。真实写入期间的失败仍按分块恢复。
+- 每段按实际入口核对同步调用能力。匹配收据存储的事务目标使用 `commit_with_receipts`，原生目标使用 `write_with_idempotency_keys`，普通目标必须提供对应的 `save_items` 或 `update_items`。继承基类空更新、误传类、嵌套收据包装器、可识别的异步或生成器入口和不匹配的签名在首次写入前被拒绝。未公开签名的扩展仍按可调用入口处理。同步函数在执行时才返回协程、生成器或 `Future` 时，该次调用不能确认成功，已完成的其他调用仍须按原进度核对。
+- 规范化后的行、派发记录和各次交付使用隔离的数据。修改目标拿到的字典、列表等嵌套值，不会改变另一目标、后续重试、检查点或恢复使用的原值。只复制行数据，不复制目标和连接。
+- 持久化目标由路由名和 `pipeline_id` 共同确定。普通组合保留 `route:name`，分隔符有歧义或组合超长时使用有边界的 `pid2_` 编码。并发工厂的每个槽必须产生相同的逻辑目标、收据名和交付保证。同一路由的同类多实例请分别声明稳定的 `pipeline_id`。预包装目标的 `pipeline_name` 也必须区分业务目标。
+- 新入队的请求会把代次用于默认行键、自动事件键和不启用重复过滤的自动子请求 ID。同一目标上重复出现的相同行按操作和出现次序区分。显式 `item_key_fn`、事件幂等键和子请求 ID 保留各自的业务含义。启用请求指纹过滤时继续遵守过滤范围。
+- 迁移模式下，同一个 a 先后出现在 `[a]` 和 `[a, b]` 时，关闭 ItemDedup 的两条相同行应依次写入 a、a、b。三份收据按实际路由和目标分别登记。原实例与等效预包装器可以共享线程，预包装的名称、存储和业务键函数不得与该逻辑目标冲突。通过 `resolve_pipeline_id(pipe, route_label)` 取得实际目标名。
+- 同一 Router 按实际内层对象管理执行和关闭。默认、命名、工厂槽和动态目标可以共享实例，物理线程串行执行，各逻辑目标独立使用本次的包装、收据、业务键和进度。每份输出在发布子请求前固定需要的实例，到其最后一次使用时释放引用。线程数受 `max_legacy_custom_workers` 和 `max_sink_workers` 共同限制，空闲溢出实例另以实际配置的动态线程上限为界。在途及排队中的写入先于关闭。实例淘汰后再交给同一路由器会报 `MigrationError`，后续请求请提供新实例。需要在任意多请求之间长期共享的目标应注册静态路由。
+- 原生幂等键由完整的业务操作键派生。相同运行、请求代次、目标、行、更新字段与操作次序下，直通和收据包装调用传入同一个外部键。内部收据键的 64 字符上限不影响外部身份。新快照携带 `native_key_version=2`。旧快照中的长操作若仍需调用原生目标，或遇到可能指向两种保存操作的旧收据，会报 `MigrationError`。先用原配置和目标端确认记录核对。
+- 原生幂等键区分命名目标和多路默认目标。无歧义单默认目标保留原有目标作用域。若外部系统保存旧键，切换前按[第六轮切换说明](review6-acceptance.md#升级与回滚)排空并核对原目标。普通至少一次写入在写成功与登记进度之间仍可能重放。
+
+### 旧原生目标的切换核对
+
+`7bd66bc` 的外部键未加入目标作用域。旧输入仅有一条默认路由也可能曾指向多个实际目标。切换时先停旧写入者，按原配置与目标记录核对运行、请求、原始表和行、操作、更新字段、目标清单和次序、原包装方式、目标端已接受的键与判重空间。不能从当前槽数或剩余实例反推原配置。
+
+对于未携带键版本的旧事件、原始预分桶和旧派发，原生目标须在**实际内层实例**上提供 `legacy_native_key_evidence` 映射。索引是原逻辑目标 ID 和原外部键组成的元组。只读核对覆盖整份输出，早于第一笔业务写入或子发布。以下示例假定原双默认目标 a 已生效但回复丢失、b 经确认尚未生效。原键和名称必须来自核对过的原始作业，两边的判重空间必须真实独立。
+
+```python
+original = ["default:a", "default:b"]
+a.legacy_native_key_evidence = {
+    ("default:a", old_key): dict(targets=original, namespace="store-a",
+                                 mode="wrapped", status="accepted",
+                                 receipt_name="old", receipt_store=original_store)
+}
+b.legacy_native_key_evidence = {
+    ("default:b", old_key): dict(targets=original, namespace="store-b",
+                                 mode="wrapped", status="absent",
+                                 receipt_name="other", receipt_store=original_store)
+}
+```
+
+`mode` 填原写入方式 `direct` 或 `wrapped`。只有能核实目标仍按原键判重时才可提供记录。`accepted` 表示目标已确认该键，恢复仍可能以原键调用，由目标判重。`absent` 表示已核实未写入。框架检查配置和键的一致性，无法代替外部系统确认记录真实性和判重有效期。单默认按同一规则核对，使用原短键。内部 64 字符限制不作为旧多目标短键安全的证明。
+
+`original_store` 是可读取原收据的 `SinkReceiptStore` 实例。`receipt_name` 与 `receipt_store` 成对提供，只用于原 `wrapped` 目标。若更换包装名或从直通改用包装，另以 `current_receipt_name` 和 `current_receipt_store` 标明已核实属于同一目标的当前收据。再次接管前从业务端刷新 `status`。不能把原来属于 a 的 `old` 改派给 b。
+
+- 框架逐一读取已声明的历史和现用存储客户端，核对运行、请求、操作键、收据名与逻辑归属。同一存储作用域内的同一收据名不能分属两个逻辑目标。已有收据只有在归属可证明且目标端为 `accepted` 时才能跳过写入。未提供历史映射时，框架不能主动查找已撤掉的存储。须先离线核对，保留未明记录，不能借用其他目标的收据。
+- 外部 `absent` 与成功收据或已提交的对应分块矛盾时，整份输出在首次写入前停止。若接管配置同时提供原生与事务方法，但实际选中事务入口，也会停止。事务入口接收的内部收据键无法证明沿用原生目标的外部判重。核对原配置、原存储与目标记录后恢复。见[旧收据切换验证](../tests/test_review7_sinks.py#L46)。
+
+- 旧无序事件缺证、判重空间共享、原始操作键超过 64 字符、旧自定义行键无法核实或目标变化时，抛出 `MigrationError`。未确认的任务种子保留派发，记录 `seed_target` 为 `unresolved`，不会重跑生成器或报告源成功。对照[切换用例](../tests/review6_cutover.py#L537)。
+- 新事件写入整数 `native_key_version=2` 和布尔 `ordered=true`。补充前 A1 的普通请求事件可按原版本恢复。任务种子另须核对下面的目标证据。只有 `ordered` 或仅带内部布尔标记的临时分桶不能证明原生键版本，请取回原事件。禁止手工改版本规避核对。
+- 对历史普通目标，手工传入 `committed_pipelines` 的兼容入口要求调用方先确认原目标清单完整且配置未变。按原摘要、目标和块核对进度，有序重复位置继续按顺序处理。仅有 a 的进度无法区分原来只有 a 和原有 a、b 但已删掉 b。缺少原配置时请保留现场，勿以此入口声明全部完成。任务种子不使用这项手工进度例外。
+- 回切旧版前排空新版派发、快照、已确认分块、待投事件及收据核销，保留目标端确认依据。不新增数据库列或 Redis 键。原版无法解释 V2 目标作用域，不能直接接手有未决写入的作业。
 
 ---
 
@@ -326,6 +433,8 @@ mem_queue = PartitionedQueueBackend.in_memory(num_partitions=4)
 在有限死信保留期下，自定义队列也需实现 `QueueBackend` 的失败回执和发布代次 ACK 接口才能提供同等恢复保证。
 分片发布后，只有同一发布代次的 ACK 才证明成功。旧版已经丢失记录且没有 ACK 证据的条目需核对实际交付，不能直接当成已完成。
 
+已暂存的同代回放在确认前后都保留结果、子请求与已交付目标。清理按代次核对，显式删除会撤销相应暂存。Redis 在死信正文过期后还要核对该代的进度记录，无法证明完整时暂停回放。旧数据缺少必要依据时请保留现场，核对原交付，避免直接重发。
+
 内置分片队列将 `resolve_uncertainty(..., action="mark_completed")` 和回放互斥处理。
 管理确认已被接受、但尚未取得同代分片 ACK 时，协调器保留 `M` 路由；它不占活跃名额，但仍须由新版 `recover_pending_publishes()` 恢复。
 回滚前确认 `has_unfinished_publications()` 为假并核销待处理 ACK，不能只看 `active_count()`。旧自定义协调器及分片保留原入口；跨进程恢复管理确认还需状态条件更新、`reserve_completion()` 以及同代 ACK 的读取和核销能力。
@@ -347,6 +456,40 @@ mem_queue = PartitionedQueueBackend.in_memory(num_partitions=4)
 
 ### 7.1 重新排队与任务结果
 
+内置队列每次成功接收新请求生成独立的 `Lease.generation`，`TaskResult.input_digest` 将代次和原始序列化正文关联。重试、重领和显式回放沿用原代次。死信回放的 `reset_attempts=True` 重置次数与最近错误，保留快照、已发布子请求和已提交段。需要重置结果时使用 `reset_task_progress` 并核对有效租约及不可逆的子请求进度。旧快照无法确认归属且可能已有写入时，运行会报告冲突，须核对业务行、收据和事件后再处置。
+
+消费端使用 `read_task_recovery(lease)`。内存队列在锁内读取，Redis 在同槽脚本中核对令牌、业务代次、尝试次数、结果存在标志、子与目标计数，再返回同一份快照和集合。分片将请求交给持租的物理队列。失租停止当前尝试，缺证按冲突处理。并发保存命中已有结果时重新取得同代证据。首次读取后集合过期不会让当前尝试重复提交已确认的目标。再次追加时累计计数，后续重领仍可发现缺口。不能用重置删除尚未核清的子依赖。继承 `QueueBackend` 的旧实现仍可沿用分步读取，需要自行实现原子读取才能提供相同保证。
+
+`Lease` 原有 11 个位置参数及默认值不变。`result_expected` 仅接受关键字，缺省为 `False`。Redis 领取时从原有元数据带回这个提示。`dataclasses.replace(lease)` 和 `Lease(**asdict(lease))` 都会保留它，旧字典也可直接构造。缺省值不能否定队列已保存结果的证据。扩展转调 `claim` 或续租时应保留令牌、代次、输入和提示。旧版构造器不接收该关键字，回退时应先停领并排空或隔离在途租约，由旧版重新领取。没有持久结果能力的后端无法据此恢复跨进程快照。见[租约兼容测试](../tests/test_review7_lease.py)。
+
+旧版无代次记录仅在有明确的首次领取依据且没有旧副作用证据时按原合同进入解析。回放前检查代次和进度，不能用重置尝试次数补齐证据。补充整改前 A1 版本的三项计数都缺失时，只接受有输入绑定、全行过滤、无目标或提交后事件且子集合完整匹配的可回放快照。其余缺证库存先隔离核对，详见[第七轮切换说明](review7-acceptance.md#切换与回退)。
+
+任务根请求即使使用显式 ID，也会核对运行、任务、批次及代次、重排轮次、Parser、输出位置和请求内容。重复入队返回 `False` 本身不能证明任务完成。内置队列在 ACK 后保留待核销的根确认，直到对应节点已结算或有匹配的清理依据。关闭普通完成墓碑不会关闭该确认。只有布尔入队接口的自定义后端不能从未知的重复记录恢复成功。
+
+根准入先读取回执版本，再核对派发和树。内置队列在准入时校验版本，分片分别核对协调器的成功回执及目标分片的失败回执。已结算后迟到的发布要重新核对。普通任务子请求以父业务身份、业务轮次和子输入绑定发布，父执行的令牌与围栏约束登记和撤销。只有开启过滤且由系统生成的任务范围指纹可跨父引用同一依赖，快照中的 `scoped_filter` 记录其来源。首发父保留发布权，另一父只引用。显式 ID、手填 `fp_` 前缀及无此标记的旧快照仍按原身份核验。延后事件只证明发布意图，只有匹配本次发布的队列证据才能代替实际回调推进子节点。同名普通请求可以交付自己的输出，不能挂接到原任务树。
+
+父重试先核对已登记的子节点、事件及队列身份。已有终态不会重新发布，待投事件由原处理器继续，未能确认的重试在有事件调度器时复用同一延后事件和回执版本校验。恢复扫描在父终态后重查队列、待核销成功、失败回执与事件，只有仍可撤销的预登记才允许清理。延后处理器须先确认登记。首发父失败且无发布依据时保留子失败终态，阻止迟到事件发布。若树已清理，无法确认归属的事件按原预算重试，耗尽后进入死信，不能影响其他运行的同名请求。
+
+旧子登记或子入队覆写如在同一线程、同一对象上用相同的身份相关实参同步调用 `super()`，内置实现会沿用当前发布身份。分片外层和物理分片分别适配。自行持久化、跨线程转发或改写输入的扩展需自行传递并核验 `child_identity` 和队列的 `_root_identity`。旧子节点缺少归属时，普通同名成功或失败、正文消失和 Outbox 确认均不能补证。没有发布身份的预登记还须具备本地可撤销记录，缺少撤销标志的旧树保留依赖。旧延后事件明确失败时，还须核对原运行、父子关系、幂等键、事件类型和处理器，其他请求的收据继续保留。
+
+升级既有 MySQL 派发表时，先停旧写入者并备份一致副本。以原表名构造 `MysqlTaskDispatchStore`，离线显式调用 `store.ensure_schema()`。派发表新增 `seed_cursor`，树表包含 `child_identity`、`child_fence` 和第七轮新增的 `child_reserved`。即使已完成第六轮补充迁移，也须离线补齐最后一列。四列默认值依次为 0、空串、0、0。树表的 `child_reserved` 为 1 表示独占预登记，2 表示已有其他父引用的预登记，0 表示不可撤销。旧节点默认不可撤销，空身份不能证明归属。启动时发现既有表缺少这些列会提示迁移。新建表直接包含这些列。
+
+同一个 `InMemoryTaskSource` 的多个 Runner 默认共用一个内存派发存储。显式共享的 `InMemoryTaskDispatchStore` 也绑定这一任务源，不能换绑另一任务源。登记先锁源再锁派发存储，在变更任务树前核对领取令牌、有效期、指定批次、批次代次和重排轮次。到期即使还没回收也不能续租或新增派发。该保证限于同进程的同一个源和同一份派发状态。共置 Redis 使用同槽脚本核对在租记录及令牌，启用租约 SQL 的共置 MySQL 在事务内锁定源行核对状态与令牌。独立存储及自定义任务源须自行提供等效的原子校验。
+
+运行中的 `TaskBatchRunner` 从整批领取返回开始续租，包括尚未进入生成器的记录。内置租约源在种子写入、发布和提交前核对令牌及适用的批次代次。暂时读不到续租响应时暂停新写入，确认丢租后由新领取者接管。已发往外部的调用无法撤回，需要核对写入收据。未启用租约的旧 SQL 模式没有这些持租保证。
+
+根请求遇到 `QueueFullError` 时，Runner 暂停继续领取，保留 `PUBLISHING`、种子提交标记和请求树进度，等消费者释放容量后重试。停机时内置租约源退还正在等容量及尚未开始的领取，不计业务失败，不增加重排轮次。独立调用恢复方法时若消费者没有启动，满载会保留待发布记录，释放容量后再调用 `recover_unfinished_dispatches()`。真正的生成或派发错误仍受原重试预算约束。
+
+NACK 返回 0 只记旧租约，返回 1 保持待处理，返回 2 才可按失败通知请求树。`failed_request` 的显式状态优先登记。回复丢失时需要匹配代次和令牌的失败回执，无法确认则保留 `nack_confirmation` 缺证。严格模式拒绝异运行请求会记录诊断及失败尝试，持久的业务失败归原运行。
+
+`TaskBatchRunner` 对含 Item 的种子保存首次规范化结果、选择位、字段、路由顺序、分块大小与已确认的位置。已持久化的同一轮种子重领时沿用原计划。动态任务种子仍需显式开启 `PipelineConfig(allow_legacy_item_pipelines=True)`。重启时可向 `TaskBatchRunner` 传入 `seed_pipeline_targets={"inventory": inventory_pipeline}`，实例的显式 `pipeline_id` 须为 `inventory`。恢复前核对全部目标及收据身份，包括混合计划中实际选中的静态工厂实例。配置变化、缺少原目标或旧动态计划缺证会暂停交付，记录 `seed_target` 的 `unresolved` 状态。此时应恢复原配置与目标后接管同一运行。不会用默认目标代写，也不会为找回实例重跑生成器。
+
+每个非空分段的 `seed_targets` 保存所选目标、收据名、交付保证和 `key_evidence`。摘要覆盖目标、表、操作、更新字段、原分块大小、收据作用域、默认或自定义策略及按原位置计算的操作键。`item_key_fn` 须可重复且无副作用。首次交付及每次接管都先对各目标的全部行计算一次，包括已确认的块，提交复用该次结果。等价新函数可通过，改前缀、默认与自定义互换、同名换存储或旧 V2 种子缺证时保留游标并暂停。移除包装器也不能绕过核对。接管时若原更新目标只剩保存能力，预检会保留原派发和游标，报告 `seed_target` 未决。业务方法实际运行后抛错仍按原失败流程处理。原计划缺证时需隔离并核对原记录，不能手工补造摘要。无版本旧原生输入另按[旧目标切换](#旧原生目标的切换核对)核对。
+
+`SinkReceiptStore.receipt_scope` 默认仅证明同一实例。持久化自定义后端需为同一份收据和围栏提供稳定、唯一的作用域才能跨实例恢复。内置 MySQL 按主机、端口、库、Unix socket、收据表和围栏表生成作用域摘要。使用 `set_session` 或无法确认连接端点时退回实例范围。切换前还需确认该端点指向原数据。
+
+分块位置只覆盖已确认的写入。外部提交后、位置登记前的中断仍依赖同事务收据或业务幂等键。普通至少一次目标可能重试。全过滤计划不会登记新的指纹。
+
 同一业务轮次中租约过期，新的领取者继承已经提交的种子数据、有效请求树以及已登记的显式状态事件。
 `TaskStateEvent(task_id, state=0)` 成功把任务放回待办时，`requeue_epoch` 才加一；新轮次可提交新的种子数据。
 重排仍消耗任务源的尝试预算，预算耗尽时任务失败。自动生成的种子事件键在同轮重领时保持不变，批次代次或重排轮次改变后重新生成。
@@ -364,6 +507,28 @@ mem_queue = PartitionedQueueBackend.in_memory(num_partitions=4)
 遇到写入不确定或关闭未完成时优先报告对应状态。默认 Worker 对上述非完整交付返回非零退出码。
 `allow_partial_success` 只允许证据齐全的部分成功。事件正在等待重试或仍被租用时，`pending_events` 包含这些事件，不能按部分成功退出。
 排空查询异常时仍会通知投递线程停止；已经进入的回调和续租操作退出后才释放其使用的资源。
+
+#### 普通运行的恢复与资源退出
+
+普通 `RuntimeExecutor` 使用同一队列命名空间和 `run_id` 调用 `run_blocking(seed=False)` 时，按请求 ID 和入队代次合并结果。同代重试、显式回放成功或对不确定写入执行 `mark_completed` 只解除对应代次的问题。删除死信、正文过期、核销回执或新一代同 ID 成功都不会清除上代失败。因此即使 `queue.stats().dead == 0`，运行仍可能为 `failed` 或 `partial_failure`。任务运行继续以源结算和关批回执为准，不重复累加普通运行的账目。
+
+`resolve_uncertainty(request_id, action="replay")` 只允许重试。若同代回放又被 NACK 或因租约过期进入 DEAD，管理端仍能看到死信，普通运行只计一次 `uncertain`，即便允许部分成功也返回非零。核对原目标写入后，尚有死信正文时可用 `replay_dead_letter(request_id)` 继续原代交付，以同代 ACK 解除。再次停在 UNCERTAIN 时，确认原目标已经完成后才可用 `resolve_uncertainty(request_id, action="mark_completed")`。正文和暂存均消失后不能靠换代或同名请求销账，应保留证据做人工对账。旧版已用 DEAD 覆盖且没有留下原未确认依据时，无法从 DEAD 反推旧写入。
+
+内存队列仅在同一队列对象存活期间保留结果。Redis 在每个物理队列的 `sq:{queue_id}:run_results` 保存结果，分片运行按分片汇总。缺少可归属的旧证据或读取失败会在 `missing_evidence` 中列出 `queue_run_results`。这会阻止完整成功和允许部分成功的退出。旧记录连归属、正文和回执都已消失时，无法从空队列恢复历史。自定义队列须实现同等原子记账与 `get_run_outcomes(run_id)` 才具有相同的跨进程保证。保留与归档条件见[第二阶段切换说明](review6-acceptance.md#第二阶段升级与回滚)。
+
+关闭时所有 Sink 共用 `sink_close_timeout_seconds` 等待预算。超时先返回 `shutdown_incomplete=true`、`delivery_status=incomplete`，默认 Worker 返回非零。统计在依赖可用时采集。存活的线程退出后才释放队列、Outbox 等资源，随后调用 `add_finalized_callback` 注册的回调。曾发生的超时不会改成成功。进程退出可能晚于结果返回，永久阻塞的 `Pipeline.close()` 仍需由目标实现方排查。
+
+分片队列关闭依次尝试协调器、各物理分片和队列自行创建的 Redis 客户端。同一对象只尝试一次。直接调用 `close()` 时，所有尝试结束后汇总失败组件和原因，重复调用仍报告原失败。传入的共享 Redis 客户端由调用方关闭。执行器先取运行结果，再释放依赖并通知最终回调。分片关闭失败会设置 `shutdown_incomplete`，正常执行的交付状态改为 `incomplete`，已有执行错误保持 `failed`，未确认写入和事件计数仍保留。异步启动后即使立即停止，执行器仍负责最终释放。执行器使用非守护投递线程，独立使用 `EventOutboxDispatcher.start()` 时保留原守护线程默认值。处理器永久阻塞可能使进程无法退出。
+
+#### 同一队列名下的事件归属
+
+`RuntimeContext.event_outbox` 只处理本次 `run_id` 的事件。固定 `queue_id` 不改变作用域，同一运行的多个 Worker 仍能协作。此隔离覆盖事件登记、领取、续租、到期回收、重试、排空、终态清理、请求副作用、延后子请求、状态回执与结果统计。它不改变请求队列本身的领取规则。独立创建的内存或 Redis Outbox 提供全局管理查询，`store.for_run(run_id)` 返回运行视图。注入的存储由调用方负责关闭。
+
+- 在运行视图登记新事件时，缺失的运行 ID 取当前运行，显式不同的 ID 会被拒绝。显式事件 ID 和幂等键沿用原命名空间内的唯一性。跨运行重用尚在库存的键会在整批登记前报错，不能借用另一个运行的成功或失败。同一运行的任务状态仍按原身份核验和去重。
+- 同一运行内用相同 ID 登记新幂等键时保留第一份正文和请求关联，新键作为别名随事件保留。清理终态只解除仍指向该事件的主键和别名。任务状态回执独立保留。无法证明属于当前正文的旧别名须先隔离核实。
+- 旧记录正文显式写入空运行 ID 时仅供管理核对，不交给任意 Worker。旧延后子请求的死信只有在确定性键、事件 ID、类型、处理器和原父子关系均匹配时，才可用于核实原节点失败。
+- 自定义存储须实现 `for_run(run_id)` 并保证同等隔离，或在存储确实专属该运行时声明匹配的 `exclusive_run_id`。两者都不满足时初始化即报错。跨运行共享的存储不能声明独占。
+- Redis 保留全局键，并增加同槽 `strider:evoutbox:{namespace}:by_run_v1`。首次接管没有新版核验标记的库存时，会分页核对正文、元数据、四种状态集合和正反向幂等关系。仅有旧 `!ready` 不能证明完整。缺少正文、元数据、状态或运行归属字段，以及身份、别名或状态冲突都会阻断接管。管理端仍可查全局库存。修复依据不足时保留原记录，禁止凭数量补造状态。**回切旧版并有旧写入后，再升级前必须停写并通过管理端运行 `rebuild_run_index()`**，否则旧版新增的事件可能被统计遗漏。禁止新旧写入者混跑。详见[第三阶段切换与回退](review7-acceptance.md#第三阶段切换与回退)。F05 运行库存另需[只读覆盖标记及重建代次](#f05-队列与事件只读库存)。
 
 ### 7.2 运行期间向当前批次追加任务
 
@@ -450,7 +615,8 @@ handle.stop(graceful=True)
 handle.join(timeout=30.0)
 ```
 
-- `BasePipeline` 默认 `thread_safe = False`，由每个 Sink 独立的单线程调度器串行消费（提供背压上限、超时保护与熔断隔离）；若需每 Worker 独占 Pipeline 实例，可传入 `pipeline_factory`。
+- `BasePipeline` 默认 `thread_safe = False`。同一 Router 内共享物理实例的目标串行执行，实例只关闭一次。若需独立并发，请让 `pipeline_factory` 返回不同实例。调度器保留背压上限、超时保护与熔断隔离。
+- 事务目标的 `supports_receipt_store` 须稳定且同步。每个内层事务实例按实际存储实例绑定一次，预检与提交沿用该结果。能力探测抛错会中止绑定，不会静默降级。写入期间允许已绑定的组合排队，若这时才给同一事务实例绑定另一存储，当前输出在提交前报 `MigrationError`。请在空闲时绑定或使用独立实例。退役后改用新实例。
 
 ---
 
@@ -496,6 +662,187 @@ app = create_control_app(
 supervisor = WorkerSupervisor(store, cmd_queue, spider_registry=SPIDER_REGISTRY)
 supervisor.start()
 ```
+
+#### Console 原生交付与创建合同（F01、F04、seed_count）
+
+2026-12-27 确认联合交接范围，见 [F01 版本与冷切换](#f01-版本与冷切换)。以下为 Strider 面向 Console 的冻结合同，适用于明确支持该能力的新候选。清单锁定的 `1.0.0a2` 未实现这些原生能力。合同冻结与实现、交付分别验收。既有 `create_run`、HTTP 创建及普通 Worker 工厂的调用方式不变。
+
+##### F01 版本与冷切换
+
+2026-12-27 确认的[原生协议声明](../strider/protocols.py)适用于 `1.0.0a3` 框架候选。旧清单固定 `7bd66bc`、`1.0.0a2` 和五项 `"1"`，本地 a2 构建号不能替代新版本。保留 Python 3.12、Console 平台库修订 `0021`、清单 schema_version `"1"` 和 manifest_api_version `"strider.console/v1"`。正式切换须两仓对齐，禁止覆盖旧包。
+
+`from strider.protocols import console_protocols`。无参调用返回与联合清单 `protocols` 段同形的独立 JSON 可序列化字典，包括 manifest_api_version、下列字符串和 required_capabilities 列表。不读取部署、连接中间件或安装 Console 补丁。框架版本由 `strider/VERSION` 提供，安装后用 `importlib.metadata.version("strider")` 核对。声明说明本候选支持和要求的组合，不能证明运行环境、历史数据或适配器已满足它。
+
+| 字段 | a3 | 归属和历史边界 |
+|---|---|---|
+| control_protocol_version | `"2"` | 框架。摘要、控制与运行身份、协作、恢复、投种进度和同代退出证明。缺必要身份的旧记录只供历史读取，不据此发 START。两类新计划均须显式给出合法 seed_count。 |
+| evidence_schema_version | `"2"` | 框架。同代退出、唯一 ACK、运行库存、同事务提交、任务和批次结算及精确集合各有来源和完整性条件。缺证保持未知，不从旧收据、成员计数或当前空库存补造成功。 |
+| storage_schema_version | `"2"` | 框架。MySQL 增量和 Redis 写入规则按下述冷切换。与 Console 平台库修订和 Request 序列化版本分别管理。 |
+| redis_identity_schema_version | `"1"` | Console 须保持 `strider:console:dataset_identity` 的 schema_version、dataset_id、generation。进程 run_id 单列。重启、克隆或回退时以回退域外的身份、代次及历史封存核对连续性。无法证明时停止采信，核销后按需换代。 |
+| settlement_adapter_version | `"2"` | Console 须为新 Spider、AirSpider、TaskSpider、BatchSpider 事务运行显式冻结适配器 ID、v2 和配置摘要。PythonScript 仍用 v1。历史按原冻结版本读取，版本不明或不支持时保留缺口，禁止按新默认值重判。 |
+
+**升级与回滚。** 沿用[第六轮](review6-acceptance.md#补充阶段升级与回滚)和[第七轮](review7-acceptance.md#L46)的核销要求。禁止新旧写入者共用同一活动存储。以下步骤需另行获准，声明和诊断入口均不执行迁移。
+
+1. 暂停受理、派发、自动恢复和回放。旧版排空或隔离租约、请求树、暂存发布、派发、批次、ACK、收据和事件。核实所有旧写入者已退出，保存同一停写点的 MySQL、Redis、平台数据、外部封存和配置，验证可恢复性。仍可恢复的旧快照保留隔离存储。
+2. 在业务事务外显式运行 `MysqlTaskDispatchStore.ensure_schema()`，补齐派发 seed_cursor 和树 child_identity、child_fence、child_reserved，旧树不推断可撤销。核对 InnoDB、精确身份索引和适用的 `utf8mb4_0900_bin` 列，旧身份列按[既有步骤](review5-acceptance.md#升级和回滚)离线迁移。保留 strider_task_fences、strider_sink_receipts 和 strider_task_run_results。在写端准备[提交表](#f06-同事务提交证据) strider_sink_commits、[任务结算及批次关联表](#f10-任务与批次只读诊断) strider_task_run_settlements 和 strider_batch_runs。使用部署实际表名，禁止在业务 DML 或只读预检中补表。
+3. 停写时用未绑定运行的 RedisEventOutboxStore 重建运行索引，重复执行并逐运行对账。新协作按新代建立证据。通过只读预检、单实例实际执行和退出核对后再放量。Console 平台库独立迁至 0021，不能混用旧平台写者。
+4. 回退先停新输入，由新版核销未决写入、证明和发布，再停写备份。保留新增列、表、原始证据和可读它们的版本，禁止旧写端接管新版在途数据。回退代码无法撤销已提交的业务 DML。旧写端动过 Outbox 后再升级，即使有完成标记也须停写重建。平台降至 0020 会丢失计时、评估进度及胜出来源，不能随框架直接降库。归属或完整性未核实时暂停切换。
+
+**F01 交付。** 以下九项能力必须由同一候选的原生模块提供。Console 应核对全部版本及完整能力集合，拒绝错类型、缺项、重复或不支持的组合。F11 单列专项验收。
+
+| 模块 | 必须支持的能力 |
+|---|---|
+| strider.control | create_run_once、run_context、cooperation、admin_run_view |
+| strider.diagnostics | queue_inventory、event_inventory、task_inventory（含 run_settlement 和 dispatch_inventory）、batch_settlement |
+| strider.pipelines | commit_evidence（resolve_commit_evidence 和 MysqlReceiptStore.read_commits） |
+
+九项入口的签名及[声明与实现的对应关系](../tests/test_console_protocols.py)须分别在干净解释器和真实安装的 wheel 验证。启动检查只读，禁止依赖兼容注入、空实现和恒真结果。还须有同版模型及 Redis 往返、行为与适用真实中间件证据。交付 CLI、Dispatcher/Control、Node Agent 复核同一候选。记录版本、源提交、wheel 名称与来源、整包及源码内容 SHA-256、包内文件数、协议差异、逐项报告、迁移及回退限制和未验项。缺任一必需能力不能进入 G1 正例。
+
+**F04 普通幂等创建。** 由调用者分配不可复用的 control_run_id，并对不可变请求快照生成 request_digest。Console 用键排序、保留数组顺序的紧凑 UTF-8 JSON 的 SHA-256 小写十六进制值。框架接收调用方的摘要，另核对 Spider 和规范参数，不用参数单独重算整个快照。
+
+```python
+result = run_service.create_run_once(
+    run_id, spider_name, parameters, request_digest,
+    recovery_plan=None, previous_control_run_id=None, cooperation=None,
+)
+record, created = result.record, result.created
+```
+
+- run_id 和摘要均为非空、无首尾空白、最长 64 字符的标识，run_id 禁用接管命令保留的 `_e<数字>` 后缀。run_id 对应 RunRecord.run_id，request_digest 在内部序列化、Redis 与管理视图完整往返，不扩充 HTTP 公共视图。
+- 同一控制命名空间内，首次受理将记录、配额检查、可消费 START 原子完成，返回 created=True。重入先核身份再判配额，相同请求返回当前原记录和 False。不得回写旧状态、重置 owner_epoch、进度、终态或再发 START。START 以不可复用的 run_id 引用记录。消费和接管沿用 Supervisor 的所有权、代次与激活确认。
+- 不同身份为 RunIdentityConflictError。缺旧摘要、无法证明创建、可能已发送后断连或记录过期为 RunCreationUnconfirmedError，只能用原 ID 查证。容量拒绝保留 QuotaExceededError，前序或恢复计划明确拒绝为 RecoveryRejectedError。只允许有原子保证的后端。既有两步创建的补偿路径不得代替原子保证。
+- 普通创建保持三个可选参数均为 None。开发树另接受原生 RecoveryPlan 和可选前序。错误前序或计划抛 RecoveryRejectedError（ValueError 子类）。协作传入原生 CooperationPlan，禁止同时指定恢复计划或前序。旧的无计划调用不增加必填参数。
+
+**当前开发树的持久化边界。** [普通创建](../tests/test_control_create_once.py)已通过框架侧本地验收。仅支持同一 Redis 客户端、同一控制命名空间的原生存储和命令发布。既有 Lua 增加同槽集合 `sc:{namespace}:runs:once`，只保留使用过的调用方 ID。通过配额检查后预留，写索引和 START，最后写记录。受理后以记录和预留共同查证。脚本中途写入失败时撤回本次新增的索引和命令，已预留的 ID 仍不可重用。只有预留、没有记录时返回结果未知。
+
+集合无 TTL，容量随已预留的不同 ID 数量增长。清理过期终态、列表索引和命令 ACK 不得清除此集合。备份、恢复、切换时须保持同一数据集，不能让会丢弃摘要的旧写入者接管。历史未留证的 ID 不得再分配。数据集丢失、淘汰或回退到较旧备份时不能据空库判断从未受理，应暂停重发并对账。
+
+**F04 本地恢复上下文。** [恢复测试](../tests/test_control_recovery.py)在项目开发树上完成本地验收。RunRecord、Redis 和 AdminRunView 保留 run_context、seed_cursor、seed_complete 和 successor_run_id。控制 ID 引用同一记录，START 领取、Supervisor 激活信封和 Worker 回读必须一致。恢复与协作互斥。
+
+- 本地 Spider 使用 `RecoveryPlan(mode, binding_id, snapshot_id, seed_count)` 和 `RunContext(control_run_id, runtime_run_id, recovery_plan, previous_control_run_id=None, resume_from=0)`。首次控制 ID 等于运行 ID，后继用新控制 ID、原运行 ID，从同链最新合法前序原子推导进度并绑定唯一后继。工厂接收 run_context。保留位置调用，公开参数名为 recovery_plan。
+- 调用 `RunService.create_run_once(new_id, entry, parameters, digest, recovery_plan=plan, previous_control_run_id=previous_id)`。第一次省略前序。后继限同一 Spider、规范参数和完整计划，前序须为 failed 或 stopped、持有 F03 同代本地退出证明、已释放租约且无后继。新控制 ID 可有自己的冻结摘要。Redis 以读到的前序整条原值做条件比较，把唯一后继、记录和 START 在同一脚本中写入，保留前序剩余 TTL。重入先按原 ID 和完整请求身份查证，无需重新消费前序。
+- 工厂声明 `__strider_recovery_plans__`，同一模式只声明一次，接收 `run_id=ctx.runtime_run_id, parameters=..., stop_event=..., run_context=ctx`。返回带相同 run_context 的未启动 RuntimeExecutor 或持有该执行器的适配器。使用独占的 `<entry>:<runtime_run_id>`、严格运行 ID、启用完成墓碑的 RedisLeaseQueue、同运行 Redis 事件视图和幂等 Sink。绑定及声明校验失败不开始消费。执行器从原生 start_requests 或 seed 取得有序 Request 序列，禁止无 ID、重复 ID、非请求输出和不可核实的正文。checkpoint 工厂按 resume_from 产出后缀，框架在启动消费前核对原前缀。其余两种的输入约束见下文。[本地工厂示例](../tests/fixtures_recovery.py)。
+- 服务按 binding_id 与 snapshot_id 在控制命名空间 `runs:seed_counts` 固定数量。首次创建分配 seed_generation，首次绑定时在业务队列 `sq:{queue_id}:seed_proofs` 头中另分配数据集标识，控制端确认 seed_dataset 后才准许首项。后继不能向空库或同名不同标识的库补写。seed_verified 记录整条恢复链已确认的最长前缀，与本次重验游标区分。通用 save 和 transition 不得覆盖这些事实。
+- 由已激活且持有当前令牌、代次和有效租约的 Worker 在控制端逐项冻结 seed_intent。沿用队列入队脚本，原子登记位置、ID、规范正文和实际传输正文的摘要。控制端随后确认连续游标并清除意图。断连后同位置必须复核已有证明和调度索引、元数据、正文，或有效完成记录。只有授权尚未生效且证据连续时可补入相同请求。正常耗尽另行确认。Worker 实际新增数不替代已确认前缀。
+- 同一单机 Redis 连接地址和库在入队点再次检查控制记录。分库时先取业务时钟，再按控制租约剩余时间限制单项授权。STOP 或终止栅栏会阻止新授权与迟到进度，无法即时撤销先前已发往独立业务库的未过期单项授权。须在同一运行下对账，跨库 STOP 竞争保留 G2 联验。
+- **保留与回退。** 数量表、预留集合和队列证据头及位置索引均无自动过期，分别随快照、控制 ID 和根请求数量增长。完成墓碑必须覆盖最大恢复和对账窗口，缺失拒绝续做。升级前停旧写端，保持控制与业务数据集连续，禁止以空库、缺字段记录或旧版写端接管。回滚前停止新受理，排空或对账在途运行并保留全部证据。带相同标识的旧备份或克隆仍须外部数据集连续性校验。本功能不调整 MySQL 结构、PythonScript 或发布协议版本。
+
+**F04 本地原生协作与执行屏障。** [协作屏障测试](../tests/test_control_cooperation.py)及下述限制适用于本地原生 Spider、单个 RedisLeaseQueue 和按运行绑定的 Redis 事件视图。
+
+- `CooperationPlan.from_dict(data)` 要求六个字段。例见下方。runtime_run_id 与全部控制 ID 两两不同，consumer_ids 非空，按序冻结。先调用 `RedisCooperation(client, entry, plan, parameters).prepare()`，然后按名单逐一调用 `create_run_once(member_id, entry, parameters, member_digest, cooperation=plan)`。每名成员可以有不同的控制命名空间和请求摘要。重复调用保持组代次、已到成员、游标和终态。组输入冲突或证据头不完整会拒绝，禁止自行补写新身份。
+- 工厂声明 `__strider_cooperation_binding__` 字典，字段为 binding_id、snapshot_id、seed_count。也支持以字符串声明 binding_id，另用 `__strider_cooperation_plan__` 声明后两项。[本地工厂](../tests/fixtures_cooperation.py)接收共享的 run_id、独立的 control_run_id、parameters 和 stop_event。工厂须返回未启动且 keep_alive=False 的执行器或适配器，沿用恢复的队列、墓碑、幂等 Sink 与 Outbox 约束。工厂不自行投种。未实现双阶段协作激活的非本地执行后端会在启动前拒绝。
+- `RunRecord.cooperation`、Redis 和 AdminRunView 保留完整计划及该成员的投种进度。控制端按组 ID 在原 runs:seed_counts 内锁定计划、入口和规范参数的摘要，按成员创建一次性 cooperation_attempt 并记录创建时的控制 Redis 进程 cooperation_control_source。业务侧 `namespace = <entry>:<runtime_run_id>`。组键 `sq:{namespace}:cooperation` 与同槽 seed_proofs、cooperative_ack_header 共同初始化，保存本代与数据集标识、成员到达时的控制身份、摘要、执行引用及租约。Worker 必须回读已激活的本代控制记录，绑定业务代次后才到达。已领取但未激活的过期持有者允许由新代接管。已激活执行沿用 F03 核验，不能直接改代再发。
+- 到齐之前不启动解析和投种。仅 seeder 按固定顺序生成根请求，复用已有逐位置意图、正文、队列索引和确认游标。同库在入队及耗尽脚本中核验全部执行资格。异库消费者须先看到本次提议，再回各自控制端查权确认，每项与耗尽分别确认。不能用旧提议授权下一项。跨库 STOP 不能瞬时撤销已在途且未超期的单项授权。控制端未确认的末项只允许按原身份重验。
+- 正常耗尽且已证位置数为 N 后，组从 open 进入 seeded。消费者可并行消费，见到同组耗尽才继承 (N,true)，此后仍须满足运行时的排空条件。中途主动退出可标记 aborted，重复 prepare 不重开。已到成员失联且授权过期会阻止继续执行。始终缺员时由调用方发 STOP 取消等待。
+- `settle(records)` 只读核实名单、各自创建与执行身份、进度、回执和同代退出证明。缺员、冲突、缺独立证明均返回 None。所有同代成功成员须持有相同的封存回执，`succeeded` 由 [F02 和 F05 的独立组证据](#f02-协作组唯一-ack-与-f05-完整性)给出。最终业务裁决由 Console 负责。
+- 组及投种证据无自动过期，按成员数及根请求数增长。升级、回退与备份须同时保留控制记录和业务组键、投种索引、墓碑，停旧写端并先排空或对账。替换空库不能继承已绑定代次。同标识旧备份或克隆仍须库外连续性证明。无新 MySQL 结构或协议版本变更。
+
+```python
+plan = CooperationPlan.from_dict({
+    "runtime_run_id": "group", "seeder_id": "member-a", "consumer_ids": ["member-b"],
+    "binding_id": "binding", "snapshot_id": "snapshot", "seed_count": 1,
+})
+```
+
+**seed_count。** 两类新计划都必须显式给出 `type(N) is int and 0 <= N <= 2**31-1`。N 是 binding_id、snapshot_id 固定的有序逻辑根 Request 总数。每个位置具有稳定、唯一的显式 ID 和可核实正文，整组只算 seeder 的一份。它与实际新增、重试、子请求、ACK、任务分块及业务写入数分开。预检核对工厂的冻结声明，不消费生成器。Worker 仍须核对实际序列。
+
+- 缺字段表示未声明，None 表示未知，两者都不能新建计划。0 是明确空序列，仍需正常耗尽证明。拒绝布尔、负数、浮点、字符串和越界值。未知流可用普通无计划模式。不得根据样本补 0 或 1。
+- seed_cursor 是已确认的连续前缀长度，严格整数 0…N。seed_complete 是布尔，只有游标等于 N 且已证明正常耗尽才可为真。N=2 时 (2,false) 尚待结束证明，(1,true) 非法。同代重入保持进度，断点重放核实相同位置、ID 和正文，禁止重复有效投种。
+- 三种模式首次均从 0 投种。checkpoint 后继从已证前缀继续。consume_only 要求前序已完成，继承 (N,true)，resume_from=0 且不再投种。deterministic_reseed 从 0 重验完整序列，已生效位置不得重复生效。独立重跑重新预检并使用新运行和控制身份，不能继承 ACK 和游标，同快照数量不可变。
+- 旧记录缺数量或摘要可只读、审计和按可信旧身份停止对账，不能补签、自动恢复、接管投种或按残缺快照重跑。普通无计划 Spider 不增加数量要求。PythonScript 保持独立 file_cursor，原生 Docker 仅诊断及独立重跑。
+
+#### F02 协作组唯一 ACK 与 F05 完整性
+
+2026-12-27 冻结，适用于上述本地 F04 单物理 RedisLeaseQueue 协作。公开调用保留 `queue_inventory(queue)` 和 `RedisCooperation.settle(records)`。重复确认、跨代拒绝和缺证未决见 [F02 回归用例](../tests/test_cooperative_acks.py)。
+
+- 组身份、runtime、业务命名空间、seed_generation 与 seed_dataset 限定证据。一次成功按队列现有运行结果引用（运行、发布 generation、request_id）判唯一。重试、续租、跨成员重领沿用发布身份。合法的全新发布有独立 generation。成员、owner_epoch、控制创建身份、领取令牌、尝试次数与 fence 仅证明本次资格及来源。投种入队时固定位置、凭据、发布代、数据集与实际正文的关联，领取再固定该次尝试及正文。ACK 拒绝错配、缺失或非正整数的尝试序号和 fence。
+- 只有通过 F04 到齐屏障的本代成员才可领取与 ACK。领取绑定实际成员，ACK 复核同一成员、同一发布、未到期的租约和执行资格。同库在变更点复核控制记录。异库逐次回控制端查权，在控制脚本内核对创建时的进程身份，以原租约剩余时间约束单次在途授权。STOP 后不得新授权，已在途的异库授权仍有竞争窗口。
+- 复用实际 ACK 脚本，一次记录原运行结果、可追溯来源和独立集合 `key_cooperative_acks`。脚本部分失败须保留阻断标志。不得以普通墓碑、树 ACK、成员成功数求和或单独 SCARD 代替。组头、投种证据、集合及运行结果不设自动过期，保留至外部对账完成。提前丢失、部分清理、淘汰或设置过期均不得补零。
+- 正常耗尽并排空后各成员确认相同封存值，写入自身终态回执。F05 用 WATCH 核验组身份、所有成员、封存、集合与实际成功明细的一一对应，按写入时串联的引用每页至多核验 128 条，末页后用 EXEC 同读库存与进程。工作量随成功明细增长，未提供 F11 专项续读接口。完整时返回 `inventory["cooperative_acks"]`，范围带 runtime、组代次及 cooperation_seal。已完整封存的空集为整数 0。未封存、缺失、等量替换或冲突时缺项并在 missing 说明，读取异常按 InventoryUnavailable 处理。普通、内存、分片均不得假定存在本地单队列协作证据。
+- settle 另核验全部控制记录、同代退出证明与封存回执，完整才返回 succeeded 与 cooperation_seal。任一成员报告的成功数高于唯一 ACK 数则未决。缺证为 None。成员失败和平台业务判断仍归 Console。C05 应直接使用同次原生读数，停止二次 SCARD 覆盖。
+- 协作需要 Redis 脚本可读取 `INFO server`。业务 Redis 进程更换后，F04 仍可核对投种前缀，F02 禁止继续领取、ACK 和封存。独立控制 Redis 更换后，旧创建的成员也不能重新查权。已封存组仅在两个读取入口传入库外事先冻结的 `expected_cooperation_seal=` 并与全部证据相符时可信。不得从待核数据库现取现用。同进程整库替换仍须外部比对数据集、代次与先前封存，不能只凭进程身份排除回退。未封存中断、同名空库、旧版组缺头、旧备份不符都保持未决，禁止重新初始化补签。升级前停旧写端并排空，回滚前核销在途组并保留新证据。
+
+#### F03 独立退出证明
+
+2026-12-27 冻结，适用于新原生控制候选，对应 Console R03。消费方须核对执行身份和代次，见[退出证明用例](../tests/test_control_exit_proof.py)。`strider.control` 导出不可变的 `LocalExitProof` 和 `DockerExitProof`。按以下字段名用关键字构造。RunRecord.exit_proof 保存模型或 None，内部 JSON 和 AdminRunView(record)["exit_proof"] 以普通字典或空值往返。公共 HTTP 视图不暴露。旧记录缺字段仍可读，不猜测或补签。
+
+- 共用字段为 run_id、owner_epoch、host_id、supervisor_id、execution_ref、exit_code、source、observed_at。控制 ID、主机和 Supervisor 非空，代次为正整数，退出码为严格整数，观测时间为正 Unix 秒。证明绑定实际执行该代的原始身份。接管者不能替换这些字段。
+- 本地仅由持有启动句柄的 Supervisor 读取 Popen.poll()，来源 `local_process.poll`，另带正整数 pid 和不晚于观测时间的正数 process_birth_time，引用为 `pid:<pid>`。进程消失、同号 PID、心跳失联、停止信号和终态回执均不足以补证。
+- Docker 仅接受实际容器的终止态 inspect，来源 `docker.inspect`，以 `docker:<64 位小写十六进制 Id>` 存储实际容器 ID，另带 finished_at，取有效 UTC Z 时间，可带 1～9 位小数，排除零时间。计划名称只用于寻址，创建结果未知时须核实本次启动身份再绑定真实 ID。停止后保留可观测对象，查空、不确定或不匹配均不出证。
+- 复用 RunStore.transition 和 RedisRunStore 单槽 CAS，在 RUNNING 或 STOPPING 状态核验该次控制身份、执行后端、执行引用和本代回执，先持久化证明，再按相同代次释放租约，确认终态后清理句柄。相同事实重入保留第一次观测，冲突或旧代拒绝。证据随记录保留，沿用终态 TTL，回退前须排空或隔离会丢字段的旧写入者。
+- F04 调用方指定 ID 的本地及 Docker 运行有执行对象后，缺证保留占用。保存前中断时可凭原句柄重试，Docker 可在租约到期后按真实对象重查。本地丢失句柄只能保留未知。保存后释放前中断，接管者按已存事实完成原代收尾。释放后重读中断，重读终态及原证据，不再次执行、停止或改代。旧入口的历史回执恢复语义保留，缺证仍不能宣称独立退出。非零退出可有有效证明，Console 单独裁决业务结果和资源释放。
+
+**开发树实现与兼容边界。** 本地验收覆盖实际进程、Docker 和 Redis。Redis 在原控制记录内以 `exit_proof_json` 保存证明，避免 Lua 重编码损失时间精度。普通 Worker 不能自签证明。证明持久化后不再接受迟到的激活、启动意图、终态回执或 STOP 改写结果。未收到 Worker 回执时，独立证明只证实退出，不能用它补造业务交付结果。
+
+Docker 的 `strider.run_id`、`strider.owner_epoch` 和 `strider.launch` 三个标签用于创建结果不明时核验同次启动。最后一项是本次激活令牌的 SHA-256 摘要，标签不含原令牌。应允许 inspect 在退出后读取实际容器，提前自动删除会导致缺证。对完整 ID，终止请求先保留对象，Supervisor 在确认退出、持久化并释放后按实际 ID 清理。旧入口显式容器名冲突仍按原失败路径处理。新入口名称冲突或只返回名称时不终止无法确认归属的对象。
+
+#### F05 队列与事件只读库存
+
+2026-12-27 冻结，依据 Console R05 和 [P1-06](review6-acceptance.md#L278)。`strider.diagnostics.queue_inventory(queue, *, expected_scope=None, expected_cooperation_seal=None)` 和 `event_inventory(outbox, *, runtime_run_id=None, expected_scope=None)` 返回 `Inventory`。按字典键读取严格非负整数。属性 `scope` 保存不可变的来源范围，`missing` 单列不可用字段及原因。调用 `require("字段名")` 取得必要计数，缺证、无效范围、读取失败或索引矛盾抛 `InventoryUnavailable`（ValueError），保留原因。禁止用 get 默认值、另一次读数或部分结果补零。
+
+- 队列以物理命名空间为单位，调用方须核对冻结的独占命名空间及分片配置。共享队列不能按字符串后缀推断单次运行。ready、delayed、processing、dead、uncertain、completed 计当前对应索引，包含尚未搬迁、回收或清扫的记录。staged 计暂存，pending_acks 计待核销的发布代次，pending_root_acks 单列请求树义务，failure_receipts 计当前失败回执，prior_failures 单列旧代保留回执。重叠义务分别检查，不相加推算请求数。`cooperative_acks` 适用[组成功核验规则](#f02-协作组唯一-ack-与-f05-完整性)。普通运行不要求该项，无协作证据时标为 `F02_unavailable`，协作缺证保持未决。
+- completed 只覆盖当前保留的墓碑。tombstone_evictions 只计容量淘汰，TTL 到期不递增。沿用现有计数键，新单队列第一次领取、分片协调器第一次准入时由原子写端建立零基线。旧代、尚未建立基线或丢键不补零，禁用墓碑不能证明历史完整。分片按物理队列汇总在途，完成、淘汰和树核销以唯一协调器为准，另列 coordinator_active 和 reserved，防止发布中误判空闲。
+- 事件管理对象默认整个命名空间。传入运行视图或显式 runtime_run_id 时只查该运行，两者冲突拒绝。复用 stats 的 pending、leased、succeeded、dead，延后重试归 pending。已清理的终态不在保留范围内。运行索引未完成验证时拒绝，诊断不调用会回填的 Redis for_run，也不重建、认领、回收或修复。发布三条领取一条得到 pending=2、leased=1，应由平台判 BUSY。
+- Redis 单槽用事务同读计数和服务进程身份，保留数据库、命名空间、运行范围及各分片来源。传入上次冻结的 expected_scope 时拒绝换库、换进程或拓扑变化。任一分片不可用整次失败。分片摘要没有跨槽全局快照保证，不能代替 F11 集合证明。内存库存限当前实例。重启、旧备份和数据集更换需要 Console 另核对回退域外保存的 dataset_id、generation 及进度。进程相同也不能证明未回退。物理空集只能说明当前索引为空，不能据此裁决历史完整或释放资源。
+
+**开发树支持范围与切换要求。** [库存回归用例](../tests/test_diagnostics_inventory.py)覆盖 InMemoryLeaseQueue、RedisLeaseQueue、标准 PartitionedQueueBackend.redis 的单带和高低优先级双带，以及内存和 Redis Outbox。自定义后端、内存分片、拓扑不一致不能按空处理。诊断只读。以下兼容改动发生在既有业务脚本和显式索引重建中。
+
+1. Redis 只在启用完成保留的首次 fence 或协调器 epoch 以同槽 MSETNX 同时写入原 `tombstone_evictions=0` 和 `eviction_baseline=1`。任一键已存在时不覆盖。基线尚未建立、命令不可用或旧库缺少依据时，不能宣称累计零。计数丢失后若继续淘汰，撤销基线，原 stats 遥测可继续递增，F05 仍报告 `missing["tombstone_evictions"]="counter_missing"`。普通 ACK、手动将未确认请求标记为完成和分片核销均遵守此规则。旧库没有可靠历史时沿用只读缺证，需完整统计的新运行使用新命名空间。不能手工补签。
+2. Outbox 仍使用原 `by_run_v1`。运行查询需要 `!ready`、`!checked-v2`、`!inventory-v1` 和唯一构建代次。每条事件有状态和请求两项，空请求也保留位置。活跃事件另有类型项。无归属的匿名记录使用不可绑定的空前缀，仅管理范围可见。核对正文与元数据条数、四种状态合计和派生索引基数。管理读取无需运行索引。旧版已核验但缺新标记的索引要停写后用管理对象显式执行 `rebuild_run_index()`，随后按运行核对并冻结新 `scope.index_generation`。
+3. **沿用[停止旧写入者、切换后重建](review7-acceptance.md#第三阶段切换与回退)的前提。** 禁止混写。旧版写入后必须先停写重建，再接受按运行统计。旧写端清掉 B 的一条待发事件、再写 A 的一条待发事件时，各项总数可不变且旧索引仍指向 B。摘要不能自行识别所有等量替换或证明未回退。重建后旧 expected_scope 会失效。回退前排空或保留未决事实并备份，不能依赖旧读端验证新增证据。
+4. `scope.backend` 区分 memory_queue、redis_queue、partitioned_redis、memory_outbox 和 redis_outbox。Redis 来源依次列命名空间、db 和 process_run_id，分片先列协调器再按分片和优先级列出各来源。计数与 INFO server 在同一节点事务内读取，无法读取身份也失败。分片比对前后协调器的发布代次与计数。调用方分别检查各项未决义务、保留条件和 `missing`，切勿仅复制字典或仅凭全零放行。平台另行核对运行绑定、外部数据集身份与证据连续性。
+
+#### F06 同事务提交证据
+
+`strider.pipelines.resolve_commit_evidence(pipe, receipt_store) -> bool` 用于同库、已绑定目标、原生 MySQL 事务写端预检。支持同一收据库的幂等包装。跨池需端点、库、连接用户一致且无不可核实的会话切库。重写批量 SQL 构造的目标仍可使用原收据路径，不能通过原生预检。单独写收据、其他自定义事务回调、非事务表不能据此证明业务提交。Console 固定标准表名和冻结的 resolve_pipeline_id。实际写策略按 SQL 区分 strict、ignore_duplicate、upsert（含 update）。
+
+- 写端在接单前通过 MysqlReceiptStore.ensure_schema() 独立建表。保留 strider_task_fences 和 strider_sink_receipts 的键及 fence 语义。增加 InnoDB 表 `receipt_store.commit_table`，标准名 strider_sink_commits，commit_id 为 32 位小写十六进制主键，索引 (run_id,sink_id,commit_id)，另存 request_id、target_table、fencing_token BIGINT、write_policy 和 result JSON。身份使用 utf8mb4_0900_bin。表结构升级必须在事务外完成。
+- 一次有新预留项的事务写一条记录。原连接依次锁 fence、预留收据、执行各段 DML、写证据、commit。失败共同回滚，已提交但响应丢失用原收据键重试。部分交叠只写新项，合法拆批分开留证，跨 sink 不承诺共同原子。首个新收据的自增 ID 记为 first_receipt_id，statement_sizes 依序记录驱动拆分后各物理语句的处理行数，statement_count 为其长度。commit_id 排序只用于遍历。
+- result 保存 evidence_source=sink_commit、ok=true、status=committed/partial_ignored/ignored 和 CommitResult 全部指标。receipt_reserved_count>0，duplicate_count 只计收据重复，failed_count=0，warning_count 来自实际语句。inserted_count+updated_count=committed_count，后者加 ignored_count 等于预留。affected_rows 单列，拆分无从证明时前三项明细均为 null 且 breakdown_ambiguous=true，必要总量不明则拒绝出证。原生实现采用 PyMySQL 的逐语句 OK 包，避免仅凭受影响行数推算 upsert 新增量（[MySQL 行数语义](https://dev.mysql.com/doc/refman/8.0/en/insert-on-duplicate.html)）。预检不接受 CLIENT_FOUND_ROWS。无法核实的 OK 包会导致事务回滚。
+- `MysqlReceiptStore.read_commits(run_id, sink_id)` 按精确身份有序返回展开的字典列表，核对每个 request_id、fencing_token 的预留合计和收据。旧收据无证据、行损坏、缺页不返回成功，缺表和读失败上抛。双方均为空才返回空列表。Python 入口按 500 行分段校验、返回完整列表。不会为 F11 的全量预算和续读提供保证。回切保留三表，禁止混跑和按旧收据补造成功。
+
+#### F10 任务与批次只读诊断
+
+`strider.diagnostics` 四个入口返回数据类，成功时 counts 为非负整数映射且 missing=None。缺证时 counts=None 并说明原因，缺表或列为 missing_schema，读失败为 unavailable。只借用游标执行 SELECT，不创建、认领、修复、提交或回滚调用方事务。跨入口一致性由调用方提供同一只读快照。限同库标准 MySQL 租约源、state、无自定义过滤。
+
+- `task_inventory(source)` 返回整表 total、todo、doing、done、succeeded、failed，对应 0、2、1、-1 四态。done=succeeded+failed，total=todo+doing+done。
+- `run_settlement(source, runtime_run_id)` 精确读取 strider_task_run_results 中源表与 runtime_run_id 加 :runner 的任务终态。复用准备阶段增加 InnoDB 表 strider_task_run_settlements，二进制 (source_table,claim_owner) 主键，保存 succeeded、failed，Worker 排空时核实并记录，包括真实空完成。写端 prepare_run_results() 在领取前准备两表，首次启动记录空值，真正重新领取时同步撤销原统计。缺运行行及收据为 no_run_receipts，未完成为 unsettled_run，合计冲突为 invalid_run_receipts。返回 done、succeeded、failed。
+- `dispatch_inventory(store, runtime_run_id)` 按运行、真实任务源、批代和派发身份核对派发与树。active 为 STAGED/PUBLISHING/PUBLISHED，unsettled 为 COMPLETED/FAILED 且未结清任务源，pending_nodes 单计 PENDING。用普通运行行或单批决定核对实际来源。活动项还须与源当前领取令牌匹配，合法历史终态可保留旧令牌。孤儿、身份冲突和混合范围缺证。
+- 同库、按名隔离的单批 Worker（max_batches=1 且 keep_alive=false） 暴露 batch_runs_table，默认 strider_batch_runs。InnoDB 主键 (runtime_run_id,coordinator,batch_name)，另记 source_table、origin、batch_id、batch_epoch、closed_by。开批与源重置、接管、明确未到期分别在原决定事务内记录 new、takeover、not_due，重读不重置。not_due 后三列为 NULL。关闭与同批同代各运行的 local/peer 标记同事务，未关闭保持 NULL。缺原始 new、源不一致或已有其他代次时拒绝接管。已关闭的运行拒绝重新启动。未到期不能单独证明无业务副作用。
+- `batch_settlement(coordinator, batch_id="1", batch_epoch=1)` 只认可精确批名、ID、代次的 ready 关闭记录，返回 total=done、succeeded、failed。Console 须在同一快照连接独立的运行决定，校验冻结源及派发身份，裁决 not_due。旧库先通过写端准备新表，回退保留新表，新旧写端不得混用，缺历史证明保留未决。
+
+#### F11 有界精确读取与稳定视图
+
+2026-12-27 冻结，面向 Console R11 专项准入。普通观察仍用 F05 摘要，兼容的 F06 read_commits 保持列表合同。新增 [strider.exact_view](../strider/exact_view.py#L262)，仅按需开启只读会话。复验见 [Redis 精确读取](../tests/test_console_exact_view.py)、[MySQL 一致性读取](../tests/test_exact_mysql.py)和[规模对照](../tests/test_exact_scale.py)。
+
+- `with exact_view(runtime_run_id, *, queue=None, receipt_store=None, sink_ids=(), seed_prefix=None, page_size=500, expected_seal=None) as view`。至少选一端。队列要求独占的 `<entry>:<runtime_run_id>`，支持 RedisLeaseQueue 或标准 Redis 分片，必须使用冻结配置。MySQL 要求原生 MysqlReceiptStore 与独占的 MysqlDB 池连接，显式给出有序唯一 sink 集合。禁止借用调用方当前事务。
+- `page = view.read(cursor, budget=budget)`。首个 cursor 为 None，后续严格使用上页返回的 cursor。每页给出 rows、cursor、complete、reason、response_bytes 和最终 seal。view.total 是本次冻结的行数。会话以随机 ID 及位置限定游标，单消费方顺序使用。只在同一仍打开的会话中续读。监视和事务仍有效时，超时或额度用尽返回未完成和断点，补新预算继续。若终检 EXEC 已解除监视后才超时，抛出 `InventoryUnavailable`，必须重读。关闭、断连、重启、错页、跨视图及任何校验失败须废弃全部暂存并从头重读，不能拼接另一份快照。
+- `ReadBudget(max_rows=50000, max_bytes=67108864, seconds=2.5)` 可跨多页共用。首读开始计时，限制交付行数和紧凑 UTF-8 JSON 行（含换行）字节。每页 1～5000 行且至多 4 MiB。给定额度放不下下一行时不越过该行。在取数操作之间、转换前、逐行交付及独立的本地集合核对查询之间检查时间。预算续读保留已完成的检查，不能打断在途 I/O、单条查询或已启动的有界单页转换。底层仍须配置超时。建立视图含查表及边界读取，另计入端到端测量。只在下一次读确认已消费末批并通过终检时返回空终页、complete=True 及 seal。此前各页全是暂存证据。
+- Redis 需要 6.0.9 及以上的 [WATCH 到期语义](https://redis.io/docs/latest/develop/using-commands/transactions/)。先 WATCH 全部相关槽，沿 F05 拓扑读取各物理 ready、delayed 和唯一 completed。固定分片、带、状态和 ZSET 分值/成员顺序，使用被监视的排名窗口。核实索引、路由和互斥。pending 逐条按 V2 解码并验证运行和请求 ID，返回实际正文 SHA-256，不回传敏感正文。completed 仅证当前保留 ID，历史正文不可推断。可传 `SeedPrefix(generation, dataset, count)` 核验 F04 已证投种前缀、反向映射、实际请求集合和仍存在的正文。收尾逐槽 EXEC，监视期覆盖共同读取区间，任意页间写入、同量替换、过期、淘汰或进程变化均不能拼出成功。
+- MySQL 在一个独占、显式 [REPEATABLE READ 只读事务](https://dev.mysql.com/doc/refman/8.0/en/innodb-consistent-read.html)内按 sink 依次以 commit_id 和收据 id 严格续查，核验 InnoDB、真实 DML 指标、首收据、合法拆批及每个请求/围栏的精确预留。事务后发生的写入只在新视图可见。组合读取在 Redis 监视区间中建立 SQL 快照，验证各 sink 请求集合一致、completed 包含于已提交、已提交包含于 pending 与 completed 并集。只读事实不替代 Console 的业务裁决。中间比对使用会话私有的临时磁盘索引，退出释放，不新增持久表、队列键或写端。
+- 终页封存绑定来源、运行、范围、各段行数和全部规范明细的顺序摘要。传入事先库外冻结的 expected_seal 时要求完全一致。任何缺口抛 InventoryUnavailable，禁止补零。完整性限本次可验证的物理视图，不能证明在读前被同时删除的全部历史。无领取历史的空库或仅有待领取请求可报告当前集合，缺失淘汰基线仍原样标为未知。历史准入仍须外部冻结身份、代次、数据集连续性及所需证据。库外对照、目标表和业务预期、归档与最终放行由 Console 负责。
+
+专项读取示例中，调用方按页暂存，退出上下文成功且已取得终页证明后才采纳。不要让事务或 WATCH 跨长期等待。单次会话需要每个被观察的物理队列及协调器各一条连接，另留库存查询连接。关闭上下文释放资源，部署或回退前关掉在途会话，无持久化迁移。
+
+```python
+from strider.exact_view import ReadBudget, exact_view
+
+cursor, budget = None, ReadBudget()
+with exact_view(run_id, queue=queue, receipt_store=store, sink_ids=("default:sink",)) as view:
+    while True:
+        page = view.read(cursor, budget=budget)
+        if page.complete:
+            seal = page.seal
+            break
+        for row in page.rows:
+            stage(row)  # 调用方的临时接收端
+        cursor = page.cursor
+        if page.reason:
+            budget = ReadBudget()
+# 至此再核对外部身份、历史连续性和业务规则。异常时丢弃暂存。
+```
+
+每行有 `kind` 和 `request_id`。ready、delayed 另给 namespace、score、generation、payload_sha256 以及分片发布 epoch。completed 给 namespace、score。seed 给 position、identity 和 payload_sha256。commit 给 F06 展平后的实际指标与标识，receipt 给 run_id、sink_id、receipt_id、fencing_token 和 item_key。用 `view.ranges` 读取各段范围与数量，`view.tombstone_evictions` 为 None 表示未知或不适用。响应字节限于行内容，传输协议开销、数据库内部扫描量与会话建连另计。seal 只在相同来源、相同顺序、相同数据下可比，和页大小无关。
 
 ### 9.2 HTTP 控制面接口
 

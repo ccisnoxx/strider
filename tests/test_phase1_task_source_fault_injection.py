@@ -1498,6 +1498,7 @@ def test_review_p1_window_c_unsettled_tail_recovery_and_list_pending_nodes_filte
         request_events=(
             {
                 "request_id": "req_tail_real",
+                "root_identity": "tail-origin",
                 "payload_json": "{}",
                 "priority": 0,
                 "explicit_id": False,
@@ -1527,6 +1528,9 @@ def test_review_p1_window_c_unsettled_tail_recovery_and_list_pending_nodes_filte
         run_id="run_tail_real",
     )
 
+    queue = runner.context.queue
+    assert queue.enqueue("req_tail_real", "{}", _root_identity="tail-origin")
+    assert queue.ack("req_tail_real", queue.claim("w")[0].lease_token)
     # First finish_node raises inside ack_task -> TaskSource still state=2, dispatch stays unsettled
     with pytest.raises(RuntimeError, match="Simulated DB disconnect"):
         runner._on_request_finished("req_tail_real", "succeeded")
@@ -1658,40 +1662,12 @@ def test_review_p1_p2_exception_request_context_scoped_explicit_and_bounded_keys
     # P2-6: Explicit request_id already SUCCEEDED in Queue V2 during lease takeover
     # (superseded_prior=True) converges cleanly instead of falsely raising duplicate conflict!
     q = InMemoryLeaseQueue()
-    q.enqueue("explicit_shared_1", '{"url":"https://example.com/ok"}')
-    leased = q.claim("w1", lease_seconds=10.0, count=1)[0]
-    q.ack(leased.request_id, leased.lease_token)
-
     src_takeover = InMemoryTaskSource(
         [{"id": "tk_1", "url": "https://example.com/ok"}],
         lease_seconds=0.1,
     )
     dstore_tk = InMemoryTaskDispatchStore()
     c_first = src_takeover.claim_tasks(limit=1)
-    # Seed prior dispatch D1 for the same task so D2 gets superseded_prior=True
-    d1_tk = TaskDispatchRecord(
-        dispatch_id="dsp_tk_1",
-        run_id="run_tk_p2_6",
-        batch_id="",
-        task_id=c_first[0].task_id,
-        task_stable_key=c_first[0].stable_key,
-        claim_token=c_first[0].lease_token,
-        status=TaskDispatchStatus.STAGED,
-        request_events=(
-            {
-                "request_id": "explicit_shared_1",
-                "payload_json": "{}",
-                "priority": 0,
-                "explicit_id": True,
-            },
-        ),
-        item_events=(),
-    )
-    assert dstore_tk.stage_dispatch(d1_tk)[0] == "staged"
-    # Expire attempt 1 so attempt 2 takes over
-    time.sleep(0.15)
-    assert src_takeover.reap_expired_tasks() == (1, 0)
-
     class ExplicitTakeoverParser(BaseParser):
         def start_requests(self, task):
             yield Request(task["url"], request_id="explicit_shared_1")
@@ -1710,5 +1686,11 @@ def test_review_p1_p2_exception_request_context_scoped_explicit_and_bounded_keys
         check_task_interval=0.01,
         run_id="run_tk_p2_6",
     )
+    # Complete the actual first publication but lose its tree notification.
+    runner_tk._dispatch_task_record(c_first[0])
+    leased = q.claim("w1", lease_seconds=10.0, count=1)[0]
+    assert q.ack(leased.request_id, leased.lease_token)
+    time.sleep(0.15)
+    assert src_takeover.reap_expired_tasks() == (1, 0)
     runner_tk.run_blocking()
     assert src_takeover.get_state("tk_1") == 1

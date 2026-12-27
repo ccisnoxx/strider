@@ -21,6 +21,9 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          # The prior6 fixture archives 7bd66bc for old-writer and recovery tests.
+          fetch-depth: 0
 
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v7
@@ -75,6 +78,10 @@ jobs:
             --cov=strider.core \
             --cov=strider.queue \
             --cov=strider.control \
+            --cov=strider.pipelines.delivery \
+            --cov=strider.pipelines.delivery_plan \
+            --cov=strider.pipelines.identity \
+            --cov=strider.pipelines.progress \
             --cov=strider.pipelines.receipt \
             --cov=strider.pipelines.sink_router \
             --cov=strider.dedup.redis_item_dedup \
@@ -129,7 +136,10 @@ jobs:
           pytest tests/test_mysql8_integration.py tests/review3_cutover.py tests/review4_cutover.py \
             tests/test_review4_settlement.py tests/test_review4_intent*.py \
             tests/test_review4_sink.py tests/test_review4_layout.py \
-            tests/review5_cutover.py tests/test_review5_dispatch.py tests/test_review5_sink.py -v
+            tests/review5_cutover.py tests/test_review5_dispatch.py tests/test_review5_sink.py \
+            tests/review6_cutover.py tests/test_review6_*.py tests/test_review7_*.py tests/contracts/ -v
+          pytest tests/test_console_mysql_evidence.py tests/test_console_task_diagnostics.py \
+            tests/test_exact_mysql.py -v
 
   lint-and-wheel-clean-install:
     runs-on: ubuntu-latest
@@ -149,13 +159,15 @@ jobs:
           ruff check --select E9,F63,F7,F82,F401,F841 \
             strider/__init__.py \
             strider/commands \
+            strider/core/delivery*.py \
+            strider/core/event_identity.py \
+            strider/core/event_run_index.py \
             strider/core/events.py \
             strider/core/lease_processor.py \
-            strider/core/runtime.py \
+            strider/core/runtime*.py \
             strider/core/schema_limits.py \
             strider/core/serialization.py \
-            strider/core/task_dispatch.py \
-            strider/core/task_runtime.py \
+            strider/core/task_*.py \
             strider/core/legacy_adapter.py \
             strider/core/exceptions.py \
             strider/core/base_parser.py \
@@ -169,6 +181,9 @@ jobs:
             strider/queue \
             strider/control \
             strider/legacy \
+            strider/pipelines/identity.py \
+            strider/pipelines/delivery*.py \
+            strider/pipelines/progress.py \
             strider/pipelines/receipt.py \
             strider/pipelines/mysql_pipeline.py \
             strider/pipelines/sink_router.py \
@@ -209,9 +224,13 @@ jobs:
             tests/test_review2_v2_p2_p3_fixes.py \
             tests/test_review4_*.py \
             tests/test_review5_*.py tests/review5_cutover.py \
+            tests/contracts \
+            tests/test_review6_*.py tests/test_review7_*.py tests/review6_cutover.py \
             tests/test_review3_*.py \
             tests/review3_cutover.py tests/review4_cutover.py \
-            scripts/benchmark_phase4.py
+            scripts/benchmark_phase4.py \
+            scripts/benchmark_review6.py \
+            scripts/benchmark_review7.py
 
       - name: Build wheel and sdist and verify clean-install in isolated venvs
         run: |
@@ -221,13 +240,27 @@ jobs:
           /tmp/strider_clean_venv/bin/pip install dist/strider-*.whl
           (cd /tmp && /tmp/strider_clean_venv/bin/strider | grep -q "Version:")
           (cd /tmp && /tmp/strider_clean_venv/bin/python -I -c "
-          import importlib, pathlib, strider
+          import importlib, os, pathlib, strider
           from strider import AirSpider, Spider, TaskSpider, BatchSpider, PartitionedQueueBackend, MigrationError, RunParser, WorkerParser, TaskSource, BatchCoordinator
           from strider.legacy import Scheduler
+          from strider.core import runtime, runtime_context, task_runtime, task_source
+          from strider.core import lease_processor, delivery, delivery_snapshot
+          from strider.pipelines import sink_router, identity
+          from strider.queue.base import TaskResult
+          assert runtime.RuntimeContext is runtime_context.RuntimeContext
+          assert strider.TaskSource is task_runtime.TaskSource is task_source.TaskSource
+          assert lease_processor.TaskResultManager is delivery.TaskResultManager
+          assert TaskResult is delivery_snapshot.TaskResult
+          assert sink_router.resolve_pipeline_id is identity.resolve_pipeline_id
           pkg_dir = pathlib.Path(strider.__file__).resolve().parent
           assert 'site-packages' in str(pkg_dir), f'Imported non-installed package: {pkg_dir}'
-          lua_files = sorted(p.name for p in (pkg_dir / 'queue' / 'lua').glob('*.lua'))
-          assert len(lua_files) == 11, f'Expected 11 Lua scripts, got {lua_files}'
+          src_lua = pathlib.Path(os.environ['GITHUB_WORKSPACE']) / 'strider' / 'queue' / 'lua'
+          pkg_lua = pkg_dir / 'queue' / 'lua'
+          lua_files = sorted(p.name for p in pkg_lua.glob('*.lua'))
+          expected = sorted(p.name for p in src_lua.glob('*.lua'))
+          assert len(expected) == 15 and lua_files == expected, f'Lua inventory: {expected=}, {lua_files=}'
+          for name in lua_files:
+              assert (pkg_lua / name).read_bytes() == (src_lua / name).read_bytes(), f'Lua content differs: {name}'
           js_files = sorted(p.name for p in (pkg_dir / 'utils' / 'js').glob('*'))
           assert len(js_files) == 2, f'Expected 2 JS files, got {js_files}'
           assert (pkg_dir / 'templates' / 'air_spider_template.tmpl').is_file()
@@ -250,10 +283,25 @@ jobs:
           /tmp/strider_sdist_venv/bin/pip install --no-build-isolation dist/strider-*.tar.gz
           (cd /tmp && /tmp/strider_sdist_venv/bin/strider | grep -q "Version:")
           (cd /tmp && /tmp/strider_sdist_venv/bin/python -I -c "
-          import pathlib, strider
+          import os, pathlib, strider
+          from strider.core import runtime, runtime_context, task_runtime, task_source
+          from strider.core import lease_processor, delivery, delivery_snapshot
+          from strider.pipelines import sink_router, identity
+          from strider.queue.base import TaskResult
+          assert runtime.RuntimeContext is runtime_context.RuntimeContext
+          assert strider.TaskSource is task_runtime.TaskSource is task_source.TaskSource
+          assert lease_processor.TaskResultManager is delivery.TaskResultManager
+          assert TaskResult is delivery_snapshot.TaskResult
+          assert sink_router.resolve_pipeline_id is identity.resolve_pipeline_id
           pkg_dir = pathlib.Path(strider.__file__).resolve().parent
           assert 'site-packages' in str(pkg_dir), f'Imported non-installed package: {pkg_dir}'
-          assert len(list((pkg_dir / 'queue' / 'lua').glob('*.lua'))) == 11
+          src_lua = pathlib.Path(os.environ['GITHUB_WORKSPACE']) / 'strider' / 'queue' / 'lua'
+          pkg_lua = pkg_dir / 'queue' / 'lua'
+          lua_files = sorted(p.name for p in pkg_lua.glob('*.lua'))
+          expected = sorted(p.name for p in src_lua.glob('*.lua'))
+          assert len(expected) == 15 and lua_files == expected, f'Lua inventory: {expected=}, {lua_files=}'
+          for name in lua_files:
+              assert (pkg_lua / name).read_bytes() == (src_lua / name).read_bytes(), f'Lua content differs: {name}'
           assert (pkg_dir / 'templates' / 'project_template' / 'setting.py').is_file()
           print('CLEAN_SDIST_INSTALL_OK', pkg_dir)
           ")
@@ -357,4 +405,8 @@ jobs:
           export STRIDER_REDIS_CLUSTER_URL="redis://127.0.0.1:7001"
           pytest tests/test_phase4_distributed_and_governance_fault_injection.py -k fi25 -v
           pytest tests/review3_cutover.py::test_redis_cold_cutover_and_rollback \
-            tests/review5_cutover.py::test_drain_administrative_resolution_before_rollback -v
+            tests/review5_cutover.py::test_drain_administrative_resolution_before_rollback \
+            tests/review6_cutover.py tests/test_review7_progress.py \
+            tests/test_review7_events.py tests/test_review7_selection.py tests/test_review7_lease.py -v
+          pytest tests/test_diagnostics_inventory.py \
+            tests/test_console_exact_view.py::test_physical_coverage -v

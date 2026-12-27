@@ -25,6 +25,8 @@ end
 
 local t = redis.call("TIME")
 local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
+if lease_obj.cooperation and (lease_obj.lease_expires_at <= now
+    or (tonumber(redis.call('ZSCORE', processing_key, request_id)) or 0) <= now) then return 0 end
 local new_expires_at = now + lease_seconds
 lease_obj.lease_expires_at = new_expires_at
 

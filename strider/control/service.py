@@ -2,18 +2,25 @@
 """RunService: control-plane facade used by Flask/HTTP APIs (never runs spiders in-process)."""
 
 from collections.abc import Mapping
+import re
 from typing import Any, Dict, Iterable, List, Optional, Set
 import uuid
 
-from strider.control.models import RunCommand, RunRecord, RunStatus
+from redis.exceptions import RedisError
+
+from strider.control.models import RunCommand, RunCreationResult, RunRecord, RunStatus
+from strider.control.recovery import CooperationPlan, RecoveryPlan, RecoveryRejectedError
 from strider.control.store import (
     QuotaExceededError,  # noqa: F401
     RedisCommandQueue,
     RedisRunStore,
     RunAlreadyExistsError,  # noqa: F401
     RunCommandQueue,
+    RunCreationUnconfirmedError,
+    RunIdentityConflictError,  # noqa: F401
     RunStore,
 )
+from strider.core.schema_limits import MAX_RUN_ID_LENGTH, validate_bounded_identifier
 from strider.core.serialization import ensure_json_safe
 from strider.utils.redact import redact_exception
 
@@ -42,11 +49,13 @@ class RunService:
         )
         self.command_max_attempts = max(1, int(command_max_attempts))
 
-    def create_run(
+    def _start_inputs(
         self,
+        run_id: str,
         spider_name: str,
-        parameters: Optional[Dict[str, Any]] = None,
-    ) -> RunRecord:
+        parameters: Optional[Dict[str, Any]],
+        request_digest: Optional[str] = None,
+    ) -> tuple[RunRecord, RunCommand]:
         if not isinstance(spider_name, str) or not spider_name.strip():
             raise ValueError("spider_name must be a non-empty string")
         spider_name = spider_name.strip()
@@ -63,13 +72,14 @@ class RunService:
 
         safe_params = ensure_json_safe(raw_params, path="parameters")
 
-        # Full 128-bit UUID avoids birthday collisions; store enforces SET NX + atomic quota
         record = RunRecord(
-            run_id=f"run_{uuid.uuid4().hex}",
+            run_id=run_id,
             spider_name=spider_name,
             status=RunStatus.QUEUED,
             parameters=safe_params,
-            created_at=self.store.server_time(),
+            request_digest=request_digest,
+            # 幂等入口由原子脚本取 Redis TIME 并返回实际持久化的记录。
+            created_at=self.store.server_time() if request_digest is None else 0.0,
         )
         start_cmd = RunCommand(
             run_id=record.run_id,
@@ -78,8 +88,9 @@ class RunService:
             max_attempts=self.command_max_attempts,
         )
 
-        # Single-slot atomic Lua fast path when RunStore and CommandQueue share the same
-        # Redis client & namespace hash tag (zero crash window between record and start command).
+        return record, start_cmd
+
+    def _atomic_backend(self) -> Optional[tuple[RedisRunStore, RedisCommandQueue]]:
         if (
             isinstance(self.store, RedisRunStore)
             and isinstance(self.command_queue, RedisCommandQueue)
@@ -88,11 +99,61 @@ class RunService:
             and type(self.command_queue).publish is RedisCommandQueue.publish
             and "publish" not in self.command_queue.__dict__
         ):
-            self.store.create_run_and_publish_start(
-                record,
-                start_cmd,
-                self.command_queue,
-                max_active_runs=self.max_active_runs,
+            return self.store, self.command_queue
+        return None
+
+    def create_run_once(
+        self,
+        run_id: str,
+        spider_name: str,
+        parameters: Dict[str, Any],
+        request_digest: str,
+        recovery_plan: Optional[RecoveryPlan] = None,
+        previous_control_run_id: Optional[str] = None,
+        cooperation: Optional[CooperationPlan] = None,
+    ) -> RunCreationResult:
+        """按冻结身份创建运行。恢复偏移与运行 ID 由存储按前序原子确定。"""
+        if (recovery_plan is not None or previous_control_run_id is not None) and not isinstance(
+            recovery_plan, RecoveryPlan
+        ):
+            raise RecoveryRejectedError("指定前序时须提供有效恢复计划")
+        if cooperation is not None and (not isinstance(cooperation, CooperationPlan) or recovery_plan is not None):
+            raise ValueError("协作计划无效或与恢复计划冲突")
+        validate_bounded_identifier(run_id, "run_id", MAX_RUN_ID_LENGTH)
+        validate_bounded_identifier(request_digest, "request_digest", 64)
+        if run_id.strip() != run_id or request_digest.strip() != request_digest:
+            raise ValueError("run_id 和 request_digest 不能包含首尾空白")
+        if re.search(r"_e[0-9]+$", run_id):
+            raise ValueError("run_id 不能使用接管命令的代次后缀")
+        if parameters is None:
+            raise ValueError("parameters must be a JSON object")
+        backend = self._atomic_backend()
+        if backend is None:
+            raise ValueError("幂等创建需要同客户端、同命名空间的原生 Redis 存储和命令队列")
+        store, queue = backend
+        record, start_cmd = self._start_inputs(run_id, spider_name, parameters, request_digest)
+        try:
+            result = store.create_run_and_publish_start(
+                record, start_cmd, queue, max_active_runs=self.max_active_runs,
+                recovery_plan=recovery_plan, previous_control_run_id=previous_control_run_id, cooperation=cooperation,
+            )
+        except (RedisError, ConnectionError, TimeoutError) as exc:
+            raise RunCreationUnconfirmedError("创建结果未知，请按原控制 ID 查证") from exc
+        if result is None:
+            raise RunCreationUnconfirmedError("存储未确认幂等创建结果")
+        return result
+
+    def create_run(
+        self,
+        spider_name: str,
+        parameters: Optional[Dict[str, Any]] = None,
+    ) -> RunRecord:
+        record, start_cmd = self._start_inputs(f"run_{uuid.uuid4().hex}", spider_name, parameters)
+        backend = self._atomic_backend()
+        if backend is not None:
+            store, queue = backend
+            store.create_run_and_publish_start(
+                record, start_cmd, queue, max_active_runs=self.max_active_runs
             )
             return record
 
@@ -136,9 +197,12 @@ class RunService:
     def stop_run(self, run_id: str) -> Optional[RunRecord]:
         previous_status: List[Optional[RunStatus]] = [None]
 
-        def _mark_stopping(rec: RunRecord) -> None:
+        def _mark_stopping(rec: RunRecord) -> bool:
+            if rec.exit_proof is not None:
+                return False
             previous_status[0] = rec.status
             rec.status = RunStatus.STOPPING
+            return True
 
         # Only transition from QUEUED/RUNNING -> STOPPING; repeated stop_run() on an
         # already-STOPPING run returns immediately without publishing duplicate stop commands.
@@ -164,8 +228,11 @@ class RunService:
             # Compensate so a stop publish failure never wedges an unstarted/running run in STOPPING
             prev = previous_status[0]
             if prev in (RunStatus.QUEUED, RunStatus.RUNNING):
-                def _restore_prev(rec: RunRecord) -> None:
+                def _restore_prev(rec: RunRecord) -> bool:
+                    if rec.exit_proof is not None:
+                        return False
                     rec.status = prev
+                    return True
 
                 try:
                     self.store.transition(

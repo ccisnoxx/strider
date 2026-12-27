@@ -5,21 +5,31 @@ from abc import ABC, abstractmethod
 from collections import OrderedDict
 from dataclasses import dataclass, field, replace
 from enum import Enum
+import json
 import math
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 import uuid
+from weakref import WeakValueDictionary
 
+from strider.core.exceptions import TaskResultConflictError
+from strider.core.delivery_snapshot import TaskResult as TaskResult
 from strider.core.schema_limits import MAX_REQUEST_ID_LENGTH
 from strider.core.serialization import (
     DeserializationError,
     ParserRegistry,
     deserialize_request_v2,
+    resolve_request_id,
     serialize_request_v2,
 )
+from strider.queue.root_ack import RootAckChanged, inherited_child_identity
 from strider.utils.log import log
 from strider.utils.redact import QueueFieldEncryptor, redact_exception, redact_text
+
+
+class _AdmissionVersion:
+    """仅被正在发布的调用持有。核销时移除对应请求的版本，其他请求不受影响。"""
 
 
 class QueueError(RuntimeError):
@@ -110,72 +120,6 @@ class QueueGovernanceConfig:
     staged_publish_ttl_seconds: float = 300.0
 
 
-@dataclass(frozen=True)
-class TaskResult:
-    """Immutable persisted parse output snapshot shared across all downstream sinks."""
-
-    result_id: str
-    request_id: str
-    payload_digest: str
-    children: Tuple[Dict[str, Any], ...] = ()
-    item_events: Tuple[Dict[str, Any], ...] = ()
-    replayable: bool = True
-    pipeline_config_version: str = ""
-    children_digest: str = ""
-    children_replayable: bool = False
-    post_commit_events: Tuple[Dict[str, Any], ...] = ()
-    digest_version: int = 2
-    raw_item_digest: str = ""
-    item_dedup_decisions: str = ""
-    sink_batch_size: int = 0
-
-    def to_dict(self) -> Dict[str, Any]:
-        return {
-            "result_id": self.result_id,
-            "request_id": self.request_id,
-            "payload_digest": self.payload_digest,
-            "children": list(self.children),
-            "item_events": list(self.item_events),
-            "replayable": self.replayable,
-            "pipeline_config_version": self.pipeline_config_version,
-            "children_digest": self.children_digest,
-            "children_replayable": bool(self.children_replayable),
-            "post_commit_events": list(self.post_commit_events),
-            "digest_version": int(self.digest_version),
-            "raw_item_digest": self.raw_item_digest,
-            "item_dedup_decisions": self.item_dedup_decisions,
-            "sink_batch_size": int(self.sink_batch_size),
-        }
-
-    @classmethod
-    def from_dict(cls, data: Dict[str, Any]) -> "TaskResult":
-        children = tuple(data.get("children") or ())
-        replayable = bool(data.get("replayable", False))
-        raw_children_replayable = data.get("children_replayable")
-        if raw_children_replayable is None:
-            children_replayable = bool(replayable or children)
-        else:
-            children_replayable = bool(raw_children_replayable)
-        raw_dv = data.get("digest_version")
-        digest_version = int(raw_dv) if raw_dv is not None else 1
-        return cls(
-            result_id=str(data["result_id"]),
-            request_id=str(data["request_id"]),
-            payload_digest=str(data["payload_digest"]),
-            children=children,
-            item_events=tuple(data.get("item_events") or ()),
-            replayable=replayable,
-            pipeline_config_version=str(data.get("pipeline_config_version") or ""),
-            children_digest=str(data.get("children_digest") or ""),
-            children_replayable=children_replayable,
-            post_commit_events=tuple(data.get("post_commit_events") or ()),
-            digest_version=digest_version,
-            raw_item_digest=str(data.get("raw_item_digest") or ""),
-            item_dedup_decisions=str(data.get("item_dedup_decisions") or ""),
-            sink_batch_size=int(data.get("sink_batch_size") or 0),
-        )
-
-
 class QueueState(str, Enum):
     READY = "ready"
     DELAYED = "delayed"
@@ -183,6 +127,16 @@ class QueueState(str, Enum):
     SUCCEEDED = "succeeded"
     DEAD = "dead"
     UNCERTAIN = "uncertain"
+
+
+@dataclass
+class QueueRunOutcomes:
+    """One current conclusion per admission, independent of inventory and reader ACKs."""
+
+    states: Dict[Tuple[str, str], QueueState] = field(default_factory=dict)
+    incomplete: bool = False
+    # 仅用于证据不完整、仍需保留物理库存下限时的去重。
+    uncertain_dead: Set[Tuple[str, str]] = field(default_factory=set)
 
 
 @dataclass(frozen=True)
@@ -199,6 +153,8 @@ class QueueDeliveryReceipt:
     failed_at: float
     tree_pending: bool = field(default=True, compare=False)
     coordinator_pending: bool = field(default=False, compare=False)
+    generation: str = ""
+    root_identity: str = ""
 
 
 @dataclass
@@ -213,6 +169,18 @@ class Lease:
     payload: str
     fencing_token: int = 0
     is_stale: bool = False
+    generation: str = ""
+    # 领取时的提示随 replace 和字典往返保留。旧字典缺省时，仍须由队列核实同代进度。
+    result_expected: bool = field(default=False, kw_only=True, repr=False, compare=False)
+
+
+@dataclass(frozen=True)
+class TaskRecovery:
+    """同一租约的结果与进度。旧格式需由消费方再核实不可逆输出。"""
+
+    raw: Optional[str]
+    progress: Dict[str, List[str]]
+    legacy_children: bool = False
 
 
 @dataclass
@@ -590,6 +558,13 @@ class QueueBackend(ABC):
     def release_acknowledged_epoch(self, request_id: str, publish_epoch: int) -> bool:
         return False
 
+    def read_task_recovery(
+        self, lease: Lease, *, read_result: bool = True,
+    ) -> Optional[TaskRecovery]:
+        """内置队列核实同代快照及进度，失租返回 None。旧后端保留原读取顺序。"""
+        raw = self.get_task_result(lease.request_id) if read_result else None
+        return TaskRecovery(raw, self.get_task_progress(lease.request_id))
+
     def get_task_progress(self, request_id: str) -> Dict[str, List[str]]:
         """Return persisted per-task commit progress (`children` and `pipelines`)."""
         self._require_capability_or_degraded("durable_progress", "get_task_progress")
@@ -759,11 +734,7 @@ class QueueBackend(ABC):
         delay_seconds: float = 0.0,
         max_retries: int = 3,
     ) -> Tuple[str, int]:
-        child_id = (
-            child_request_id
-            or getattr(child_request, "request_id", None)
-            or f"req_{uuid.uuid4().hex}"
-        )
+        child_id = resolve_request_id(child_request, child_request_id)
         if getattr(child_request, "request_id", None) != child_id:
             try:
                 child_request.request_id = child_id
@@ -858,7 +829,7 @@ class QueueBackend(ABC):
         log_duplicate: bool = True,
     ) -> Tuple[str, bool]:
         """Serialize and enqueue `request`, returning `(request_id, inserted)`."""
-        req_id = request_id or getattr(request, "request_id", None) or f"req_{uuid.uuid4().hex}"
+        req_id = resolve_request_id(request, request_id)
         if getattr(request, "request_id", None) != req_id:
             try:
                 request.request_id = req_id
@@ -1111,7 +1082,7 @@ class InMemoryLeaseQueue(QueueBackend):
         self._clock = clock
         self.governance = governance or QueueGovernanceConfig()
         self.field_encryptor = field_encryptor
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._ready: Dict[str, int] = {}
         self._delayed: Dict[str, float] = {}
         self._processing: Dict[str, float] = {}
@@ -1120,6 +1091,8 @@ class InMemoryLeaseQueue(QueueBackend):
         self._meta: Dict[str, Dict] = {}
         self._dead: Dict[str, float] = {}
         self._delivery_receipts: Dict[str, QueueDeliveryReceipt] = {}
+        self._prior_failures: Dict[Tuple[str, str], QueueDeliveryReceipt] = {}
+        self._run_results: Dict[str, QueueRunOutcomes] = {}
         self._acknowledged_epochs: OrderedDict[str, int] = OrderedDict()
         self._uncertain: Dict[str, UncertaintyRecord] = {}
         self._staged: Dict[str, Dict[str, Any]] = {}
@@ -1127,8 +1100,23 @@ class InMemoryLeaseQueue(QueueBackend):
         self._progress_sinks: Dict[str, Set[str]] = {}
         self._progress_result: Dict[str, str] = {}
         self._completed: OrderedDict[str, float] = OrderedDict()
+        self._completed_roots: Dict[str, str] = {}
+        self._pending_root_acks: Dict[str, str] = {}
+        self._ack_versions: WeakValueDictionary[str, _AdmissionVersion] = WeakValueDictionary()
         self._completed_tombstone_evictions: int = 0
         self._fence_seq: int = 0
+
+    def _begin_generation_locked(self, request_id: str) -> str:
+        # Preserve outstanding evidence without exposing it to the next admission.
+        old = self._delivery_receipts.pop(request_id, None)
+        if old is not None:
+            if old.tree_pending and old.root_identity:
+                self._ack_versions.pop(request_id, None)
+            key = ("task:" + old.root_identity if old.tree_pending and old.root_identity
+                   else "lease:" + old.lease_token)
+            self._prior_failures[request_id, key] = old
+        self._clear_progress_locked(request_id)
+        return uuid.uuid4().hex
 
     def _clear_progress_locked(self, request_id: str) -> None:
         self._progress_children.pop(request_id, None)
@@ -1140,11 +1128,22 @@ class InMemoryLeaseQueue(QueueBackend):
         with self._lock:
             return self._delivery_receipts.get(request_id)
 
+    def get_archived_failure(self, request_id: str, identity: str) -> Optional[QueueDeliveryReceipt]:
+        with self._lock:
+            return self._prior_failures.get((request_id, "task:" + identity))
+
     def release_delivery_receipt(self, request_id: str, receipt: QueueDeliveryReceipt) -> bool:
         with self._lock:
             current = self._delivery_receipts.get(request_id)
             if current != receipt:
-                return False
+                key = (request_id, "task:" + receipt.root_identity)
+                if not receipt.root_identity or self._prior_failures.get(key) != receipt:
+                    return False
+                self._prior_failures.pop(key)
+                self._ack_versions.pop(request_id, None)
+                return True
+            if current.tree_pending and current.root_identity:
+                self._ack_versions.pop(request_id, None)
             if current.coordinator_pending:
                 self._delivery_receipts[request_id] = replace(current, tree_pending=False)
             else:
@@ -1182,12 +1181,42 @@ class InMemoryLeaseQueue(QueueBackend):
             self._acknowledged_epochs.pop(request_id)
             return True
 
+    def _record_outcome_locked(self, rid: str, state: QueueState) -> None:
+        try:
+            raw = json.loads(self._payload.get(rid, ""))
+        except (ValueError, TypeError, RecursionError):
+            raw = None
+        run = raw.get("run_id") if isinstance(raw, dict) else None
+        generation = self._meta.get(rid, {}).get("generation")
+        if not isinstance(run, str) or not run or not generation:
+            if state != QueueState.SUCCEEDED:
+                self._run_results.setdefault("", QueueRunOutcomes()).incomplete = True
+            return
+        outcomes = self._run_results.setdefault(run, QueueRunOutcomes())
+        # 回放失败只更新物理死信，不能证明上一次写入未生效。
+        key = (rid, generation)
+        if state != QueueState.DEAD or outcomes.states.get(key) != QueueState.UNCERTAIN:
+            outcomes.states[key] = state
+
+    def get_run_outcomes(self, run_id: str) -> QueueRunOutcomes:
+        with self._lock:
+            rows = self._run_results.get(run_id, QueueRunOutcomes())
+            result = QueueRunOutcomes(dict(rows.states), "" in self._run_results)
+            for rid in self._dead:
+                key = (rid, self._meta.get(rid, {}).get("generation", ""))
+                if rows.states.get(key) == QueueState.UNCERTAIN:
+                    result.uncertain_dead.add(key)
+            return result
+
     def _record_failure_locked(
         self, request_id: str, state: QueueState, lease_token: str, failed_at: float
     ) -> None:
         epoch = int(self._meta.get(request_id, {}).get("publish_epoch", 0))
+        self._record_outcome_locked(request_id, state)
         self._delivery_receipts[request_id] = QueueDeliveryReceipt(
-            state, epoch, lease_token, failed_at, coordinator_pending=epoch > 0
+            state, epoch, lease_token, failed_at, coordinator_pending=epoch > 0,
+            generation=str(self._meta.get(request_id, {}).get("generation") or ""),
+            root_identity=str(self._meta.get(request_id, {}).get("root_identity") or ""),
         )
 
     def _is_completed_locked(self, request_id: str, now: float) -> bool:
@@ -1199,6 +1228,7 @@ class InMemoryLeaseQueue(QueueBackend):
             return False
         if (now - completed_at) >= ttl:
             self._completed.pop(request_id, None)
+            self._completed_roots.pop(request_id, None)
             return False
         return True
 
@@ -1215,6 +1245,15 @@ class InMemoryLeaseQueue(QueueBackend):
         with self._lock:
             return request_id in self._payload
 
+    def _expire_dead_locked(self, request_id: str) -> None:
+        # 回放已暂存时，进度仍属于正在接管的请求；只有显式删除才能撤销。
+        if request_id in self._staged:
+            return
+        self._dead.pop(request_id, None)
+        self._payload.pop(request_id, None)
+        self._meta.pop(request_id, None)
+        self._clear_progress_locked(request_id)
+
     def has_dead_letter(self, request_id: str) -> bool:
         self._validate_identifier(request_id, "request_id")
         now = self._clock()
@@ -1224,10 +1263,7 @@ class InMemoryLeaseQueue(QueueBackend):
                 return False
             ttl = self.governance.dead_letter_ttl_seconds
             if ttl is not None and ttl > 0 and (now - failed_at) >= ttl:
-                self._dead.pop(request_id, None)
-                self._payload.pop(request_id, None)
-                self._meta.pop(request_id, None)
-                self._clear_progress_locked(request_id)
+                self._expire_dead_locked(request_id)
                 return False
             return True
 
@@ -1235,19 +1271,24 @@ class InMemoryLeaseQueue(QueueBackend):
         ttl = self.governance.completed_tombstone_ttl_seconds
         if ttl is None or ttl <= 0:
             return
+        root = self._meta.get(request_id, {}).get("root_identity")
+        if root:
+            self._completed_roots[request_id] = root
         self._completed[request_id] = now
         self._completed.move_to_end(request_id)
         cutoff = now - ttl
         while self._completed:
             oldest_id, oldest_ts = next(iter(self._completed.items()))
             if oldest_ts <= cutoff:
-                self._completed.popitem(last=False)
+                evicted, _ = self._completed.popitem(last=False)
+                self._completed_roots.pop(evicted, None)
             else:
                 break
         max_ts = self.governance.max_completed_tombstones
         if max_ts and max_ts > 0:
             while len(self._completed) > max_ts:
-                self._completed.popitem(last=False)
+                evicted, _ = self._completed.popitem(last=False)
+                self._completed_roots.pop(evicted, None)
                 self._completed_tombstone_evictions += 1
 
     def is_completed(self, request_id: str) -> bool:
@@ -1272,15 +1313,36 @@ class InMemoryLeaseQueue(QueueBackend):
             if failed_at is not None:
                 ttl = self.governance.dead_letter_ttl_seconds
                 if ttl is not None and ttl > 0 and (now - failed_at) >= ttl:
-                    self._dead.pop(request_id, None)
-                    self._payload.pop(request_id, None)
-                    self._meta.pop(request_id, None)
-                    self._clear_progress_locked(request_id)
+                    self._expire_dead_locked(request_id)
                 else:
                     return QueueState.DEAD
             if self._is_completed_locked(request_id, now):
                 return QueueState.SUCCEEDED
             return None
+
+    def iter_pending_root_ack_ids(self) -> Iterable[str]:
+        with self._lock:
+            return tuple(self._pending_root_acks)
+
+    def release_root_ack(self, request_id: str, identity: str) -> None:
+        with self._lock:
+            if self._pending_root_acks.get(request_id) == identity:
+                self._pending_root_acks.pop(request_id)
+                self._ack_versions.pop(request_id, None)
+
+    def root_ack_version(self, request_id: str, priority: int = 300) -> _AdmissionVersion:
+        with self._lock:
+            return self._ack_versions.setdefault(request_id, _AdmissionVersion())
+
+    def inspect_task_root(self, request_id: str) -> Tuple[Optional[QueueState], str]:
+        """Return state and admission proof from one snapshot, including the ACK window."""
+        with self._lock:
+            if request_id in self._pending_root_acks:
+                return QueueState.SUCCEEDED, self._pending_root_acks[request_id]
+            state = self.get_request_state(request_id)
+            if state == QueueState.SUCCEEDED:
+                return state, self._completed_roots.get(request_id, "")
+            return state, self._meta.get(request_id, {}).get("root_identity", "")
 
     def enqueue(
         self,
@@ -1292,6 +1354,8 @@ class InMemoryLeaseQueue(QueueBackend):
         max_retries: int = 3,
         _publish_epoch: Optional[int] = None,
         _staged: bool = False,
+        _root_identity: str = "",
+        _ack_version: Optional[_AdmissionVersion] = None,
     ) -> bool:
         self._validate_identifier(request_id, "request_id")
         self._validate_payload_size(payload_json)
@@ -1301,7 +1365,15 @@ class InMemoryLeaseQueue(QueueBackend):
         now = self._clock()
         available_at = now + validated_delay
         with self._lock:
-            if request_id in self._payload or self._is_completed_locked(request_id, now):
+            if _ack_version is not None and self._ack_versions.get(request_id) is not _ack_version:
+                raise RootAckChanged
+            if _ack_version is not None and _root_identity:
+                failure = self._delivery_receipts.get(request_id)
+                if (failure and failure.tree_pending and failure.root_identity == _root_identity
+                        or (request_id, "task:" + _root_identity) in self._prior_failures):
+                    return False
+            if (request_id in self._pending_root_acks or request_id in self._payload
+                    or self._is_completed_locked(request_id, now)):
                 return False
             if _staged:
                 epoch = int(_publish_epoch or 0)
@@ -1322,6 +1394,7 @@ class InMemoryLeaseQueue(QueueBackend):
                         )
                 self._staged[request_id] = {
                     "payload": payload_json,
+                    "root_identity": _root_identity,
                     "priority": validated_priority,
                     "delay_seconds": validated_delay,
                     "available_at": available_at,
@@ -1346,10 +1419,13 @@ class InMemoryLeaseQueue(QueueBackend):
                         f"Queue backlog reached max_queue_size={max_q}"
                     )
             self._staged.pop(request_id, None)
-            self._delivery_receipts.pop(request_id, None)
+            generation = self._begin_generation_locked(request_id)
             self._acknowledged_epochs.pop(request_id, None)
             self._payload[request_id] = payload_json
             self._meta[request_id] = {
+                "generation": generation,
+                "child_count": 0, "sink_count": 0, "has_result": 0,
+                "root_identity": _root_identity,
                 "priority": validated_priority,
                 "attempts": 0,
                 "max_retries": validated_retries,
@@ -1388,9 +1464,7 @@ class InMemoryLeaseQueue(QueueBackend):
                             lease = self._lease.get(parent_request_id)
                             if lease is None or lease.lease_token != parent_lease_token:
                                 return 0
-                        self._progress_children.setdefault(parent_request_id, set()).add(
-                            request_id
-                        )
+                        self._add_child_locked(parent_request_id, request_id)
                     return 1
                 if parent_request_id is not None:
                     if parent_lease_token is not None and parent_lease_token != "":
@@ -1402,6 +1476,8 @@ class InMemoryLeaseQueue(QueueBackend):
                 return 0
             if int(staged.get("publish_epoch", 0)) != int(publish_epoch):
                 return 0
+            if staged.get("cancelled"):
+                return -3
             eff_parent_id = (
                 parent_request_id
                 if parent_request_id is not None
@@ -1444,9 +1520,7 @@ class InMemoryLeaseQueue(QueueBackend):
             if not is_replay and (request_id in self._payload or self._is_completed_locked(request_id, now)):
                 self._staged.pop(request_id, None)
                 if eff_parent_id is not None and eff_parent_id != "":
-                    self._progress_children.setdefault(eff_parent_id, set()).add(
-                        request_id
-                    )
+                    self._add_child_locked(eff_parent_id, request_id)
                 return 2
             max_q = self.governance.max_queue_size
             if max_q is not None and max_q > 0:
@@ -1458,17 +1532,22 @@ class InMemoryLeaseQueue(QueueBackend):
                         f"Queue backlog reached max_queue_size={max_q}"
                     )
             self._staged.pop(request_id, None)
-            self._delivery_receipts.pop(request_id, None)
             self._acknowledged_epochs.pop(request_id, None)
             if is_replay:
+                generation = staged.get("generation", "")
+                self._delivery_receipts.pop(request_id, None)
                 if uncertain_replay:
                     self._uncertain.pop(request_id, None)
                 else:
                     self._dead.pop(request_id, None)
-                    if staged["reset_attempts"]:
-                        self._clear_progress_locked(request_id)
+            else:
+                generation = self._begin_generation_locked(request_id)
             self._payload[request_id] = str(staged["payload"])
             self._meta[request_id] = {
+                "generation": generation,
+                **{field: self._meta[request_id][field] if is_replay else 0
+                   for field in ("child_count", "sink_count", "has_result")},
+                "root_identity": staged.get("root_identity", ""),
                 "priority": int(staged["priority"]),
                 "attempts": (int(staged["attempts"]) if is_replay and not staged["reset_attempts"] else 0),
                 "max_retries": int(staged["max_retries"]),
@@ -1481,9 +1560,7 @@ class InMemoryLeaseQueue(QueueBackend):
             else:
                 self._ready[request_id] = int(staged["priority"])
             if eff_parent_id is not None and eff_parent_id != "":
-                self._progress_children.setdefault(eff_parent_id, set()).add(
-                    request_id
-                )
+                self._add_child_locked(eff_parent_id, request_id)
             return 1
 
     def abort_staged_publish(self, request_id: str, *, publish_epoch: int) -> bool:
@@ -1525,10 +1602,7 @@ class InMemoryLeaseQueue(QueueBackend):
             if failed_at is not None:
                 ttl = self.governance.dead_letter_ttl_seconds
                 if ttl is not None and ttl > 0 and (now - failed_at) >= ttl:
-                    self._dead.pop(request_id, None)
-                    self._payload.pop(request_id, None)
-                    self._meta.pop(request_id, None)
-                    self._clear_progress_locked(request_id)
+                    self._expire_dead_locked(request_id)
                 else:
                     return QueueState.DEAD, staged_epoch
             if self._is_completed_locked(request_id, now):
@@ -1588,6 +1662,7 @@ class InMemoryLeaseQueue(QueueBackend):
                     priority=int(meta["priority"]),
                     payload=payload,
                     fencing_token=self._fence_seq,
+                    generation=meta.get("generation", ""),
                 )
                 self._processing[rid] = expires_at
                 self._lease[rid] = lease
@@ -1624,12 +1699,17 @@ class InMemoryLeaseQueue(QueueBackend):
             epoch = int(self._meta.get(request_id, {}).get("publish_epoch", 0))
             if epoch > 0:
                 self._acknowledged_epochs[request_id] = epoch
+            else:
+                root = self._meta.get(request_id, {}).get("root_identity")
+                if root:
+                    self._pending_root_acks[request_id] = root
             self._processing.pop(request_id, None)
             self._lease.pop(request_id, None)
+            self._record_outcome_locked(request_id, QueueState.SUCCEEDED)
             self._payload.pop(request_id, None)
+            self._record_completed_locked(request_id, now)
             self._meta.pop(request_id, None)
             self._clear_progress_locked(request_id)
-            self._record_completed_locked(request_id, now)
             return True
 
     def nack(
@@ -1664,6 +1744,11 @@ class InMemoryLeaseQueue(QueueBackend):
             else:
                 self._ready[request_id] = int(meta["priority"])
             return 1
+
+    def cancelled_replays(self, limit: int) -> List[Tuple[str, int]]:
+        with self._lock:
+            return [(rid, info["publish_epoch"]) for rid, info in self._staged.items()
+                    if info.get("cancelled")][:limit]
 
     def list_expired_staged_publishes(
         self, *, max_age_seconds: float, limit: int = 100
@@ -1792,6 +1877,52 @@ class InMemoryLeaseQueue(QueueBackend):
                 )
             return entries
 
+    def set_item_selection_pending(self, lease: Lease, pending: bool, selection_id: str) -> bool:
+        with self._lock:
+            rid = lease.request_id
+            current = self._lease.get(rid)
+            if not current or current.lease_token != lease.lease_token:
+                return False
+            meta = self._meta.get(rid)
+            if not meta or meta.get("generation") != lease.generation:
+                raise TaskResultConflictError("Unverified item selection generation")
+            owner = meta.get("selection_owner")
+            if owner and owner != (lease.lease_token, selection_id):
+                return False
+            if not pending:
+                meta.pop("selection_owner", None)
+            elif rid not in self._progress_result:
+                meta["selection_owner"] = (lease.lease_token, selection_id)
+            return True
+
+    def read_task_recovery(
+        self, lease: Lease, *, read_result: bool = True,
+    ) -> Optional[TaskRecovery]:
+        rid = lease.request_id
+        with self._lock:
+            current = self._lease.get(rid)
+            if not current or current.lease_token != lease.lease_token:
+                return None
+            meta = self._meta.get(rid)
+            if not meta or meta.get("generation") != lease.generation or current.generation != lease.generation:
+                raise TaskResultConflictError(f"Task recovery generation mismatch for request_id={rid}")
+            if meta.get("selection_owner") and meta["selection_owner"][0] != lease.lease_token:
+                raise TaskResultConflictError(f"Unconfirmed item selection for request_id={rid}")
+            raw = self.get_task_result(rid) if read_result else None
+            progress = self.get_task_progress(rid)
+            if ((read_result and meta.get("has_result") != int(raw is not None))
+                    or meta.get("child_count") != len(progress["children"])
+                    or meta.get("sink_count") != len(progress["pipelines"])):
+                raise TaskResultConflictError(f"Incomplete task recovery progress for request_id={rid}")
+            return TaskRecovery(raw, progress)
+
+    def _add_child_locked(self, parent: str, child: str) -> None:
+        children = self._progress_children.setdefault(parent, set())
+        if child not in children:
+            children.add(child)
+            if parent in self._meta:
+                self._meta[parent]["child_count"] += 1
+
     def get_task_progress(self, request_id: str) -> Dict[str, List[str]]:
         self._validate_identifier(request_id, "request_id")
         with self._lock:
@@ -1860,6 +1991,9 @@ class InMemoryLeaseQueue(QueueBackend):
                         f"Task progress bucket {bucket!r} for {request_id!r} exceeded limit {max_entries}"
                     )
                 items.add(entry_id)
+                if request_id in self._meta:
+                    field = "child_count" if bucket == "children" else "sink_count"
+                    self._meta[request_id][field] += 1
             return True
 
     def record_child_enqueued(
@@ -1897,7 +2031,12 @@ class InMemoryLeaseQueue(QueueBackend):
         max_retries: int = 3,
         _publish_epoch: Optional[int] = None,
         _staged: bool = False,
+        _root_identity: str = "",
     ) -> int:
+        if not _root_identity:
+            _root_identity = inherited_child_identity(
+                self, parent_request_id, child_request_id, child_payload_json, lease_token
+            )
         self._validate_identifier(parent_request_id, "parent_request_id")
         self._validate_identifier(child_request_id, "child_request_id")
         self._validate_payload_size(child_payload_json)
@@ -1919,10 +2058,10 @@ class InMemoryLeaseQueue(QueueBackend):
                 raise QueueLimitError(
                     f"Parent task {parent_request_id!r} exceeded max_children_per_task={max_children}"
                 )
-            if child_request_id in self._payload or self._is_completed_locked(
-                child_request_id, now
-            ):
-                children.add(child_request_id)
+            if (child_request_id in self._pending_root_acks
+                    or child_request_id in self._payload
+                    or self._is_completed_locked(child_request_id, now)):
+                self._add_child_locked(parent_request_id, child_request_id)
                 return 2
             if _staged:
                 epoch = int(_publish_epoch or 0)
@@ -1946,6 +2085,7 @@ class InMemoryLeaseQueue(QueueBackend):
                         )
                 self._staged[child_request_id] = {
                     "payload": child_payload_json,
+                    "root_identity": _root_identity,
                     "priority": validated_priority,
                     "delay_seconds": validated_delay,
                     "available_at": available_at,
@@ -1974,10 +2114,13 @@ class InMemoryLeaseQueue(QueueBackend):
                         f"Queue backlog reached max_queue_size={max_q}"
                     )
             self._staged.pop(child_request_id, None)
-            self._delivery_receipts.pop(child_request_id, None)
+            generation = self._begin_generation_locked(child_request_id)
             self._acknowledged_epochs.pop(child_request_id, None)
             self._payload[child_request_id] = child_payload_json
             self._meta[child_request_id] = {
+                "generation": generation,
+                "child_count": 0, "sink_count": 0, "has_result": 0,
+                "root_identity": _root_identity,
                 "priority": validated_priority,
                 "attempts": 0,
                 "max_retries": validated_retries,
@@ -1987,7 +2130,7 @@ class InMemoryLeaseQueue(QueueBackend):
                 self._delayed[child_request_id] = available_at
             else:
                 self._ready[child_request_id] = validated_priority
-            children.add(child_request_id)
+            self._add_child_locked(parent_request_id, child_request_id)
             return 1
 
     def get_task_result(self, request_id: str) -> Optional[str]:
@@ -2013,7 +2156,19 @@ class InMemoryLeaseQueue(QueueBackend):
             existing = self._progress_result.get(request_id)
             if existing is not None and not overwrite:
                 return "exists", existing
+            meta = self._meta.get(request_id)
+            if lease_token and meta and meta.get("selection_owner") and (
+                meta["selection_owner"][0] != lease_token or meta.get("has_result") != 0
+                or meta.get("child_count") != 0 or meta.get("sink_count") != 0
+                or self._progress_children.get(request_id) or self._progress_sinks.get(request_id)
+            ):
+                raise TaskResultConflictError("Conflicting progress before filtered TaskResult save")
+            if lease_token and not overwrite and (not meta or meta.get("has_result") != 0):
+                raise TaskResultConflictError("Missing previous TaskResult")
             self._progress_result[request_id] = result_json
+            if request_id in self._meta:
+                self._meta[request_id]["has_result"] = 1
+                self._meta[request_id].pop("selection_owner", None)
             return "saved", result_json
 
     def reset_task_progress(
@@ -2029,6 +2184,10 @@ class InMemoryLeaseQueue(QueueBackend):
                 if lease is None or lease.lease_token != lease_token:
                     return False
             existing_children = self._progress_children.get(request_id)
+            meta = self._meta.get(request_id)
+            if ((not meta and lease_token)
+                    or (meta and meta.get("child_count") != len(existing_children or ()))):
+                raise QueueResetConflictError(f"Unverified child progress for request_id={request_id}")
             if existing_children:
                 raise QueueResetConflictError(
                     f"Cannot reset task progress for request_id={request_id}: "
@@ -2036,6 +2195,8 @@ class InMemoryLeaseQueue(QueueBackend):
                 )
             self._progress_sinks.pop(request_id, None)
             self._progress_result.pop(request_id, None)
+            if request_id in self._meta:
+                self._meta[request_id].update(sink_count=0, has_result=0)
             return True
 
     def replay_dead_letter(
@@ -2056,10 +2217,7 @@ class InMemoryLeaseQueue(QueueBackend):
                 return False
             ttl = self.governance.dead_letter_ttl_seconds
             if ttl is not None and ttl > 0 and (now - failed_at) >= ttl:
-                self._dead.pop(request_id, None)
-                self._payload.pop(request_id, None)
-                self._meta.pop(request_id, None)
-                self._clear_progress_locked(request_id)
+                self._expire_dead_locked(request_id)
                 return False
             if request_id not in self._payload:
                 self._dead.pop(request_id, None)
@@ -2084,6 +2242,8 @@ class InMemoryLeaseQueue(QueueBackend):
                     return False
                 self._staged[request_id] = {
                     "payload": self._payload[request_id], "priority": meta["priority"],
+                    "generation": meta.get("generation", ""),
+                    "root_identity": meta.get("root_identity", ""),
                     "available_at": now + delay, "max_retries": meta["max_retries"],
                     "publish_epoch": int(_publish_epoch or 0), "staged_at": now,
                     "replay": True, "failed_at": failed_at, "reset_attempts": reset_attempts,
@@ -2099,20 +2259,29 @@ class InMemoryLeaseQueue(QueueBackend):
             if reset_attempts:
                 meta["attempts"] = 0
                 meta["last_error"] = None
-                self._clear_progress_locked(request_id)
             if delay > 0:
                 self._delayed[request_id] = now + delay
             else:
                 self._ready[request_id] = int(meta.get("priority", 300))
             return True
 
-    def delete_dead_letter(self, request_id: str) -> bool:
+    def delete_dead_letter(self, request_id: str, *, _expected_epoch: Optional[int] = None) -> bool:
         self._validate_identifier(request_id, "request_id")
         with self._lock:
             if request_id not in self._dead:
                 return False
+            staged = self._staged.get(request_id)
+            if _expected_epoch is not None:
+                if staged:
+                    if staged["publish_epoch"] != _expected_epoch:
+                        return False
+                    # 保留撤销证明直到协调器释放本代。恢复可重走 -3 拒绝分支。
+                    staged["cancelled"] = True
+                elif self._meta[request_id].get("publish_epoch", 0) > _expected_epoch:
+                    return False
+            else:
+                self._staged.pop(request_id, None)
             self._dead.pop(request_id, None)
-            self._staged.pop(request_id, None)
             self._payload.pop(request_id, None)
             self._meta.pop(request_id, None)
             self._clear_progress_locked(request_id)
@@ -2123,7 +2292,7 @@ class InMemoryLeaseQueue(QueueBackend):
         max_age_seconds: Optional[float] = None,
         *,
         limit: int = 500,
-    ) -> List[str]:
+    ) -> List[Tuple[str, int]]:
         validated_limit = self._validate_count(
             limit, max_limit=self.governance.max_reap_limit, field_name="limit"
         )
@@ -2138,19 +2307,17 @@ class InMemoryLeaseQueue(QueueBackend):
         if ttl is None:
             return []
         cutoff = self._clock() - ttl
-        purged_ids: List[str] = []
+        purged_ids: List[Tuple[str, int]] = []
         with self._lock:
             expired_ids = [
                 rid
                 for rid, failed_at in sorted(self._dead.items(), key=lambda kv: kv[1])
-                if failed_at <= cutoff
+                if failed_at <= cutoff and rid not in self._staged
             ][:validated_limit]
             for rid in expired_ids:
-                self._dead.pop(rid, None)
-                self._payload.pop(rid, None)
-                self._meta.pop(rid, None)
-                self._clear_progress_locked(rid)
-                purged_ids.append(rid)
+                epoch = int(self._meta.get(rid, {}).get("publish_epoch", 0))
+                self._expire_dead_locked(rid)
+                purged_ids.append((rid, epoch))
         return purged_ids
 
     def purge_expired_dead_letters(
@@ -2244,10 +2411,11 @@ class InMemoryLeaseQueue(QueueBackend):
                 self._staged.pop(request_id, None)
                 self._delivery_receipts.pop(request_id, None)
                 self._uncertain.pop(request_id, None)
+                self._record_outcome_locked(request_id, QueueState.SUCCEEDED)
                 self._payload.pop(request_id, None)
+                self._record_completed_locked(request_id, now)
                 self._meta.pop(request_id, None)
                 self._clear_progress_locked(request_id)
-                self._record_completed_locked(request_id, now)
                 return True
             if request_id not in self._payload:
                 self._uncertain.pop(request_id, None)
@@ -2272,6 +2440,8 @@ class InMemoryLeaseQueue(QueueBackend):
                     return False
                 self._staged[request_id] = {
                     "payload": self._payload[request_id], "priority": meta["priority"],
+                    "generation": meta.get("generation", ""),
+                    "root_identity": meta.get("root_identity", ""),
                     "available_at": now + delay, "max_retries": meta["max_retries"],
                     "publish_epoch": int(_publish_epoch or 0), "staged_at": now,
                     "replay": True, "replay_source": "uncertain",

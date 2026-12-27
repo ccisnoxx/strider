@@ -188,6 +188,10 @@ class MysqlDB:
         # 复制全局 MYSQL_KWARGS 避免污染全局字典
         extra_kwargs = dict(getattr(setting, "MYSQL_KWARGS", {}) or {})
         extra_kwargs.update(kwargs)
+        # 自定义会话可切换数据库。无法仅从连接参数证明跨实例的收据归属。
+        self._receipt_endpoint = None if set_session else (
+            self._host, self._port, self._db, extra_kwargs.get("unix_socket")
+        )
 
         pool_kwargs = {
             "mincached": 1,

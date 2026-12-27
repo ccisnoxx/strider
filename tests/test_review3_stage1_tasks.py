@@ -142,7 +142,9 @@ def interrupted_fanout(mode="outage"):
             worker.process_lease(fast)
 
         if mode == "capacity":
+            assert src.get_state("t") == 2
             complete_fast()
+            r.recover_unfinished_dispatches()
         if src.get_state("t") == 0:
             r._dispatch_task_record(src.claim_tasks()[0])
         second = q.claim("w")[0]
@@ -495,7 +497,8 @@ def test_a1_replay_and_lease_loss_do_not_advance_twice(failure):
         assert src.get_state("t") == 0
         claim()
         sender.drain_once()
-        assert rounds == ([0, 0, 1] if failure == "before_nack" else [0, 1])
+        # 同轮重领沿用已持久化的种子计划。只有显式重排才开启下一轮。
+        assert rounds == [0, 1]
         assert saved == [1, 2]
         assert box.get_event("more").status.value == "succeeded"
         assert src.get_state("t") == 1

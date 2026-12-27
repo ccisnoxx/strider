@@ -307,7 +307,6 @@ def test_fi13_task_result_conflict_checks_children_and_events_plus_l2_children_p
         run_id="r_ev", request_id="req_ev_conflict", parser_name="P", scope="post_commit", logical_index=0
     )
     outbox.stage_events([ev])
-    q_ev = InMemoryLeaseQueue()
     ev_attempts = {"n": 0}
 
     class EvConflictParser(BaseParser):
@@ -318,25 +317,30 @@ def test_fi13_task_result_conflict_checks_children_and_events_plus_l2_children_p
             ev_attempts["n"] += 1
             yield _SimpleItem("k", f"v{ev_attempts['n']}")
 
-    pipe_ev = _RecordingPipe("ev_pipe", fail_first=1)
-    ctx_ev = RuntimeContext(
-        RuntimeConfig(
-            spider_name="fi13_ev",
-            thread_count=1,
-            retry=RetryConfig(max_retries=2, retry_delay_seconds=0.0),
-            persist_task_result=False,  # force re-parse to test digest change against staged_events
-            result_conflict_policy="reset_progress",
-        ),
-        queue=q_ev,
-        parser_registry=ParserRegistry([EvConflictParser()]),
-        pipelines=[pipe_ev],
-        downloader_factory=lambda use_session: _StubDownloader(),
-        event_outbox=outbox,
-        event_handlers={"noop": lambda e: None},
-    )
-    RuntimeExecutor(ctx_ev).run_blocking(seed=True)
-    # Digest changed with has_staged_events=True -> conflict DLQ even with reset_progress!
-    assert q_ev.get_request_state("req_ev_conflict") == QueueState.DEAD
+    # 保留同运行的冲突保护，同时验证异运行的同名请求不借用其发布证据。
+    for run_id, expected in [("other", QueueState.SUCCEEDED), ("r_ev", QueueState.DEAD)]:
+        q_ev = InMemoryLeaseQueue()
+        ev_attempts["n"] = 0
+        pipe_ev = _RecordingPipe("ev_pipe", fail_first=1)
+        ctx_ev = RuntimeContext(
+            RuntimeConfig(
+                spider_name="fi13_ev",
+                thread_count=1,
+                retry=RetryConfig(max_retries=2, retry_delay_seconds=0.0),
+                persist_task_result=False,  # force re-parse to test digest change against staged_events
+                result_conflict_policy="reset_progress",
+            ),
+            run_id=run_id, queue=q_ev,
+            parser_registry=ParserRegistry([EvConflictParser()]),
+            pipelines=[pipe_ev],
+            downloader_factory=lambda use_session: _StubDownloader(),
+            event_outbox=outbox,
+            event_handlers={"noop": lambda e: None},
+        )
+        RuntimeExecutor(ctx_ev).run_blocking(seed=True)
+        assert q_ev.get_request_state("req_ev_conflict") == expected
+        if run_id == "other":
+            assert outbox.get_event(ev.event_id).attempts == 0
 
 
 # ===========================================================================

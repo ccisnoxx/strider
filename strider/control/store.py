@@ -18,6 +18,7 @@ from abc import ABC, abstractmethod
 from bisect import bisect_right
 from collections import OrderedDict, deque
 from copy import deepcopy
+from dataclasses import replace
 import math
 import threading
 import time
@@ -29,9 +30,15 @@ from strider.control.models import (
     CommandQueueStats,
     CommandStatus,
     DeadCommandEntry,
+    DockerExitProof,
+    LocalExitProof,
     RunCommand,
+    RunCreationResult,
     RunRecord,
     RunStatus,
+)
+from strider.control.recovery import (
+    CooperationMember, CooperationPlan, RecoveryPlan, RecoveryRejectedError, RunContext,
 )
 from strider.core.serialization import DeserializationError, safe_dumps, safe_loads
 from strider.db.redis_paging import DUE_PAGE_LUA
@@ -40,6 +47,14 @@ from strider.utils.redact import redact_exception, redact_text
 
 class RunAlreadyExistsError(ValueError):
     """Raised when attempting to create a RunRecord with an already existing run_id."""
+
+
+class RunIdentityConflictError(ValueError):
+    """控制 ID 已绑定其他不可变请求。"""
+
+
+class RunCreationUnconfirmedError(RuntimeError):
+    """无法确认原控制 ID 对应的创建结果，不能以新 ID 重发。"""
 
 
 class QuotaExceededError(RuntimeError):
@@ -208,6 +223,8 @@ class RunStore(ABC):
                 and int(rec.owner_epoch or 0) != int(expected_owner_epoch)
             ):
                 return False
+            if rec.exit_proof is not None:
+                return False
             allowed = rec.status in exp_set
             if (
                 not allowed
@@ -270,7 +287,8 @@ class RunStore(ABC):
         def _updater(rec: RunRecord) -> Any:
             recorded[0] = False
             if (
-                rec.supervisor_id == supervisor_id
+                rec.exit_proof is None
+                and rec.supervisor_id == supervisor_id
                 and int(rec.owner_epoch or 0) == int(owner_epoch)
                 and int(rec.termination_fenced_epoch or 0) < int(owner_epoch)
                 and rec.status in (RunStatus.RUNNING, RunStatus.STOPPING)
@@ -293,12 +311,17 @@ class RunStore(ABC):
 
     def resolve_launch_intent(
         self, run_id: str, *, expected_owner_epoch: int, expected_execution_ref: str,
+        actual_execution_ref: Optional[str] = None,
     ) -> Tuple[Optional[RunRecord], bool]:
         """Record positive evidence that the planned resource was actually created."""
         def resolve(rec: RunRecord) -> bool:
             if (rec.owner_epoch != expected_owner_epoch
                     or rec.execution_ref != expected_execution_ref):
                 return False
+            if actual_execution_ref is not None:
+                if not rec.launch_pending or rec.exit_proof is not None:
+                    return False
+                rec.execution_ref = actual_execution_ref
             rec.launch_pending = False
             return True
 
@@ -386,7 +409,8 @@ class RunStore(ABC):
         def _updater(rec: RunRecord) -> Any:
             confirmed[0] = False
             if (
-                rec.supervisor_id == supervisor_id
+                rec.exit_proof is None
+                and rec.supervisor_id == supervisor_id
                 and int(rec.owner_epoch or 0) == int(owner_epoch)
                 and int(rec.termination_fenced_epoch or 0) < int(owner_epoch)
                 and rec.activation_token == activation_token
@@ -444,6 +468,47 @@ class RunStore(ABC):
         )
         return rec, bool(changed and renewed[0])
 
+    def record_exit_proof(
+        self, proof: LocalExitProof | DockerExitProof, *,
+        receipt: Optional[Dict[str, Any]] = None, takeover: bool = False,
+    ) -> Tuple[Optional[RunRecord], bool]:
+        """在原运行上保存退出观测。接管只允许已取得终止栅栏的 Docker 观测。"""
+        def save_exit(rec: RunRecord) -> bool:
+            if not proof.matches(rec):
+                return False
+            if rec.exit_proof is not None:
+                return rec.exit_proof == replace(proof, observed_at=rec.exit_proof.observed_at)
+            fenced = rec.termination_fenced_epoch >= rec.owner_epoch
+            if takeover:
+                if not fenced or not isinstance(proof, DockerExitProof):
+                    return False
+            elif fenced or (rec.owner_lease_expires_at or 0) <= self.server_time():
+                return False
+            if (rec.terminal_receipt and receipt
+                    and rec.terminal_receipt.get("status") != receipt.get("status")):
+                return False
+            for item in (rec.terminal_receipt, receipt):
+                if item is not None and (
+                    item.get("run_id", rec.run_id) != rec.run_id
+                    or type(item.get("owner_epoch")) is not int
+                    or item["owner_epoch"] != rec.owner_epoch
+                    or type(item.get("exit_code")) is not int
+                    or item["exit_code"] != proof.exit_code
+                    or (item.get("status") == "succeeded" and proof.exit_code != 0)
+                ):
+                    return False
+            if receipt is not None and rec.terminal_receipt is None:
+                rec.terminal_receipt = dict(receipt)
+            rec.exit_proof = proof
+            rec.exit_code = proof.exit_code
+            rec.termination_unverified = False
+            return True
+
+        return self.transition(
+            proof.run_id, expected_statuses=(RunStatus.RUNNING, RunStatus.STOPPING),
+            updater=save_exit,
+        )
+
     def release_owner(
         self,
         run_id: str,
@@ -463,6 +528,8 @@ class RunStore(ABC):
                 rec.supervisor_id == supervisor_id
                 and int(rec.owner_epoch or 0) == int(owner_epoch)
                 and not rec.status.is_terminal
+                and rec.can_finalize_exit(exit_code)
+                and not (rec.exit_proof and final_status == RunStatus.SUCCEEDED and rec.exit_code != 0)
             ):
                 rec.status = final_status
                 rec.finished_at = now
@@ -495,7 +562,8 @@ class RunStore(ABC):
         def _updater(rec: RunRecord) -> Any:
             ok[0] = False
             if (
-                rec.activation_token == activation_token
+                rec.exit_proof is None
+                and rec.activation_token == activation_token
                 and int(rec.owner_epoch or 0) == int(owner_epoch)
                 and not rec.status.is_terminal
             ):
@@ -528,7 +596,8 @@ class RunStore(ABC):
         def _updater(rec: RunRecord) -> Any:
             ok[0] = False
             if (
-                rec.activation_token == activation_token
+                rec.exit_proof is None
+                and rec.activation_token == activation_token
                 and int(rec.owner_epoch or 0) == int(owner_epoch)
             ):
                 rec.worker_heartbeat_at = now
@@ -583,6 +652,8 @@ class RunStore(ABC):
 
         def _updater(rec: RunRecord) -> Any:
             reconciled[0] = False
+            if not rec.can_finalize_exit(verified_exit_code):
+                return False
             if int(rec.owner_epoch or 0) != int(expected_owner_epoch):
                 return False
             if (
@@ -591,6 +662,7 @@ class RunStore(ABC):
             ):
                 return False
             receipt = rec.terminal_receipt if isinstance(rec.terminal_receipt, dict) else None
+            observed_code = rec.exit_proof.exit_code if rec.exit_proof else verified_exit_code
             valid_receipt = (
                 receipt is not None
                 and (
@@ -621,8 +693,8 @@ class RunStore(ABC):
             if not valid_receipt and (force_stopped or rec.status == RunStatus.STOPPING):
                 rec.status = RunStatus.STOPPED
                 rec.finished_at = now
-                if verified_exit_code is not None:
-                    rec.exit_code = int(verified_exit_code)
+                if observed_code is not None:
+                    rec.exit_code = int(observed_code)
             elif valid_receipt:
                 assert receipt is not None
                 try:
@@ -644,8 +716,8 @@ class RunStore(ABC):
                     if receipt.get("finished_at") is not None
                     else now
                 )
-            elif verified_exit_code is not None:
-                rc_val = int(verified_exit_code)
+            elif observed_code is not None:
+                rc_val = int(observed_code)
                 rec.exit_code = rc_val
                 rec.finished_at = now
                 if rc_val == 0:
@@ -936,6 +1008,8 @@ class InMemoryRunStore(RunStore):
                 expected_owner_epoch is not None
                 and int(current.owner_epoch or 0) != int(expected_owner_epoch)
             ):
+                return current, False
+            if current.exit_proof is not None:
                 return current, False
             allowed = current.status in expected_statuses
             if (
@@ -1440,9 +1514,47 @@ local command_id = ARGV[5]
 local cmd_payload_json = ARGV[6]
 local cmd_max_attempts = tonumber(ARGV[7]) or 5
 local cmd_acked_ttl = tonumber(ARGV[8]) or 3600
+local once_ids = KEYS[16]
 
-if redis.call("EXISTS", run_key) == 1 then
+if once_ids then
+    -- The record, ordinary indexes and command ACK can all expire independently.
+    local known = redis.call("SISMEMBER", once_ids, run_id) == 1
+    local existing = redis.call("GET", run_key)
+    if existing then
+        if not known then return -3 end
+        return {0, existing}
+    end
+    if known or redis.call("ZSCORE", created_key, run_id)
+        or redis.call("HEXISTS", cmd_meta_key, command_id) == 1
+        or redis.call("HEXISTS", cmd_payload_key, command_id) == 1
+        or redis.call("ZSCORE", cmd_acked_key, command_id) then
+        return -3
+    end
+    -- Redis script errors do not roll back earlier writes. Check the remaining
+    -- destination types before creating a run that reconciliation could launch.
+    for i = 3, 9 do
+        if redis.call("SISMEMBER", KEYS[i], run_id) == 1 then return -3 end
+    end
+    if redis.call("ZSCORE", lease_exp_key, run_id)
+        or redis.call("ZSCORE", queued_key, run_id) then
+        return -3
+    end
+    redis.call("LLEN", cmd_ready_key)
+elseif redis.call("EXISTS", run_key) == 1 then
     return -2
+end
+
+-- 判重先于前序校验。重试时前序可能已被绑定或过期。
+local counts, previous = KEYS[17], KEYS[18]
+if counts then
+    local frozen = redis.call('HGET', counts, ARGV[9])
+    if frozen and frozen ~= ARGV[10] then return -4 end
+    if ARGV[13] then
+        local group = redis.call('HGET', counts, ARGV[13])
+        if group and group ~= ARGV[14] then return -5 end
+    end
+    if previous and (not frozen or ARGV[11] == '' or
+        redis.call('GET', previous) ~= ARGV[11]) then return -4 end
 end
 
 if max_active >= 0 then
@@ -1463,27 +1575,77 @@ if created_at <= 0 then
     rec.created_at = now
 end
 
-redis.call("SET", run_key, cjson.encode(rec))
-redis.call("ZADD", created_key, created_at, run_id)
-redis.call("SREM", s_queued, run_id)
-redis.call("SREM", s_running, run_id)
-redis.call("SREM", s_stopping, run_id)
-redis.call("SREM", s_succeeded, run_id)
-redis.call("SREM", s_failed, run_id)
-redis.call("SREM", s_stopped, run_id)
-redis.call("SADD", target_status_key, run_id)
-if rec.status == "queued" then
-    redis.call("ZADD", queued_key, created_at, run_id)
-    redis.call("ZREM", lease_exp_key, run_id)
-elseif rec.status == "running" or rec.status == "stopping" then
-    local exp = tonumber(rec.owner_lease_expires_at) or 0
-    redis.call("ZADD", lease_exp_key, exp, run_id)
-    redis.call("ZREM", queued_key, run_id)
-else
-    redis.call("ZREM", queued_key, run_id)
-    redis.call("ZREM", lease_exp_key, run_id)
+-- 独立控制库可能单独回退到 STOP 之前。由控制 Redis 在首次创建时绑定进程。
+if rec.cooperation_json then
+    rec.cooperation_control_source = string.match(redis.call('INFO', 'server'), 'run_id:([%w]+)')
+    if not rec.cooperation_control_source then return -3 end
 end
 
+local function publish_start()
+    local meta_obj = {
+        status = "pending",
+        attempts = 0,
+        max_attempts = cmd_max_attempts,
+        last_error = cjson.null
+    }
+    redis.call("HSET", cmd_payload_key, command_id, cmd_payload_json)
+    redis.call("HSET", cmd_meta_key, command_id, cjson.encode(meta_obj))
+    redis.call("RPUSH", cmd_ready_key, command_id)
+end
+
+local function index_run()
+    redis.call("ZADD", created_key, created_at, run_id)
+    redis.call("SREM", s_queued, run_id)
+    redis.call("SREM", s_running, run_id)
+    redis.call("SREM", s_stopping, run_id)
+    redis.call("SREM", s_succeeded, run_id)
+    redis.call("SREM", s_failed, run_id)
+    redis.call("SREM", s_stopped, run_id)
+    redis.call("SADD", target_status_key, run_id)
+    if rec.status == "queued" then
+        redis.call("ZADD", queued_key, created_at, run_id)
+        redis.call("ZREM", lease_exp_key, run_id)
+    elseif rec.status == "running" or rec.status == "stopping" then
+        local exp = tonumber(rec.owner_lease_expires_at) or 0
+        redis.call("ZADD", lease_exp_key, exp, run_id)
+        redis.call("ZREM", queued_key, run_id)
+    else
+        redis.call("ZREM", queued_key, run_id)
+        redis.call("ZREM", lease_exp_key, run_id)
+    end
+end
+
+local encoded = cjson.encode(rec)
+if once_ids then
+    -- The reservation alone never proves creation. Commit the record last.
+    redis.call("SADD", once_ids, run_id)
+    local pushed = false
+    local ok, err = pcall(function()
+        index_run()
+        publish_start()
+        pushed = true
+        if counts then redis.call('HSETNX', counts, ARGV[9], ARGV[10]) end
+        if ARGV[13] then redis.call('HSETNX', counts, ARGV[13], ARGV[14]) end
+        redis.call("SET", run_key, encoded)
+        if previous then redis.call('SET', previous, ARGV[12], 'KEEPTTL') end
+    end)
+    if not ok then
+        redis.call("DEL", run_key)
+        -- Preflight established that these entries were absent. Nothing can
+        -- interleave with our RPUSH, so only our own list tail can be removed.
+        redis.call("SREM", target_status_key, run_id)
+        redis.call("ZREM", created_key, run_id)
+        redis.call("ZREM", queued_key, run_id)
+        if pushed then redis.call("RPOP", cmd_ready_key) end
+        redis.call("HDEL", cmd_meta_key, command_id)
+        redis.call("HDEL", cmd_payload_key, command_id)
+        return redis.error_reply(err)
+    end
+    return {1, encoded}
+end
+
+redis.call("SET", run_key, encoded)
+index_run()
 local should_pub = true
 if redis.call("HEXISTS", cmd_meta_key, command_id) == 1 then
     should_pub = false
@@ -1498,15 +1660,7 @@ else
     end
 end
 if should_pub then
-    local meta_obj = {
-        status = "pending",
-        attempts = 0,
-        max_attempts = cmd_max_attempts,
-        last_error = cjson.null
-    }
-    redis.call("HSET", cmd_payload_key, command_id, cmd_payload_json)
-    redis.call("HSET", cmd_meta_key, command_id, cjson.encode(meta_obj))
-    redis.call("RPUSH", cmd_ready_key, command_id)
+    publish_start()
 end
 return 1
 """
@@ -1529,6 +1683,12 @@ local created_at = tonumber(ARGV[3]) or 0
 local status_str = ARGV[4]
 local terminal_ttl = tonumber(ARGV[5]) or 0
 local lease_exp_score = tonumber(ARGV[6]) or 0
+
+local existing = redis.call('GET', run_key)
+if existing then
+    local saved = cjson.decode(existing)
+    if saved.run_context or saved.cooperation_json or type(saved.cooperation) == "table" then return -1 end
+end
 
 local status_map = {
     queued = s_queued,
@@ -1595,6 +1755,21 @@ local t = redis.call("TIME")
 local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
 local rec = cjson.decode(raw)
 
+if type(rec.cooperation) == 'table' then return { "rejected", raw } end
+if (rec.run_context or rec.cooperation_json) and (type(rec.request_digest) ~= 'string'
+    or (rec.run_context and (type(rec.seed_generation) ~= 'string' or not rec.run_context.recovery_plan
+        or type(rec.run_context.recovery_plan.seed_count) ~= 'number'
+        or rec.run_id ~= rec.run_context.control_run_id))
+    or (rec.cooperation_json and (type(rec.cooperation_attempt) ~= 'string' or rec.run_context
+        or type(rec.cooperation_control_source) ~= 'string'
+        or type(cjson.decode(rec.cooperation_json).seed_count) ~= 'number'))
+    or (execution_backend ~= '' and execution_backend ~= 'local_process')
+    or rec.successor_run_id ~= cjson.null
+    or (rec.status ~= 'queued' and (rec.status ~= 'running' or not allow_expired_takeover
+        or rec.activation_stage ~= 'claimed' or (tonumber(rec.owner_lease_expires_at) or 0) > now))) then
+    return { "rejected", raw }
+end
+if rec.exit_proof_json then return { "rejected", raw } end
 if expected_epoch_str ~= "" and tonumber(rec.owner_epoch or 0) ~= tonumber(expected_epoch_str) then
     return { "rejected", raw }
 end
@@ -1680,7 +1855,7 @@ if not raw then
     return { "missing", "" }
 end
 local rec = cjson.decode(raw)
-if rec.supervisor_id ~= supervisor_id
+if rec.exit_proof_json or rec.supervisor_id ~= supervisor_id
     or (tonumber(rec.owner_epoch or 0) or 0) ~= owner_epoch
     or (tonumber(rec.termination_fenced_epoch or 0) or 0) >= owner_epoch
     or rec.activation_token ~= activation_token
@@ -1731,7 +1906,7 @@ if not raw then
     return { "missing", "" }
 end
 local rec = cjson.decode(raw)
-if rec.supervisor_id ~= supervisor_id
+if rec.exit_proof_json or rec.supervisor_id ~= supervisor_id
     or (tonumber(rec.owner_epoch or 0) or 0) ~= owner_epoch
     or (tonumber(rec.termination_fenced_epoch or 0) or 0) >= owner_epoch
     or (rec.status ~= "running" and rec.status ~= "stopping") then
@@ -1850,7 +2025,26 @@ end
 return { "renewed", encoded }
 """
 
-_RUN_RELEASE_OWNER_LUA = """
+_RUN_CHECK_EXIT_LUA = """
+local function can_finalize_exit(rec, code)
+    if not rec.exit_proof_json then
+        return not (type(rec.request_digest) == "string"
+            and (rec.execution_backend == "local_process" or rec.execution_backend == "docker")
+            and (type(rec.execution_ref) == "string" or type(rec.pid) == "number"))
+    end
+    local p = cjson.decode(rec.exit_proof_json)
+    return rec.run_id == p.run_id and rec.owner_epoch == p.owner_epoch
+        and rec.host_id == p.host_id and rec.supervisor_id == p.supervisor_id
+        and rec.execution_ref == p.execution_ref and rec.exit_code == p.exit_code
+        and not rec.launch_pending and not rec.termination_unverified
+        and (code == "" or tonumber(code) == p.exit_code)
+        and ((rec.execution_backend == "docker" and p.source == "docker.inspect")
+            or (rec.execution_backend == "local_process" and p.source == "local_process.poll"
+                and rec.pid == p.pid and rec.process_birth_time == p.process_birth_time))
+end
+"""
+
+_RUN_RELEASE_OWNER_LUA = _RUN_CHECK_EXIT_LUA + """
 if redis.replicate_commands then
     pcall(redis.replicate_commands)
 end
@@ -1879,6 +2073,8 @@ end
 local rec = cjson.decode(raw)
 if rec.supervisor_id ~= supervisor_id
     or tonumber(rec.owner_epoch or 0) ~= owner_epoch
+    or not can_finalize_exit(rec, exit_code_str)
+    or (rec.exit_proof_json and final_status == "succeeded" and rec.exit_code ~= 0)
     or rec.status == "succeeded" or rec.status == "failed" or rec.status == "stopped" then
     return { "rejected", raw }
 end
@@ -1886,6 +2082,9 @@ end
 local t = redis.call("TIME")
 local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
 
+if (rec.run_context or rec.cooperation_json) and final_status == 'succeeded' and rec.seed_complete ~= true then
+    final_status, error_str = 'failed', 'Incomplete recovery seed stream'
+end
 rec.status = final_status
 rec.finished_at = now
 rec.owner_lease_expires_at = cjson.null
@@ -1932,12 +2131,94 @@ if not raw then
     return { "missing", "" }
 end
 local rec = cjson.decode(raw)
-if rec.activation_token ~= activation_token or tonumber(rec.owner_epoch or 0) ~= owner_epoch then
+if rec.exit_proof_json or rec.activation_token ~= activation_token
+    or tonumber(rec.owner_epoch or 0) ~= owner_epoch then
     return { "rejected", raw }
 end
 
 local t = redis.call("TIME")
 local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
+
+if mode == 'seed' or mode == 'check_member' then
+    local ctx = rec.run_context
+    local cursor = tonumber(ARGV[5])
+    local complete = ARGV[6] == '1'
+    local group = rec.cooperation_json
+    if type(rec.request_digest) ~= 'string' or rec.status ~= 'running'
+        or rec.activation_stage ~= 'activated' or rec.execution_backend ~= 'local_process'
+        or rec.termination_unverified or rec.launch_pending or rec.terminal_receipt ~= cjson.null
+        or (tonumber(rec.owner_lease_expires_at) or 0) <= now
+        or rec.termination_fenced_epoch >= owner_epoch
+        or rec.run_id ~= ARGV[4] then
+        return { "rejected", raw }
+    end
+    local consumer = false
+    if group then
+        if ctx or group ~= ARGV[17] or type(rec.cooperation_attempt) ~= 'string'
+            or rec.cooperation_attempt ~= ARGV[19] or rec.request_digest ~= ARGV[20]
+            or rec.parameters_json ~= ARGV[21] or rec.spider_name ~= ARGV[22]
+            or rec.cooperation_control_source ~= ARGV[23]
+            or (ARGV[24] == '1' and rec.cooperation_control_source ~=
+                string.match(redis.call('INFO', 'server'), 'run_id:([%w]+)')) then
+            return { 'rejected', raw }
+        end
+        if mode == 'check_member' then
+            if (rec.seed_generation == cjson.null and ARGV[18] == '' or rec.seed_generation == ARGV[18])
+                and (rec.seed_dataset == cjson.null and ARGV[16] == '' or rec.seed_dataset == ARGV[16]) then
+                return { 'ok', raw }
+            end
+            return { 'rejected', raw }
+        end
+        consumer = cjson.decode(group).seeder_id ~= rec.run_id
+        if rec.seed_generation == cjson.null and ARGV[18] ~= '' then
+            if rec.seed_dataset ~= cjson.null or ARGV[16] == '' then return { 'rejected', raw } end
+            rec.seed_generation = ARGV[18]
+        elseif (rec.seed_generation or '') ~= ARGV[18] then return { 'rejected', raw } end
+        if consumer and (ARGV[14] ~= '' or ARGV[15] ~= '') then return { 'rejected', raw } end
+    elseif not ctx or ARGV[17] ~= '' or ctx.control_run_id ~= ARGV[4]
+        or ctx.runtime_run_id ~= ARGV[7]
+        or (ctx.previous_control_run_id == cjson.null and '' or ctx.previous_control_run_id) ~= ARGV[8]
+        or ctx.resume_from ~= tonumber(ARGV[9])
+        or ctx.recovery_plan.mode ~= ARGV[10] or ctx.recovery_plan.binding_id ~= ARGV[11]
+        or ctx.recovery_plan.snapshot_id ~= ARGV[12] or ctx.recovery_plan.seed_count ~= tonumber(ARGV[13]) then
+        return { 'rejected', raw }
+    end
+    -- 消费循环只读查权可能与投种线程耗尽交错。只有变更进度时才检查是否回退。
+    if (rec.seed_complete and not complete) or cursor < rec.seed_cursor
+        or (not consumer and (cursor > rec.seed_cursor + 1
+        or (complete and cursor ~= rec.seed_cursor))) then return { 'rejected', raw } end
+    -- 在跨 Redis 入队前，冻结唯一允许生效的下一项。控制端超时或 Worker 中断只可重试同一正文。
+    local intent = ARGV[14]
+    local dataset = ARGV[16]
+    if dataset ~= '' and rec.seed_dataset == cjson.null then
+        if rec.seed_verified ~= 0 or rec.seed_intent ~= cjson.null or rec.seed_complete
+            or cursor ~= 0 or complete or intent ~= '' then return { "rejected", raw } end
+        rec.seed_dataset = dataset
+    elseif dataset ~= '' and rec.seed_dataset ~= dataset then
+        return { "rejected", raw }
+    elseif intent ~= '' then
+        if dataset == '' then return { "rejected", raw } end
+        if rec.seed_cursor ~= cursor or rec.seed_verified ~= cursor or complete
+            or cursor >= tonumber(ARGV[13])
+            or (rec.seed_intent ~= cjson.null and rec.seed_intent ~= intent) then
+            return { "rejected", raw }
+        end
+        rec.seed_intent = intent
+    elseif not consumer and cursor > rec.seed_verified then
+        if type(rec.seed_intent) ~= 'string' or rec.seed_intent ~= ARGV[15] then
+            return { "rejected", raw }
+        end
+        rec.seed_intent = cjson.null
+    elseif rec.seed_cursor == cursor and rec.seed_complete == complete then
+        return { "ok", raw }
+    end
+    rec.seed_cursor = cursor
+    rec.seed_verified = math.max(rec.seed_verified, cursor)
+    rec.seed_complete = complete
+    local encoded = cjson.encode(rec)
+    redis.call('SET', run_key, encoded)
+    return { 'ok', encoded }
+end
 
 if mode == "heartbeat" then
     if rec.status == "succeeded" or rec.status == "failed" or rec.status == "stopped" then
@@ -1998,7 +2279,7 @@ end
 return { raw, active, tostring(now) }
 """
 
-_RUN_RECONCILE_EXPIRED_LUA = """
+_RUN_RECONCILE_EXPIRED_LUA = _RUN_CHECK_EXIT_LUA + """
 if redis.replicate_commands then
     pcall(redis.replicate_commands)
 end
@@ -2042,6 +2323,11 @@ if exp and exp > now then
     return { "rejected", raw }
 end
 
+if not can_finalize_exit(rec, verified_exit_code_str) then return { "rejected", raw } end
+if rec.exit_proof_json then
+    verified_exit_code_str = tostring(rec.exit_code)
+    termination_unverified = false
+end
 local receipt = rec.terminal_receipt
 local valid_receipt = false
 if type(receipt) == "table" then
@@ -2126,6 +2412,9 @@ else
     rec.status = "failed"
     rec.error = orphan_reason
     rec.finished_at = now
+end
+if (rec.run_context or rec.cooperation_json) and final_status == 'succeeded' and rec.seed_complete ~= true then
+    final_status, rec.status, rec.error = 'failed', 'failed', 'Incomplete recovery seed stream'
 end
 
 local encoded = cjson.encode(rec)
@@ -2219,6 +2508,11 @@ if not current then
 end
 if current ~= expected_raw then
     return 0
+end
+-- 本地句柄或原 Docker owner 首次保存证明时，租约必须在 CAS 生效点仍有效。
+if ARGV[10] == "1" then
+    local t = redis.call("TIME")
+    if lease_exp_score <= tonumber(t[1]) + tonumber(t[2]) / 1000000 then return 0 end
 end
 
 local pttl = tonumber(redis.call("PTTL", run_key)) or -1
@@ -2329,6 +2623,11 @@ class RedisRunStore(RunStore):
         data = record.to_internal_dict()
         params = data.pop("parameters", {})
         data["parameters_json"] = safe_dumps(params if isinstance(params, dict) else {})
+        # 与参数一样保护原始 JSON，释放和接管脚本的 cjson 重编码不能舍入观测时间。
+        if "cooperation" in data:
+            data["cooperation_json"] = safe_dumps(data.pop("cooperation"))
+        if "exit_proof" in data:
+            data["exit_proof_json"] = safe_dumps(data.pop("exit_proof"))
         return safe_dumps(data)
 
     @staticmethod
@@ -2336,10 +2635,20 @@ class RedisRunStore(RunStore):
         data = safe_loads(raw, allow_legacy_literal=False)
         if not isinstance(data, dict):
             raise DeserializationError("RunRecord payload must be a JSON object")
+        if "cooperation_json" in data:
+            data["cooperation"] = safe_loads(data.pop("cooperation_json"), allow_legacy_literal=False)
+        if "exit_proof_json" in data:
+            data["exit_proof"] = safe_loads(data.pop("exit_proof_json"), allow_legacy_literal=False)
+        if data.get("request_digest") is not None:
+            params = data.get("parameters_json")
+            if not isinstance(params, str) or not params:
+                raise DeserializationError("幂等运行缺少原始请求参数")
         if "parameters_json" in data:
             raw_params = data.pop("parameters_json")
             if isinstance(raw_params, str) and raw_params:
                 parsed = safe_loads(raw_params, allow_legacy_literal=False)
+                if data.get("request_digest") is not None and not isinstance(parsed, dict):
+                    raise DeserializationError("幂等运行的请求参数必须为 JSON 对象")
                 data["parameters"] = parsed if isinstance(parsed, dict) else {}
             else:
                 data["parameters"] = {}
@@ -2360,12 +2669,14 @@ class RedisRunStore(RunStore):
         return float(sec) + float(usec) / 1_000_000.0
 
     def save(self, record: RunRecord) -> None:
+        if record.has_seed_plan:
+            raise RecoveryRejectedError("禁止以普通 save 写入恢复或协作记录")
         lease_score = (
             float(record.owner_lease_expires_at)
             if record.owner_lease_expires_at is not None
             else 0.0
         )
-        self._script_save(
+        saved = self._script_save(
             keys=[self._run_key(record.run_id), self._created_key]
             + self._all_status_key_list()
             + [self._lease_exp_key, self._queued_key],
@@ -2378,6 +2689,8 @@ class RedisRunStore(RunStore):
                 lease_score,
             ],
         )
+        if saved == -1:
+            raise RecoveryRejectedError("禁止覆盖恢复记录")
 
     def create_run_record(
         self,
@@ -2385,6 +2698,8 @@ class RedisRunStore(RunStore):
         *,
         max_active_runs: Optional[int] = None,
     ) -> None:
+        if record.has_seed_plan:
+            raise RecoveryRejectedError("恢复只能经幂等创建入口")
         quota_arg = -1 if max_active_runs is None else int(max_active_runs)
         res = int(
             self._script_create(
@@ -2416,6 +2731,49 @@ class RedisRunStore(RunStore):
                 f"Active run quota exceeded (limit={max_active_runs})"
             )
 
+    def _prepare_recovery(
+        self, record: RunRecord, plan: RecoveryPlan, previous_id: Optional[str],
+        keys: List[str],
+    ) -> Tuple[RunRecord, List[Any]]:
+        """由可信前序推导后继。Lua 比较完整快照，不能在读取与提交之间分叉。"""
+        if not record.request_digest:
+            raise RecoveryRejectedError("恢复要求冻结请求摘要")
+        keys.append(f"{self._prefix}:runs:seed_counts")
+        args: List[Any] = [safe_dumps([plan.binding_id, plan.snapshot_id]), plan.seed_count]
+        if previous_id is None:
+            ctx = RunContext(record.run_id, record.run_id, plan)
+            return replace(record, run_context=ctx, seed_generation=uuid.uuid4().hex), args
+
+        # 即使没有可用前序，仍由创建脚本优先查证本 ID 的幂等结果。
+        RunContext(record.run_id, previous_id, plan, previous_id)
+        keys.append(self._run_key(previous_id))
+        raw = self._redis.get(keys[-1])
+        try:
+            prev = self._decode_record(raw) if raw else None
+        except (KeyError, ValueError, TypeError, OverflowError):
+            prev = None
+        if (
+            prev is None or prev.run_id != previous_id or not prev.request_digest
+            or prev.run_context is None or prev.run_context.plan != plan or not prev.seed_generation
+            or prev.spider_name != record.spider_name
+            or safe_dumps(prev.parameters) != safe_dumps(record.parameters)
+            or prev.status not in (RunStatus.FAILED, RunStatus.STOPPED)
+            or prev.successor_run_id is not None or prev.owner_lease_expires_at is not None
+            or not isinstance(prev.exit_proof, LocalExitProof)
+            or not prev.can_finalize_exit(prev.exit_code) or prev.exit_code is None
+            or (plan.mode == "consume_only" and not prev.seed_complete)
+        ):
+            return record, [*args, "", ""]
+        offset = prev.seed_cursor if plan.mode == "checkpoint" else 0
+        ctx = RunContext(record.run_id, prev.run_context.runtime_run_id, plan, previous_id, offset)
+        successor = replace(
+            record, run_context=ctx, seed_cursor=offset if ctx.should_seed else plan.seed_count,
+            seed_complete=not ctx.should_seed, seed_verified=prev.seed_verified, seed_intent=prev.seed_intent,
+            seed_generation=prev.seed_generation, seed_dataset=prev.seed_dataset,
+        )
+        bound = replace(prev, successor_run_id=record.run_id)
+        return successor, [*args, raw, self._encode_record(bound)]
+
     def create_run_and_publish_start(
         self,
         record: RunRecord,
@@ -2423,8 +2781,11 @@ class RedisRunStore(RunStore):
         command_queue: "RedisCommandQueue",
         *,
         max_active_runs: Optional[int] = None,
-    ) -> None:
-        """Atomically enforce quota, create QUEUED RunRecord, and publish start command in one Lua script."""
+        recovery_plan: Optional[RecoveryPlan] = None,
+        previous_control_run_id: Optional[str] = None,
+        cooperation: Optional[CooperationPlan] = None,
+    ) -> Optional[RunCreationResult]:
+        """原子创建并发布 START。有摘要时返回创建或重入的记录，旧入口仍返回 None。"""
         if (
             self._redis is not command_queue._redis
             or self.namespace != command_queue.namespace
@@ -2434,36 +2795,55 @@ class RedisRunStore(RunStore):
                 "on the same Redis client and namespace hash slot"
             )
         quota_arg = -1 if max_active_runs is None else int(max_active_runs)
-        res = int(
-            self._script_create_and_publish(
-                keys=[
-                    self._run_key(record.run_id),
-                    self._created_key,
-                    self._status_keys[RunStatus.QUEUED],
-                    self._status_keys[RunStatus.RUNNING],
-                    self._status_keys[RunStatus.STOPPING],
-                    self._status_keys[record.status],
-                    self._status_keys[RunStatus.SUCCEEDED],
-                    self._status_keys[RunStatus.FAILED],
-                    self._status_keys[RunStatus.STOPPED],
-                    self._lease_exp_key,
-                    self._queued_key,
-                    command_queue._key,
-                    command_queue._payload_key,
-                    command_queue._meta_key,
-                    command_queue._acked_key,
-                ],
-                args=[
-                    record.run_id,
-                    self._encode_record(record),
-                    quota_arg,
-                    self._ttl_arg(),
-                    start_cmd.command_id,
-                    safe_dumps(start_cmd.to_dict()),
-                    max(1, int(start_cmd.max_attempts or 5)),
-                    command_queue._acked_ttl,
-                ],
+        keys = [
+            self._run_key(record.run_id),
+            self._created_key,
+            self._status_keys[RunStatus.QUEUED],
+            self._status_keys[RunStatus.RUNNING],
+            self._status_keys[RunStatus.STOPPING],
+            self._status_keys[record.status],
+            self._status_keys[RunStatus.SUCCEEDED],
+            self._status_keys[RunStatus.FAILED],
+            self._status_keys[RunStatus.STOPPED],
+            self._lease_exp_key,
+            self._queued_key,
+            command_queue._key,
+            command_queue._payload_key,
+            command_queue._meta_key,
+            command_queue._acked_key,
+        ]
+        if record.request_digest is not None:
+            # 只保留调用方已使用的 ID。终态和命令墓碑清理不能重新开放这些 ID。
+            keys.append(f"{self._prefix}:runs:once")
+        recovery_args: List[Any] = []
+        if record.has_seed_plan or (previous_control_run_id is not None and recovery_plan is None):
+            raise RecoveryRejectedError("禁止使用外部指定的恢复进度")
+        if cooperation is not None:
+            if not record.request_digest or recovery_plan is not None:
+                raise ValueError("协作须独立创建并提供冻结摘要")
+            record = replace(record, cooperation=cooperation, cooperation_attempt=uuid.uuid4().hex)
+            keys.append(f"{self._prefix}:runs:seed_counts")
+            recovery_args = [
+                safe_dumps([cooperation.binding_id, cooperation.snapshot_id]), cooperation.seed_count,
+                "", "", f"group:{cooperation.runtime_run_id}", cooperation.identity(record.spider_name, record.parameters),
+            ]
+        if recovery_plan is not None:
+            record, recovery_args = self._prepare_recovery(
+                record, recovery_plan, previous_control_run_id, keys
             )
+        res = self._script_create_and_publish(
+            keys=keys,
+            args=[
+                record.run_id,
+                self._encode_record(record),
+                quota_arg,
+                self._ttl_arg(),
+                start_cmd.command_id,
+                safe_dumps(start_cmd.to_dict()),
+                max(1, int(start_cmd.max_attempts or 5)),
+                command_queue._acked_ttl,
+                *recovery_args,
+            ],
         )
         if res == -2:
             raise RunAlreadyExistsError(f"Run already exists: {record.run_id!r}")
@@ -2471,6 +2851,47 @@ class RedisRunStore(RunStore):
             raise QuotaExceededError(
                 f"Active run quota exceeded (limit={max_active_runs})"
             )
+        if record.request_digest is None:
+            return None
+        if res == -3:
+            raise RunCreationUnconfirmedError("原控制 ID 已使用或存在无法核实的历史记录")
+        if res == -4:
+            raise RecoveryRejectedError("前序缺证、已被绑定、快照数量冲突或恢复身份不符")
+        if res == -5:
+            raise RunIdentityConflictError("组 ID 已绑定不同的协作身份")
+        return self._creation_result(record, res, recovery_plan, previous_control_run_id)
+
+    def _creation_result(
+        self, request: RunRecord, response: Any, plan: Optional[RecoveryPlan],
+        previous_id: Optional[str],
+    ) -> RunCreationResult:
+        # 使用脚本在判重时读到的同一份记录，不在脚本外重新读取或保存。
+        if not isinstance(response, list) or len(response) != 2 or response[0] not in (0, 1):
+            raise RunCreationUnconfirmedError("Redis 未返回可核实的创建结果")
+        try:
+            stored = self._decode_record(response[1])
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            raise RunCreationUnconfirmedError("持久化的创建记录无法核实") from exc
+        if stored.has_recovery and (stored.run_context is None or not stored.seed_generation):
+            raise RunCreationUnconfirmedError("历史恢复身份不完整")
+        if stored.has_cooperation and (
+            not stored.cooperation or not stored.cooperation_attempt or not stored.cooperation_control_source
+        ):
+            raise RunCreationUnconfirmedError("历史协作缺少成员创建身份")
+        if not stored.request_digest:
+            raise RunCreationUnconfirmedError("原记录缺少请求摘要")
+        if (
+            stored.run_id != request.run_id
+            or stored.request_digest != request.request_digest
+            or stored.spider_name != request.spider_name
+            or stored.cooperation != request.cooperation
+            or (stored.run_context.plan if stored.run_context else None) != plan
+            or (stored.run_context.previous_control_run_id if stored.run_context else None) != previous_id
+            # Python 相等比较会把 true、1 和 1.0 混同。
+            or safe_dumps(stored.parameters) != safe_dumps(request.parameters)
+        ):
+            raise RunIdentityConflictError("控制 ID 已绑定不同的请求身份")
+        return RunCreationResult(record=stored, created=response[0] == 1)
 
     def get(self, run_id: str) -> Optional[RunRecord]:
         raw = self._redis.get(self._run_key(run_id))
@@ -2749,11 +3170,22 @@ class RedisRunStore(RunStore):
             raw_str = _decode_str(raw)
             current = self._decode_record(raw_str)
             old_status = current.status
+            previous_proof = current.exit_proof
+            recovery_fields = safe_dumps(current._seed_fields()) if current.has_seed_plan else None
+            identity = (current.run_id, current.spider_name, current.request_digest)
+            parameters = safe_dumps(current.parameters) if recovery_fields else None
             if expected_statuses is not None and old_status not in expected_statuses:
                 return current, False
             if updater(current) is False:
                 return current, False
             new_status = current.status
+            updated_fields = safe_dumps(current._seed_fields()) if current.has_seed_plan else None
+            if recovery_fields != updated_fields or (recovery_fields and (
+                identity != (current.run_id, current.spider_name, current.request_digest)
+                or parameters != safe_dumps(current.parameters)
+                or (new_status == RunStatus.SUCCEEDED and not current.seed_complete)
+            )):
+                raise RecoveryRejectedError("通用状态迁移不得修改恢复身份、投种进度或跳过完成条件")
             serialized = self._encode_record(current)
             lease_score = (
                 float(current.owner_lease_expires_at)
@@ -2779,6 +3211,8 @@ class RedisRunStore(RunStore):
                         new_status.value,
                         float(current.created_at or 0.0),
                         lease_score,
+                        "1" if (previous_proof is None and current.exit_proof is not None
+                                and current.termination_fenced_epoch < current.owner_epoch) else "0",
                     ],
                 )
             )
@@ -2976,6 +3410,43 @@ class RedisRunStore(RunStore):
             return None, False
         rec = self._decode_record(raw)
         return rec, status == "released"
+
+    def _report_seed_progress(
+        self, context: RunContext | CooperationMember, *, owner_epoch: int, activation_token: str,
+        cursor: int, complete: bool, intent: str = "", confirmed: str = "", dataset: str = "",
+        member: Optional[RunRecord] = None, check_member: bool = False, verify_control_source: bool = False,
+    ) -> RunRecord:
+        """仅由已激活 Worker 在确认队列证据后推进。相同位置用于写入前查权。"""
+        context.validate_progress(cursor, complete)
+        if type(owner_epoch) is not int or owner_epoch <= 0 or not activation_token:
+            raise RecoveryRejectedError("缺少有效 Worker 身份")
+        plan = context.plan
+        if isinstance(context, CooperationMember):
+            if not member or not member.cooperation_attempt or not member.request_digest or (
+                not check_member and not member.seed_generation
+            ):
+                raise RecoveryRejectedError("缺少协作执行身份")
+            binding = [
+                safe_dumps(context.plan.to_dict()), member.seed_generation or "", member.cooperation_attempt,
+                member.request_digest, safe_dumps(member.parameters), member.spider_name,
+                member.cooperation_control_source or "", int(verify_control_source),
+            ]
+            previous, offset, mode = "", 0, ""
+        else:
+            binding = [""]
+            previous, offset, mode = context.previous_control_run_id or "", context.resume_from, context.plan.mode
+        reply = self._script_worker_event(
+            keys=[self._run_key(context.control_run_id)],
+            args=[
+                "check_member" if check_member else "seed", activation_token, owner_epoch,
+                context.control_run_id, cursor, int(complete),
+                context.runtime_run_id, previous, offset, mode,
+                plan.binding_id, plan.snapshot_id, plan.seed_count, intent, confirmed, dataset, *binding,
+            ],
+        )
+        if _decode_str(reply[0]) != "ok":
+            raise RecoveryRejectedError("当前所有权、恢复计划或投种进度已失效")
+        return self._decode_record(reply[1])
 
     def record_worker_heartbeat(
         self,

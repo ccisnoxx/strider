@@ -1,72 +1,85 @@
-# -*- coding: utf-8 -*-
-"""
-Unified Sink Router, per-sink isolated workers, circuit breaker, cooperative
-timeout/cancellation, and explicit SinkCommitStatus state machine.
+"""Sink 路由和执行调度。保留原导入，分段、进度和提交规则由交付模块维护。"""
 
-Key guarantees:
-- Every Sink execution path (`pipelines`, `pipeline_factory`, static `pipeline_routes`,
-  and bounded legacy `item.pipelines`) flows through `_SinkRouter` + `_PerSinkWorker`
-  with bounded queues, circuit breakers, cooperative deadline propagation, and safe shutdown.
-- Progress persistence failures after a successful external write are NEVER swallowed:
-  after bounded local retries, they surface as `SinkCommitStatus.COMMITTED_BUT_PROGRESS_UNKNOWN`.
-- Timeouts distinguish queued timeouts (writer never invoked -> safe `SinkTimeoutError`)
-  from in-flight write timeouts (writer already entered -> `SinkInFlightTimeoutError` /
-  `COMMITTED_BUT_PROGRESS_UNKNOWN`), so Runtime routes transactional/native-idempotent sinks
-  to safe NACK retry and parks non-idempotent sinks in the Queue Uncertainty store.
-- Stable `pipeline_id` resolution removes positional `{idx}:` prefixes and rejects duplicate
-  IDs within a route at startup.
-"""
-
-from collections import OrderedDict, deque
+import hashlib
+import threading
+import time
+import warnings
+from weakref import WeakValueDictionary
+from collections import Counter, OrderedDict, deque
+from copy import deepcopy
+from contextlib import contextmanager, nullcontext
 from concurrent.futures import (
     Future,
     InvalidStateError as FutureInvalidStateError,
     TimeoutError as FutureTimeoutError,
 )
-from dataclasses import dataclass
-from enum import Enum
-import hashlib
-import json
-import threading
-import time
-from typing import (
-    Any,
-    Callable,
-    Dict,
-    Iterable,
-    List,
-    Mapping,
-    Optional,
-    Sequence,
-    Set,
-    Tuple,
-)
-import warnings
+from typing import Any, Callable, Dict, Iterator, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
 
+from strider.core.delivery_snapshot import (
+    _canonical_payload_digest as _canonical_payload_digest,
+    compute_children_digest as compute_children_digest,
+    compute_result_digest as compute_result_digest,
+)
 from strider.core.exceptions import MigrationError
 from strider.core.schema_limits import (
-    MAX_PIPELINE_ID_LENGTH,
-    validate_bounded_identifier,
+    MAX_PIPELINE_ID_LENGTH as MAX_PIPELINE_ID_LENGTH,
+    validate_bounded_identifier as validate_bounded_identifier,
 )
-from strider.network.item import Item, UpdateItem
-from strider.pipelines import (
-    BasePipeline,
-    DELIVERY_GUARANTEE_AT_LEAST_ONCE,
-    resolve_delivery_guarantee,
+from strider.network.item import Item, UpdateItem as UpdateItem
+from strider.pipelines import BasePipeline, DELIVERY_GUARANTEE_AT_LEAST_ONCE, resolve_delivery_guarantee
+from strider.pipelines.delivery import (
+    SinkCircuitOpenError,
+    SinkCommitResult,
+    SinkCommitStatus,
+    SinkCommitUncertaintyError,
+    SinkInFlightTimeoutError,
+    SinkTimeoutError,
+    _invoke_pipeline_chunk,
+    _ReceiptBindings,
+    _check_native_replay,
+    _check_operation,
+    _versioned_bucket,
+    execute_buckets_for_pipelines as execute_buckets_for_pipelines,
+    execute_pipelines_for_items as execute_pipelines_for_items,
+    register_fingerprints,
+)
+from strider.pipelines.delivery_plan import (
+    ItemDedupPlan as ItemDedupPlan,
+    SeedTargetUnavailable,
+    _PendingRow as _PendingRow,
+    buckets_from_item_events as buckets_from_item_events,
+    normalize_items_into_buckets as normalize_items_into_buckets,
+    prepare_delivery,
+)
+from strider.pipelines.identity import (
+    LegacyNativeKeyError,
+    _route_label as _route_label,
+    compute_chunk_digest as compute_chunk_digest,
+    compute_pipeline_config_version,
+    compute_scoped_item_dedup_key as compute_scoped_item_dedup_key,
+    default_item_key as default_item_key,
+    has_explicit_pipeline_id,
+    item_operation_key as item_operation_key,
+    native_idempotency_key as native_idempotency_key,
+    resolve_pipeline_id,
+)
+from strider.pipelines.progress import (
+    _DeliveryOrder,
+    _persist_pipeline_progress_with_retry,
+    chunk_rows as chunk_rows,
 )
 from strider.pipelines.receipt import (
     IdempotentPipelineWrapper,
     SinkReceiptStore,
     StaleFencingTokenError,
-    default_item_key,
-    native_idempotency_key,
-    item_operation_key,
+    TransactionalPipeline,
     sink_execution_context,
 )
-from strider.queue.base import Lease, QueueBackend, UncertaintyRecord
-from strider.utils.item_serialization import dumps_item_payload
+from strider.queue.base import Lease, QueueBackend, UncertaintyRecord as UncertaintyRecord
+from strider.utils.item_serialization import dumps_item_payload as dumps_item_payload
 from strider.utils.log import log
 from strider.utils.redact import redact_exception, redact_text
+
 
 __all__ = [
     "SinkTimeoutError",
@@ -91,801 +104,6 @@ __all__ = [
     "_SinkRouter",
     "_SinkDispatcher",
 ]
-
-
-class SinkTimeoutError(RuntimeError):
-    """
-    Raised when waiting for a downstream Sink exceeds `sink_timeout_seconds`.
-    Note: `sink_timeout_seconds` enforces a caller wait deadline and signals
-    cooperative cancellation via `SinkExecutionContext`; it cannot forcibly kill
-    a Python thread blocked inside an external C/network syscall.
-    """
-
-
-class SinkCircuitOpenError(RuntimeError):
-    """Raised fast when a downstream Sink's circuit breaker is OPEN."""
-
-
-class SinkCommitStatus(str, Enum):
-    COMMITTED_AND_RECORDED = "committed_and_recorded"
-    COMMITTED_BUT_PROGRESS_UNKNOWN = "committed_but_progress_unknown"
-    FAILED = "failed"
-    STALE = "stale"
-
-
-@dataclass(frozen=True)
-class SinkCommitResult:
-    status: SinkCommitStatus
-    pipeline_id: str
-    progress_key: str
-    delivery_guarantee: str = DELIVERY_GUARANTEE_AT_LEAST_ONCE
-    table: str = ""
-    chunk_digest: str = ""
-    error: Optional[str] = None
-    in_flight_timeout: bool = False
-
-
-class SinkCommitUncertaintyError(RuntimeError):
-    """
-    Raised when an external Sink write succeeded (or timed out while in-flight)
-    and durable Queue progress could not be confirmed.
-    """
-
-    def __init__(self, result: SinkCommitResult, message: Optional[str] = None):
-        self.result = result
-        super().__init__(
-            message
-            or result.error
-            or (
-                f"Sink {result.pipeline_id} entered COMMITTED_BUT_PROGRESS_UNKNOWN "
-                f"(guarantee={result.delivery_guarantee}, in_flight_timeout={result.in_flight_timeout})"
-            )
-        )
-
-
-class SinkInFlightTimeoutError(SinkTimeoutError, SinkCommitUncertaintyError):
-    """
-    Raised when `sink_timeout_seconds` expires AFTER the Sink has already entered
-    `save_items` / `update_items` / `write_with_idempotency_keys`. Subclasses both
-    `SinkTimeoutError` (caller compatibility) and `SinkCommitUncertaintyError`
-    (so Runtime routes by delivery guarantee).
-    """
-
-    def __init__(self, result: SinkCommitResult, message: Optional[str] = None):
-        self.result = result
-        RuntimeError.__init__(
-            self,
-            message
-            or result.error
-            or f"Sink {result.pipeline_id} timed out while write was in flight",
-        )
-
-
-def chunk_rows(rows: List[Dict[str, Any]], batch_size: int) -> Iterable[List[Dict[str, Any]]]:
-    step = max(1, int(batch_size or 1))
-    for i in range(0, len(rows), step):
-        yield rows[i : i + step]
-
-
-def has_explicit_pipeline_id(pipeline: BasePipeline) -> bool:
-    inner = getattr(pipeline, "_inner", pipeline)
-    explicit = getattr(pipeline, "pipeline_id", None) or getattr(
-        inner, "pipeline_id", None
-    )
-    return isinstance(explicit, str) and bool(explicit.strip())
-
-
-def resolve_pipeline_id(pipeline: BasePipeline, route_label: str = "default") -> str:
-    """
-    Resolve a stable, order-independent identifier for a pipeline within a route.
-    Never embeds positional `{idx}:` prefixes so reordering pipelines does not
-    invalidate receipts or progress keys.
-    """
-    inner = getattr(pipeline, "_inner", pipeline)
-    explicit_id = getattr(pipeline, "pipeline_id", None) or getattr(
-        inner, "pipeline_id", None
-    )
-    route = str(route_label or "default").strip() or "default"
-    if isinstance(explicit_id, str) and explicit_id.strip():
-        pid = f"{route}:{explicit_id.strip()}"
-    else:
-        pid = f"{route}:{inner.__class__.__module__}.{inner.__class__.__qualname__}"
-    return validate_bounded_identifier(pid, "pipeline_id", MAX_PIPELINE_ID_LENGTH)
-
-
-def compute_pipeline_config_version(
-    route_pipeline_ids: Mapping[str, Sequence[str]],
-) -> str:
-    """
-    Compute an order-independent fingerprint of the registered static Sink routes
-    and their stable pipeline IDs for inclusion in persisted TaskResult snapshots.
-    """
-    canonical_map = {
-        str(route): sorted({str(pid) for pid in pids})
-        for route, pids in sorted(route_pipeline_ids.items())
-    }
-    raw = json.dumps(
-        canonical_map,
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    )
-    return f"pcv_{hashlib.sha256(raw.encode('utf-8')).hexdigest()[:16]}"
-
-
-def compute_chunk_digest(
-    op: str,
-    table: str,
-    update_keys: Tuple[str, ...],
-    schema_version: str,
-    chunk: List[Dict[str, Any]],
-) -> str:
-    canonical = dumps_item_payload(
-        {
-            "op": op,
-            "table": table,
-            "update_keys": list(update_keys),
-            "schema_version": schema_version,
-            "rows": chunk,
-        },
-    )
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:24]
-
-
-def _canonical_payload_digest(raw_payload: Any) -> str:
-    """Hash a serialized JSON payload canonically so dict key order never drifts across processes."""
-    raw_str = str(raw_payload)
-    try:
-        parsed = json.loads(raw_str)
-    except Exception:
-        return hashlib.sha256(raw_str.encode("utf-8")).hexdigest()
-    canonical = json.dumps(
-        parsed,
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-        allow_nan=False,
-    )
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-
-
-def compute_children_digest(
-    child_entries: List[Dict[str, Any]],
-    *,
-    child_payload_digests: Optional[List[str]] = None,
-) -> str:
-    """Compute a stable digest exclusively over child request entries."""
-    canonical = json.dumps(
-        [
-            {
-                "child_id": c["child_id"],
-                "payload_digest": (
-                    child_payload_digests[idx]
-                    if child_payload_digests is not None
-                    and idx < len(child_payload_digests)
-                    else _canonical_payload_digest(c["payload_json"])
-                ),
-                "priority": c["priority"],
-            }
-            for idx, c in enumerate(child_entries)
-        ],
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-        default=str,
-    )
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:32]
-
-
-def compute_result_digest(
-    child_entries: List[Dict[str, Any]],
-    item_events: List[Dict[str, Any]],
-    *,
-    child_payload_digests: Optional[List[str]] = None,
-    post_commit_events: Optional[List[Dict[str, Any]]] = None,
-    include_task_credentials: bool = False,
-) -> str:
-    payload_obj: Dict[str, Any] = {
-        "children": [
-            {
-                "child_id": c["child_id"],
-                "payload_digest": (
-                    child_payload_digests[idx]
-                    if child_payload_digests is not None
-                    and idx < len(child_payload_digests)
-                    else _canonical_payload_digest(c["payload_json"])
-                ),
-                "priority": c["priority"],
-            }
-            for idx, c in enumerate(child_entries)
-        ],
-        "item_events": [
-            {
-                "operation": ev["operation"],
-                "table": ev["table"],
-                "route_label": ev["route_label"],
-                "update_keys": ev["update_keys"],
-                "schema_version": ev["schema_version"],
-                "rows": ev["rows"],
-            }
-            for ev in item_events
-        ],
-    }
-    if post_commit_events:
-        payload_obj["post_commit_events"] = [
-            {
-                "event_type": ev.get("event_type", ""),
-                "handler_name": ev.get("handler_name", ""),
-                "idempotency_key": ev.get("idempotency_key", ""),
-                "payload": (
-                    {k: v for k, v in ev.get("payload", {}).items()
-                     if k not in ("lease_token", "dispatch_id")}
-                    if ev.get("event_type") == "task_state" and not include_task_credentials
-                    else ev.get("payload", {})
-                ),
-                "max_attempts": int(ev.get("max_attempts", 3)),
-            }
-            for ev in post_commit_events
-        ]
-    canonical = dumps_item_payload(payload_obj)
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:32]
-
-
-def compute_scoped_item_dedup_key(
-    *,
-    table: str,
-    route_label: str,
-    schema_version: str,
-    item_fingerprint: str,
-) -> str:
-    """
-    Build a versioned, table+route+schema scoped dedup key shared by both batch-local
-    and cross-batch `item_dedup` stores so distinct tables or routes never collide.
-    """
-    canonical = json.dumps(
-        {
-            "v": 2,
-            "table": str(table or ""),
-            "route": str(route_label or "default"),
-            "schema_version": str(schema_version or "v1"),
-            "fp": str(item_fingerprint),
-        },
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    )
-    return f"it2:{hashlib.sha256(canonical.encode('utf-8')).hexdigest()[:32]}"
-
-
-@dataclass
-class ItemDedupPlan:
-    """Compact first-attempt selection, independent of mutable global dedup state."""
-
-    raw_digest: str = ""
-    decisions: str = ""
-
-
-def normalize_items_into_buckets(
-    items: List[Item],
-    *,
-    invoke_pre_to_db: bool = True,
-    item_dedup: Optional[Any] = None,
-    allow_legacy_item_pipelines: Optional[bool] = None,
-    dedup_plan: Optional[ItemDedupPlan] = None,
-    replay_decisions: Optional[str] = None,
-) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], bool]:
-    """
-    Aggregate items strictly by the 5-tuple:
-      (operation, table, pipeline_route_id, update_keys, schema_version)
-    so items targeting the same table never leak across default, static `pipeline_routes`,
-    or legacy `item.pipelines` or overwrite each other's UpdateItem update_key.
-
-    Returns `(buckets, serializable_item_events, has_custom_pipelines)`.
-    Static `item.pipeline_routes` do NOT set `has_custom_pipelines` and remain
-    fully replayable in persisted `TaskResult` snapshots.
-
-    When requested, `dedup_plan` records the pre-filter content digest and one
-    selection bit per parsed item. Replays reuse those choices, including rows
-    excluded before the first write, rather than reconsulting mutable dedup state.
-    """
-    if replay_decisions is not None and (
-        len(replay_decisions) != len(items) or set(replay_decisions) - {"0", "1"}
-    ):
-        raise ValueError("Item dedup replay decisions do not match the parsed item list")
-    if invoke_pre_to_db:
-        for item in items:
-            pre_fn = getattr(item, "pre_to_db", None)
-            if callable(pre_fn):
-                pre_fn()
-
-    buckets_by_key: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
-    custom_route_labels: Dict[Tuple[str, ...], str] = {}
-    seen_batch_fps: Set[str] = set()
-    has_custom_pipelines = False
-    raw_digest = hashlib.sha256() if dedup_plan is not None else None
-    decisions: List[str] = []
-
-    for item_index, item in enumerate(items):
-        table = str(item.table_name)
-        is_update = isinstance(item, UpdateItem)
-        operation = "update" if is_update else "save"
-        update_keys: Tuple[str, ...] = (
-            tuple(str(k) for k in (getattr(item, "update_key", None) or ()))
-            if is_update
-            else ()
-        )
-        schema_ver_raw = getattr(item, "__schema_version__", None)
-        if schema_ver_raw is None:
-            schema_ver_raw = getattr(item, "schema_version", 1)
-        schema_version = str(schema_ver_raw)
-
-        raw_custom = getattr(item, "pipelines", None)
-        pipe_list = [p for p in raw_custom if p is not None] if raw_custom else []
-        raw_routes = getattr(item, "pipeline_routes", None)
-        route_names: Tuple[str, ...] = ()
-        if raw_routes:
-            if isinstance(raw_routes, str):
-                cleaned_routes = [raw_routes.strip()] if raw_routes.strip() else []
-            else:
-                cleaned_routes = [
-                    str(r).strip() for r in raw_routes if r is not None and str(r).strip()
-                ]
-            dedup_routes: List[str] = []
-            seen_r: Set[str] = set()
-            for rname in cleaned_routes:
-                if rname not in seen_r:
-                    seen_r.add(rname)
-                    dedup_routes.append(rname)
-            route_names = tuple(dedup_routes)
-
-        if pipe_list and route_names:
-            raise ValueError(
-                f"Item {item.item_name!r} specifies both legacy item.pipelines and static "
-                "item.pipeline_routes; use item.pipeline_routes only."
-            )
-
-        if pipe_list:
-            if allow_legacy_item_pipelines is False:
-                raise MigrationError(
-                    "Dynamic item.pipelines is disabled by default in Runtime V2 to prevent "
-                    "unbounded Sink thread and connection leaks. Register static routes via "
-                    "RuntimeContext(pipeline_routes=...) and set item.pipeline_routes, or pass "
-                    "PipelineConfig(allow_legacy_item_pipelines=True) temporarily during migration."
-                )
-            has_custom_pipelines = True
-            instance_sig = tuple(
-                str(
-                    getattr(p, "pipeline_id", None)
-                    or f"{p.__class__.__module__}.{p.__class__.__qualname__}@{id(p)}"
-                )
-                for p in pipe_list
-            )
-            route_key: Any = ("custom", instance_sig)
-            if instance_sig not in custom_route_labels:
-                explicit_ids: List[str] = [
-                    pid_val.strip()
-                    for p in pipe_list
-                    for pid_val in (getattr(p, "pipeline_id", None),)
-                    if isinstance(pid_val, str) and pid_val.strip()
-                ]
-                if len(explicit_ids) == len(pipe_list):
-                    custom_route_labels[instance_sig] = (
-                        "custom:" + "+".join(explicit_ids)
-                    )
-                else:
-                    custom_route_labels[instance_sig] = (
-                        f"custom_r{len(custom_route_labels)}"
-                    )
-            route_label = custom_route_labels[instance_sig]
-            is_custom = True
-        elif route_names:
-            pipe_list = []
-            route_key = ("routes", route_names)
-            route_label = "routes:" + "+".join(route_names)
-            is_custom = False
-        else:
-            pipe_list = []
-            route_key = "default"
-            route_label = "default"
-            is_custom = False
-
-        row = None
-        if raw_digest is not None:
-            row = dict(item.to_dict)
-            raw = dumps_item_payload(
-                {
-                    "operation": operation,
-                    "table": table,
-                    "route_label": route_label,
-                    "update_keys": update_keys,
-                    "schema_version": schema_version,
-                    "row": row,
-                },
-            ).encode("utf-8")
-            raw_digest.update(str(len(raw)).encode("ascii") + b":" + raw)
-        accepted = replay_decisions is None or replay_decisions[item_index] == "1"
-        fp_to_record: Optional[str] = None
-        if not is_update and item_dedup is not None:
-            fp = item.fingerprint
-            if fp is not None:
-                scoped_fp = compute_scoped_item_dedup_key(
-                    table=table,
-                    route_label=route_label,
-                    schema_version=schema_version,
-                    item_fingerprint=fp,
-                )
-                if replay_decisions is None:
-                    accepted = not (
-                        scoped_fp in seen_batch_fps or item_dedup.get(scoped_fp)
-                    )
-                if accepted:
-                    seen_batch_fps.add(scoped_fp)
-                fp_to_record = scoped_fp
-
-        if dedup_plan is not None:
-            decisions.append("1" if accepted else "0")
-        if not accepted:
-            continue
-
-        bucket_key = (operation, table, route_key, update_keys, schema_version)
-        bucket = buckets_by_key.get(bucket_key)
-        if bucket is None:
-            bucket = {
-                "operation": operation,
-                "table": table,
-                "route_label": route_label,
-                "route_names": route_names,
-                "update_keys": update_keys,
-                "schema_version": schema_version,
-                "rows": [],
-                "fingerprints": [],
-                "is_custom": is_custom,
-                "custom_pipelines": pipe_list,
-            }
-            buckets_by_key[bucket_key] = bucket
-
-        bucket["rows"].append(row if row is not None else dict(item.to_dict))
-        if fp_to_record is not None:
-            bucket["fingerprints"].append(fp_to_record)
-
-    buckets = list(buckets_by_key.values())
-    item_events = [
-        {
-            "operation": b["operation"],
-            "table": b["table"],
-            "route_label": b["route_label"],
-            "route_names": list(b["route_names"]),
-            "update_keys": list(b["update_keys"]),
-            "schema_version": b["schema_version"],
-            "rows": b["rows"],
-            "fingerprints": b["fingerprints"],
-        }
-        for b in buckets
-    ]
-    if dedup_plan is not None and raw_digest is not None:
-        dedup_plan.raw_digest = raw_digest.hexdigest()
-        dedup_plan.decisions = "".join(decisions)
-    return buckets, item_events, has_custom_pipelines
-
-
-def buckets_from_item_events(
-    item_events: Iterable[Dict[str, Any]],
-) -> List[Dict[str, Any]]:
-    buckets: List[Dict[str, Any]] = []
-    for ev in item_events:
-        raw_rnames = ev.get("route_names") or ()
-        route_names = tuple(
-            str(r).strip() for r in raw_rnames if r is not None and str(r).strip()
-        )
-        route_label = str(ev.get("route_label", "default"))
-        if not route_names and route_label.startswith("routes:"):
-            parsed = [p.strip() for p in route_label[len("routes:") :].split("+") if p.strip()]
-            route_names = tuple(parsed)
-        buckets.append(
-            {
-                "operation": str(ev["operation"]),
-                "table": str(ev["table"]),
-                "route_label": route_label,
-                "route_names": route_names,
-                "update_keys": tuple(str(k) for k in (ev.get("update_keys") or ())),
-                "schema_version": str(ev.get("schema_version", "1")),
-                "rows": list(ev.get("rows") or ()),
-                "fingerprints": list(ev.get("fingerprints") or ()),
-                "is_custom": False,
-                "custom_pipelines": [],
-            }
-        )
-    return buckets
-
-
-def _persist_pipeline_progress_with_retry(
-    queue: QueueBackend,
-    request_id: str,
-    progress_key: str,
-    *,
-    lease_token: str,
-    lease: Optional[Lease],
-    retries: int,
-    backoff_seconds: float,
-    cancel_event: Optional[threading.Event] = None,
-) -> Tuple[str, Optional[Exception]]:
-    """
-    Persist chunk commit progress to Queue V2 with bounded local retries.
-    Returns:
-      ("recorded", None) - durably recorded
-      ("stale", None)    - lease rejected by queue or marked stale
-      ("unknown", exc)   - persistence failed after retries (caller MUST NOT treat as success)
-    """
-    attempts = 1 + max(0, int(retries))
-    last_exc: Optional[Exception] = None
-    for idx in range(attempts):
-        if lease is not None and lease.is_stale:
-            return "stale", None
-        try:
-            recorded = queue.record_pipeline_committed(
-                request_id, progress_key, lease_token=lease_token
-            )
-            if recorded is False:
-                if lease is not None:
-                    lease.is_stale = True
-                return "stale", None
-            return "recorded", None
-        except Exception as exc:
-            last_exc = exc
-            if idx + 1 < attempts:
-                if lease is not None and lease.is_stale:
-                    return "stale", None
-                delay = min(0.5, max(0.0, float(backoff_seconds)) * (3 ** idx))
-                if delay > 0:
-                    if cancel_event is not None:
-                        if cancel_event.wait(timeout=delay):
-                            break
-                    else:
-                        time.sleep(delay)
-    return "unknown", last_exc
-
-
-def _invoke_pipeline_chunk(
-    pipeline: BasePipeline,
-    *,
-    op: str,
-    table: str,
-    chunk: List[Dict[str, Any]],
-    update_keys: Tuple[str, ...],
-    execution_context: Any,
-) -> bool:
-    """
-    Invoke a pipeline for a chunk, automatically honoring native
-    `write_with_idempotency_keys` even when no external `SinkReceiptStore` wrapper is attached.
-    """
-    if not isinstance(pipeline, IdempotentPipelineWrapper):
-        native_hook = getattr(pipeline, "write_with_idempotency_keys", None)
-        if callable(native_hook):
-            idem_keys: List[str] = []
-            for idx, row in enumerate(chunk):
-                raw_k = default_item_key(table, row, idx)
-                idem_keys.append(native_idempotency_key(
-                    execution_context.run_id, execution_context.request_id,
-                    item_operation_key(raw_k, op, update_keys),
-                ))
-            return bool(
-                native_hook(
-                    table,
-                    chunk,
-                    idempotency_keys=idem_keys,
-                    execution_context=execution_context,
-                    operation=op,
-                    update_keys=tuple(update_keys or ()),
-                )
-            )
-    if op == "update":
-        return bool(pipeline.update_items(table, chunk, update_keys=update_keys))
-    return bool(pipeline.save_items(table, chunk))
-
-
-def execute_buckets_for_pipelines(
-    default_pipelines: List[BasePipeline],
-    buckets: List[Dict[str, Any]],
-    *,
-    request_id: str,
-    lease_token: str,
-    committed_pipelines: Set[str],
-    queue: QueueBackend,
-    batch_max_size: int,
-    result_digest: str,
-    lease: Optional[Lease] = None,
-    run_id: str = "",
-    item_dedup: Optional[Any] = None,
-    receipt_store: Optional[SinkReceiptStore] = None,
-    progress_persist_retries: int = 2,
-    progress_persist_backoff_seconds: float = 0.05,
-) -> bool:
-    """
-    Direct bucket execution helper retained for compatibility; never swallows
-    progress persistence failures (raises SinkCommitUncertaintyError instead).
-    """
-    if not buckets:
-        return True
-
-    fencing_token = (
-        int(getattr(lease, "fencing_token", 0) or 0) if lease is not None else 0
-    )
-
-    for bucket in buckets:
-        rows: List[Dict[str, Any]] = bucket["rows"]
-        if not rows:
-            continue
-        op: str = bucket["operation"]
-        table: str = bucket["table"]
-        route_label: str = bucket["route_label"]
-        update_keys: Tuple[str, ...] = tuple(bucket["update_keys"])
-        schema_version: str = bucket["schema_version"]
-
-        target_pipelines: Sequence[BasePipeline]
-        if bucket["is_custom"]:
-            raw_custom = bucket["custom_pipelines"]
-            if receipt_store is not None:
-                target_pipelines = [
-                    pipe
-                    if isinstance(pipe, IdempotentPipelineWrapper)
-                    else IdempotentPipelineWrapper(
-                        pipe,
-                        receipt_store,
-                        pipeline_name=resolve_pipeline_id(pipe, route_label),
-                    )
-                    for pipe in raw_custom
-                ]
-            else:
-                target_pipelines = raw_custom
-        else:
-            target_pipelines = default_pipelines
-
-        if not target_pipelines:
-            continue
-
-        keys_sig = ",".join(update_keys)
-        for pipeline in target_pipelines:
-            if lease is not None and lease.is_stale:
-                return False
-
-            pipeline_id = resolve_pipeline_id(pipeline, route_label)
-            guarantee = resolve_delivery_guarantee(pipeline, receipt_store)
-
-            with sink_execution_context(
-                run_id=run_id,
-                request_id=request_id,
-                fencing_token=fencing_token,
-            ) as exec_ctx:
-                for chunk_idx, chunk in enumerate(chunk_rows(
-                    rows, bucket.get("_sink_batch_size", batch_max_size)
-                )):
-                    if lease is not None and lease.is_stale:
-                        return False
-
-                    chunk_digest = compute_chunk_digest(
-                        op, table, update_keys, schema_version, chunk
-                    )
-                    progress_key = (
-                        f"{result_digest}|{pipeline_id}|{op}|{table}|"
-                        f"{keys_sig}|v{schema_version}|{chunk_idx}:{chunk_digest}"
-                    )
-                    if progress_key in committed_pipelines:
-                        continue
-
-                    ok = _invoke_pipeline_chunk(
-                        pipeline,
-                        op=op,
-                        table=table,
-                        chunk=chunk,
-                        update_keys=update_keys,
-                        execution_context=exec_ctx,
-                    )
-                    if not ok:
-                        return False
-
-                    if lease_token:
-                        p_status, p_exc = _persist_pipeline_progress_with_retry(
-                            queue,
-                            request_id,
-                            progress_key,
-                            lease_token=lease_token,
-                            lease=lease,
-                            retries=progress_persist_retries,
-                            backoff_seconds=progress_persist_backoff_seconds,
-                        )
-                        if p_status == "stale":
-                            return False
-                        if p_status == "unknown":
-                            err_msg = (
-                                f"Failed to persist pipeline commit progress after retries "
-                                f"request_id={request_id} progress_key={progress_key}: "
-                                f"{redact_exception(p_exc) if p_exc else 'unknown error'}"
-                            )
-                            log.error(err_msg)
-                            raise SinkCommitUncertaintyError(
-                                SinkCommitResult(
-                                    status=SinkCommitStatus.COMMITTED_BUT_PROGRESS_UNKNOWN,
-                                    pipeline_id=pipeline_id,
-                                    progress_key=progress_key,
-                                    delivery_guarantee=guarantee,
-                                    table=table,
-                                    chunk_digest=chunk_digest,
-                                    error=err_msg,
-                                    in_flight_timeout=False,
-                                )
-                            )
-                    committed_pipelines.add(progress_key)
-
-    if item_dedup is not None:
-        all_fps = [fp for b in buckets for fp in b.get("fingerprints", ())]
-        if all_fps:
-            item_dedup.add(all_fps, skip_check=True)
-
-    return True
-
-
-def execute_pipelines_for_items(
-    pipelines: List[BasePipeline],
-    items: List[Item],
-    *,
-    request_id: str,
-    lease_token: str,
-    committed_pipelines: Set[str],
-    queue: QueueBackend,
-    batch_max_size: int,
-    lease: Optional[Lease] = None,
-    run_id: str = "",
-    item_dedup: Optional[Any] = None,
-    receipt_store: Optional[SinkReceiptStore] = None,
-    buckets: Optional[List[Dict[str, Any]]] = None,
-    result_digest: Optional[str] = None,
-    invoke_pre_to_db: bool = True,
-    allow_legacy_item_pipelines: Optional[bool] = None,
-) -> bool:
-    if buckets is None:
-        if not items:
-            return True
-        buckets, item_events, _ = normalize_items_into_buckets(
-            items,
-            invoke_pre_to_db=invoke_pre_to_db,
-            item_dedup=item_dedup,
-            allow_legacy_item_pipelines=allow_legacy_item_pipelines,
-        )
-        if not buckets:
-            return True
-        effective_digest = result_digest or compute_result_digest([], item_events)
-    else:
-        if not buckets:
-            return True
-        effective_digest = result_digest or compute_result_digest(
-            [],
-            [
-                {
-                    "operation": b["operation"],
-                    "table": b["table"],
-                    "route_label": b["route_label"],
-                    "update_keys": list(b["update_keys"]),
-                    "schema_version": b["schema_version"],
-                    "rows": b["rows"],
-                }
-                for b in buckets
-            ],
-        )
-
-    return execute_buckets_for_pipelines(
-        pipelines,
-        buckets,
-        request_id=request_id,
-        lease_token=lease_token,
-        committed_pipelines=committed_pipelines,
-        queue=queue,
-        batch_max_size=batch_max_size,
-        result_digest=effective_digest,
-        lease=lease,
-        run_id=run_id,
-        item_dedup=item_dedup,
-        receipt_store=receipt_store,
-    )
 
 
 class _SinkCircuitBreaker:
@@ -1043,8 +261,12 @@ class _PerSinkWorker:
         self._pending: deque = deque()
         self._thread: Optional[threading.Thread] = None
         self._closed = False
+        self._draining = False
+        self._output_refs = 0
         self._exited = False
         self._active_pipeline_closed = False
+        self._overrides: Dict[int, BasePipeline] = {}
+        self.close_failed = False
 
     def _ensure_started_locked(self) -> None:
         if self._closed:
@@ -1057,14 +279,17 @@ class _PerSinkWorker:
             )
             self._thread.start()
 
-    @staticmethod
-    def _close_single_pipeline(pipe: Optional[BasePipeline]) -> None:
+    def _close_single_pipeline(self, pipe: Optional[BasePipeline]) -> None:
         if pipe is None:
             return
         try:
-            pipe.close()
-        except Exception:
-            pass
+            inner = _physical_pipeline(pipe)
+            # 淘汰与退出都要等已经进入的事务能力探测结束。
+            with inner._binding_lock if isinstance(inner, TransactionalPipeline) else nullcontext():
+                pipe.close()
+        except Exception as exc:
+            self.close_failed = True
+            log.warning("Sink %s close failed: %s", self.sink_id, redact_exception(exc))
 
     def _close_pipeline_once(self) -> None:
         if not self._owns_pipeline:
@@ -1074,6 +299,10 @@ class _PerSinkWorker:
                 return
             self._active_pipeline_closed = True
             pipe = self.pipeline
+            overrides = list(self._overrides.values())
+            self._overrides.clear()
+        for other in overrides:
+            self._close_single_pipeline(other)
         self._close_single_pipeline(pipe)
 
     def replace_active_pipeline(
@@ -1085,34 +314,30 @@ class _PerSinkWorker:
         pipeline. Guarantees every evicted pipeline is closed exactly once without
         relying on GC-reusable `id()` caches.
         """
-        close_now_pipe: Optional[BasePipeline] = None
         with self._cond:
+            self._ensure_started_locked()
             old_pipe = self.pipeline
             self.pipeline = new_pipeline
             self.delivery_guarantee = delivery_guarantee
             if old_pipe is not None and old_pipe is not new_pipeline:
-                if self._closed or self._thread is None:
-                    close_now_pipe = old_pipe
-                else:
-                    self._pending.append((None, {"_retire_pipeline": old_pipe}))
-                    self._cond.notify()
-        if close_now_pipe is not None:
-            self._close_single_pipeline(close_now_pipe)
+                self._pending.append((None, {"_retire_pipeline": old_pipe}))
+                self._cond.notify()
+
+    def _own_override(self, pipe: BasePipeline) -> None:
+        # 从接收到淘汰或退出，实例始终归执行线程负责，异常退出也走同一清理路径。
+        with self._cond:
+            if self._closed:
+                raise RuntimeError(f"SinkWorker {self.sink_id} is closed")
+            self._overrides[id(pipe)] = pipe
 
     def schedule_retire_override_pipeline(self, old_pipeline: BasePipeline) -> None:
-        """
-        Schedule `old_pipeline.close()` in FIFO order on this worker thread after all
-        chunks already queued for an ephemeral overflow `pipeline_override` finish.
-        """
-        close_now = False
         with self._cond:
-            if self._closed or self._thread is None:
-                close_now = True
-            else:
-                self._pending.append((None, {"_retire_pipeline": old_pipeline}))
-                self._cond.notify()
-        if close_now:
-            self._close_single_pipeline(old_pipeline)
+            if self._closed:
+                return  # 退出清理已经接管全部剩余实例。
+            self._ensure_started_locked()
+            pipe = self._overrides.pop(id(old_pipeline))
+            self._pending.append((None, {"_retire_pipeline": pipe}))
+            self._cond.notify()
 
     def _settle_breaker(self, job: Dict[str, Any], outcome: str, reason: str = "") -> None:
         """Atomically settle circuit-breaker state for a job at most once across caller & worker."""
@@ -1180,6 +405,8 @@ class _PerSinkWorker:
         ok = False
 
         for attempt_idx in range(attempts_total):
+            if job["before_write"] is not None:
+                job["before_write"]()
             with state_lock:
                 if (
                     abandoned.is_set()
@@ -1207,6 +434,11 @@ class _PerSinkWorker:
                     fencing_token=fencing_token,
                     deadline=deadline,
                     cancel_event=cancel_event,
+                    ordered_keys=job["ordered_keys"],
+                    seed_item_keys=job["seed_item_keys"],
+                    legacy_native_keys=job["legacy_native_keys"],
+                    before_write=job["before_write"],
+                    target="" if job["single_default_target"] or job["legacy_native_keys"] else effective_pid,
                 ) as exec_ctx:
                     ok = _invoke_pipeline_chunk(
                         pipeline,
@@ -1347,7 +579,7 @@ class _PerSinkWorker:
                             future.set_exception(exc)
                         except FutureInvalidStateError:
                             pass
-                    raise
+                    return  # 原始异常已通过 future 传给调用方。
         finally:
             with self._cond:
                 self._closed = True
@@ -1366,6 +598,10 @@ class _PerSinkWorker:
                         )
                     except FutureInvalidStateError:
                         pass
+            # 未捕获异常时先唤醒所有排队调用者，再等已经保留的输出释放。
+            # 这些调用会收到已关闭错误，不能在资源已关闭后继续提交。
+            with self._cond:
+                self._cond.wait_for(lambda: self._output_refs == 0)
             self._close_pipeline_once()
             if self._on_exit is not None:
                 try:
@@ -1392,11 +628,18 @@ class _PerSinkWorker:
         stop_event: Optional[threading.Event] = None,
         timeout_seconds: Optional[float] = None,
         chunk_digest: str = "",
+        ordered_keys: Tuple[str, ...] = (),
+        seed_item_keys: Tuple[str, ...] = (),
+        single_default_target: bool = False,
+        legacy_native_keys: bool = False,
+        before_write: Optional[Callable[[], None]] = None,
         logical_pipeline_id: Optional[str] = None,
         pipeline_override: Optional[BasePipeline] = None,
         delivery_guarantee_override: Optional[str] = None,
         breaker_override: Optional[_SinkCircuitBreaker] = None,
     ) -> SinkCommitResult:
+        if threading.current_thread() is self._thread:
+            raise RuntimeError(f"Recursive submission to SinkWorker {self.sink_id}")
         breaker = breaker_override or self._breaker
         allowed, reason, is_probe = breaker.allow_request()
         if not allowed:
@@ -1424,6 +667,11 @@ class _PerSinkWorker:
             "table": table,
             "chunk": chunk,
             "chunk_digest": chunk_digest,
+            "ordered_keys": ordered_keys,
+            "seed_item_keys": seed_item_keys,
+            "single_default_target": single_default_target,
+            "before_write": before_write,
+            "legacy_native_keys": legacy_native_keys,
             "update_keys": update_keys,
             "request_id": request_id,
             "lease_token": lease_token,
@@ -1589,6 +837,7 @@ class _PerSinkWorker:
         stop_event: Optional[threading.Event] = None,
         timeout_seconds: Optional[float] = None,
         chunk_digest: str = "",
+        ordered_keys: Tuple[str, ...] = (),
         logical_pipeline_id: Optional[str] = None,
         pipeline_override: Optional[BasePipeline] = None,
         delivery_guarantee_override: Optional[str] = None,
@@ -1608,6 +857,7 @@ class _PerSinkWorker:
             stop_event=stop_event,
             timeout_seconds=timeout_seconds,
             chunk_digest=chunk_digest,
+            ordered_keys=ordered_keys,
             logical_pipeline_id=logical_pipeline_id,
             pipeline_override=pipeline_override,
             delivery_guarantee_override=delivery_guarantee_override,
@@ -1620,9 +870,29 @@ class _PerSinkWorker:
             raise SinkCommitUncertaintyError(res)
         return False
 
-    def begin_close(self) -> Optional[threading.Thread]:
+    def retain_output(self) -> None:
         with self._cond:
-            self._closed = True
+            if self._closed or self._draining:
+                raise RuntimeError(f"SinkWorker {self.sink_id} is closed")
+            self._output_refs += 1
+
+    def release_output(self) -> None:
+        with self._cond:
+            self._output_refs -= 1
+            if not self._output_refs:
+                if self._draining:
+                    self._closed = True
+                self._cond.notify_all()
+
+    def begin_close(self, *, bounded: bool = False) -> Optional[threading.Thread]:
+        with self._cond:
+            # A never-used pipeline can block in close() just like an active one.
+            if bounded and not self._closed and self._thread is None:
+                self._ensure_started_locked()
+            # 关闭时拒绝新输出。已在子发布前取得的保留权覆盖后续分段提交。
+            self._draining = True
+            if not self._output_refs:
+                self._closed = True
             thread = self._thread
             pending_retire = [
                 job["_retire_pipeline"]
@@ -1650,6 +920,36 @@ class _PerSinkWorker:
             snap["thread_alive"] = self._thread is not None and self._thread.is_alive()
             snap["delivery_guarantee"] = self.delivery_guarantee
         return snap
+
+
+def _physical_pipeline(pipe: BasePipeline) -> BasePipeline:
+    while isinstance(pipe, IdempotentPipelineWrapper):
+        pipe = pipe._inner
+    return pipe
+
+
+class _CustomTarget(NamedTuple):
+    pid: str
+    pipe: BasePipeline
+    guarantee: str
+
+    @property
+    def instance(self) -> int:
+        return id(_physical_pipeline(self.pipe))
+
+
+class _StaticTarget(NamedTuple):
+    """逻辑目标保留自身包装和熔断状态，物理写入与关闭由同一线程持有。"""
+    pid: str
+    worker: _PerSinkWorker
+    pipe: BasePipeline
+    guarantee: str
+    breaker: _SinkCircuitBreaker
+
+
+class _SegmentTargets(NamedTuple):
+    static: List[_StaticTarget]
+    custom: List[_CustomTarget]
 
 
 class _SinkRouter:
@@ -1737,14 +1037,15 @@ class _SinkRouter:
 
         self._lock = threading.Lock()
         self._closing = False
-        self._alive_on_close: Set[_PerSinkWorker] = set()
-        self._on_all_exited: Optional[Callable[[], None]] = None
         self._legacy_warned = False
 
-        self._default_slots: List[List[Tuple[str, _PerSinkWorker]]] = []
-        self._named_route_slots: Dict[str, List[List[Tuple[str, _PerSinkWorker]]]] = {}
+        self._static_workers: Dict[int, _PerSinkWorker] = {}
+        self._default_slots: List[List[_StaticTarget]] = []
+        self._named_route_slots: Dict[str, List[List[_StaticTarget]]] = {}
         self._custom_workers: "OrderedDict[int, _PerSinkWorker]" = OrderedDict()
-        self._custom_slot_pipes: Dict[int, BasePipeline] = {}
+        self._custom_overflow: Dict[int, Tuple[_PerSinkWorker, BasePipeline]] = {}
+        self._idle_overflow: OrderedDict[int, None] = OrderedDict()
+        self._retired: WeakValueDictionary[int, BasePipeline] = WeakValueDictionary()
         self._custom_pins: Dict[int, int] = {}
         self._legacy_breakers: "OrderedDict[str, _SinkCircuitBreaker]" = OrderedDict()
 
@@ -1773,7 +1074,7 @@ class _SinkRouter:
                     )
                     self._default_slots.append(slot_entries)
                 if self._default_slots:
-                    route_pid_map["default"] = [pid for pid, _ in self._default_slots[0]]
+                    route_pid_map["default"] = [t.pid for t in self._default_slots[0]]
             elif pipelines:
                 slot_entries = self._build_route_slot(
                     list(pipelines),
@@ -1784,7 +1085,7 @@ class _SinkRouter:
                     at_least_once_sinks=at_least_once_sinks,
                 )
                 self._default_slots.append(slot_entries)
-                route_pid_map["default"] = [pid for pid, _ in slot_entries]
+                route_pid_map["default"] = [t.pid for t in slot_entries]
 
             # 2. Build static named pipeline_routes
             if pipeline_routes:
@@ -1804,7 +1105,9 @@ class _SinkRouter:
                             "pipeline_routes cannot redefine 'default' when default pipelines "
                             "or pipeline_factory are also configured."
                         )
-                    slots: List[List[Tuple[str, _PerSinkWorker]]] = []
+                    if rname in self._named_route_slots:
+                        raise ValueError(f"Duplicate normalized pipeline route {rname!r}")
+                    slots: List[List[_StaticTarget]] = []
                     if callable(spec) and not isinstance(spec, BasePipeline):
                         slot_count = self._sink_concurrency
                         for slot_idx in range(slot_count):
@@ -1841,26 +1144,27 @@ class _SinkRouter:
                     else:
                         self._named_route_slots[rname] = slots
                     if slots:
-                        route_pid_map[rname] = [pid for pid, _ in slots[0]]
+                        route_pid_map[rname] = [t.pid for t in slots[0]]
+            self._validate_targets()
         except Exception:
             worker_owned_ids: Set[int] = set()
             for w in created_workers:
-                worker_owned_ids.add(id(w.pipeline))
-                inner = getattr(w.pipeline, "_inner", None)
-                if inner is not None:
-                    worker_owned_ids.add(id(inner))
+                worker_owned_ids.add(id(_physical_pipeline(w.pipeline)))
                 w.begin_close()
             for pipe in owned_factory_pipes:
-                if id(pipe) not in worker_owned_ids:
+                physical = id(_physical_pipeline(pipe))
+                if physical not in worker_owned_ids:
+                    worker_owned_ids.add(physical)
                     try:
                         pipe.close()
                     except Exception:
                         pass
             raise
 
-        self._default_workers: List[Tuple[str, _PerSinkWorker]] = (
+        self._default_workers: List[_StaticTarget] = (
             list(self._default_slots[0]) if self._default_slots else []
         )
+        self._single_default = self._default_workers[0].pid if len(self._default_workers) == 1 else None
         self.pipeline_config_version: str = compute_pipeline_config_version(route_pid_map)
 
         if at_least_once_sinks:
@@ -1899,12 +1203,36 @@ class _SinkRouter:
             f"got {type(spec).__name__}"
         )
 
+    def _validate_targets(self) -> None:
+        """Replicas must describe exactly the same targets before any worker starts."""
+        owners: Dict[str, str] = {}
+        receipt_owners: Dict[str, str] = {}
+        for route, slots in [("default", self._default_slots), *self._named_route_slots.items()]:
+            expected = None
+            for slot in slots:
+                current = {}
+                for target in slot:
+                    pid, pipe = target.pid, target.pipe
+                    if owners.setdefault(pid, route) != route:
+                        raise ValueError(f"Conflicting pipeline_id {pid!r} in route {route!r}")
+                    receipt = pipe._pipeline_name if isinstance(pipe, IdempotentPipelineWrapper) else None
+                    if receipt and receipt_owners.setdefault(receipt, pid) != pid:
+                        raise ValueError(f"Conflicting receipt pipeline_name {receipt!r} in route {route!r}")
+                    current[pid] = (receipt, target.guarantee)
+                if expected is not None and current != expected:
+                    raise ValueError(f"Inconsistent pipeline identities across slots of route {route!r}")
+                expected = current
+        self._static_ids = set(owners)
+        self._receipt_owners = receipt_owners
+
     def _validate_and_wrap_pipeline(
         self,
         pipe: BasePipeline,
         *,
         route_name: str,
     ) -> Tuple[str, BasePipeline, str]:
+        if isinstance(pipe, IdempotentPipelineWrapper) and isinstance(pipe._inner, IdempotentPipelineWrapper):
+            raise MigrationError(f"Unsupported nested receipt wrappers for route={route_name!r}")
         pid = resolve_pipeline_id(pipe, route_name)
         wrapper_store = (
             getattr(pipe, "_store", None)
@@ -1963,8 +1291,8 @@ class _SinkRouter:
         total_slots: int,
         created_workers: List[_PerSinkWorker],
         at_least_once_sinks: List[str],
-    ) -> List[Tuple[str, _PerSinkWorker]]:
-        slot_entries: List[Tuple[str, _PerSinkWorker]] = []
+    ) -> List[_StaticTarget]:
+        slot_entries: List[_StaticTarget] = []
         seen_pids: Set[str] = set()
         for pipe_idx, raw_pipe in enumerate(raw_pipelines):
             pid, effective, guarantee = self._validate_and_wrap_pipeline(
@@ -1976,28 +1304,34 @@ class _SinkRouter:
                     "assign distinct explicit `pipeline_id` values to multiple pipelines of the same class."
                 )
             seen_pids.add(pid)
-            if len(created_workers) >= self._max_sink_workers:
-                raise ValueError(
-                    f"Total Sink workers would exceed max_sink_workers={self._max_sink_workers} "
-                    f"while registering {pid!r}"
-                )
             if guarantee == DELIVERY_GUARANTEE_AT_LEAST_ONCE:
                 at_least_once_sinks.append(pid)
             worker_sink_id = f"{pid}#slot{slot_idx}" if total_slots > 1 else pid
-            thread_name = (
-                f"{self._spider_name}-sink-{route_name}-s{slot_idx}-{pipe_idx}"
-                if total_slots > 1 or route_name != "default"
-                else f"{self._spider_name}-sink-{pipe_idx}"
-            )
-            worker = self._make_worker(
-                effective,
-                sink_id=worker_sink_id,
-                thread_name=thread_name,
-                delivery_guarantee=guarantee,
-                owns_pipeline=True,
-            )
-            created_workers.append(worker)
-            slot_entries.append((pid, worker))
+            instance = id(_physical_pipeline(effective))
+            worker = self._static_workers.get(instance)
+            if worker is None:
+                if len(created_workers) >= self._max_sink_workers:
+                    raise ValueError(
+                        f"Total Sink workers would exceed max_sink_workers={self._max_sink_workers} "
+                        f"while registering {pid!r}"
+                    )
+                thread_name = (
+                    f"{self._spider_name}-sink-{route_name}-s{slot_idx}-{pipe_idx}"
+                    if total_slots > 1 or route_name != "default"
+                    else f"{self._spider_name}-sink-{pipe_idx}"
+                )
+                worker = self._make_worker(
+                    effective, sink_id=worker_sink_id, thread_name=thread_name,
+                    delivery_guarantee=guarantee, owns_pipeline=True,
+                )
+                self._static_workers[instance] = worker
+                created_workers.append(worker)
+                breaker = worker._breaker
+            else:
+                breaker = _SinkCircuitBreaker(
+                    worker_sink_id, failure_threshold=self._failure_threshold, recovery_seconds=self._recovery_seconds
+                )
+            slot_entries.append(_StaticTarget(pid, worker, effective, guarantee, breaker))
         return slot_entries
 
     def _make_worker(
@@ -2023,7 +1357,6 @@ class _SinkRouter:
             retry_backoff_seconds=self._retry_backoff_seconds,
             progress_persist_retries=self._progress_persist_retries,
             progress_persist_backoff_seconds=self._progress_persist_backoff_seconds,
-            on_exit=self._handle_worker_exited,
         )
 
     @property
@@ -2033,7 +1366,50 @@ class _SinkRouter:
     @property
     def default_pipelines(self) -> List[BasePipeline]:
         """Public read-only snapshot of default-route pipeline instances."""
-        return [w.pipeline for _, w in self._default_workers]
+        return [t.pipe for t in self._default_workers]
+
+    def seed_targets(self, bucket: Dict[str, Any], *, request_id: str, order: _DeliveryOrder) -> List[Dict[str, str]]:
+        """固化实际目标及交付保证。任务接管时在第一笔写入之前核对全部分段。"""
+        targets = []
+        size = bucket["_sink_batch_size"]
+        prepared = bucket.setdefault("_seed_item_keys", {})
+
+        def add(name: str, pid: str, pipe: BasePipeline, guarantee: str) -> None:
+            wrapper = pipe if isinstance(pipe, IdempotentPipelineWrapper) else None
+            store = wrapper._store if wrapper else self._receipt_store
+            custom = wrapper is not None and wrapper._item_key_fn is not default_item_key
+            chunks = []
+            for i, (rows, _, _, ordered) in enumerate(order.chunks(bucket, pid, "", size)):
+                if pid in prepared:
+                    chunks.append(prepared[pid][i])
+                    continue
+                raw = ordered
+                if wrapper and custom:
+                    raw = tuple(str(wrapper._item_key_fn(bucket["table"], deepcopy(row), j))
+                                for j, row in enumerate(rows))
+                chunks.append(tuple(item_operation_key(k, bucket["operation"], bucket["update_keys"]) for k in raw))
+            prepared[pid] = tuple(chunks)
+            # 仅持久化分块键的摘要。实际键只在本次交付内复用，避免二次调用业务函数。
+            evidence = [pid, bucket["table"], bucket["operation"], bucket["update_keys"], size,
+                        store.receipt_scope if store is not None else "", custom, chunks]
+            targets.append(dict(name=name, target=pid, receipt=getattr(pipe, "_pipeline_name", pid),
+                                guarantee=guarantee, key_evidence=hashlib.sha256(
+                                    dumps_item_payload(evidence).encode()).hexdigest()))
+
+        if bucket["is_custom"]:
+            for pipe in bucket["custom_pipelines"]:
+                inner = _physical_pipeline(pipe)
+                explicit = getattr(pipe, "pipeline_id", None) or getattr(inner, "pipeline_id", None)
+                pid = resolve_pipeline_id(pipe, bucket["route_label"])
+                store = pipe._store if isinstance(pipe, IdempotentPipelineWrapper) else self._receipt_store
+                add(explicit.strip() if isinstance(explicit, str) else "", pid, pipe,
+                    self._dynamic_guarantee(pipe, store))
+        else:
+            for route in bucket["route_names"] or ("default",):
+                slots = self._default_slots if route == "default" else self._named_route_slots.get(route)
+                for t in self._select_slot(slots or [], request_id):
+                    add(route, t.pid, t.pipe, t.guarantee)
+        return targets
 
     def has_route(self, route_name: str) -> bool:
         if route_name == "default":
@@ -2042,9 +1418,9 @@ class _SinkRouter:
 
     @staticmethod
     def _select_slot(
-        slots: List[List[Tuple[str, _PerSinkWorker]]],
+        slots: List[List[_StaticTarget]],
         request_id: str,
-    ) -> List[Tuple[str, _PerSinkWorker]]:
+    ) -> List[_StaticTarget]:
         if not slots:
             return []
         if len(slots) == 1:
@@ -2070,19 +1446,34 @@ class _SinkRouter:
             self._legacy_breakers.popitem(last=False)
         return breaker
 
-    def _acquire_custom_worker(
-        self,
-        raw_pipe: BasePipeline,
-        route_label: str,
-        receipt_store: Optional[SinkReceiptStore],
-    ) -> Tuple[
-        str,
-        _PerSinkWorker,
-        BasePipeline,
-        str,
-        _SinkCircuitBreaker,
-        Tuple[str, Any],
-    ]:
+    def _dynamic_guarantee(self, pipe: BasePipeline, store: Optional[SinkReceiptStore]) -> str:
+        inner = _physical_pipeline(pipe)
+        if store is None or not isinstance(inner, TransactionalPipeline):
+            return resolve_delivery_guarantee(pipe, store)
+        key = id(inner)
+
+        def check_live() -> None:
+            with self._lock:
+                if self._closing:
+                    raise RuntimeError("SinkRouter is closed")
+                if key in self._retired:
+                    raise MigrationError("Legacy pipeline already retired. Supply a fresh instance.")
+                worker = self._static_workers.get(key) or self._custom_workers.get(key)
+                if key in self._custom_overflow:
+                    worker = self._custom_overflow[key][0]
+                if worker and worker._closed:
+                    raise RuntimeError(f"SinkWorker {worker.sink_id} is closed")
+
+        # 不等待已知正在关闭的实例。排队取得实例锁后再核对一次，
+        # 用户探针只占实例锁，不能阻塞 Router 停止接收新输出。
+        check_live()
+        with inner._binding_lock:
+            check_live()
+            return resolve_delivery_guarantee(pipe, store)
+
+    def _bind_custom_target(
+        self, raw_pipe: BasePipeline, route_label: str, receipt_store: Optional[SinkReceiptStore],
+    ) -> _CustomTarget:
         if not self._allow_legacy_item_pipelines:
             raise MigrationError(
                 "Dynamic item.pipelines is disabled by default in Runtime V2 to prevent "
@@ -2114,146 +1505,210 @@ class _SinkRouter:
                     "when receipt_store and require_idempotent_sinks=True are enabled."
                 )
 
-        cache_key = id(raw_pipe)
-        with self._lock:
-            if self._closing:
-                raise RuntimeError("SinkRouter is closed")
-            if not self._legacy_warned:
-                self._legacy_warned = True
-                warnings.warn(
-                    "Legacy dynamic item.pipelines is deprecated and scheduled for removal in 1.0.0; "
-                    "migrate to static RuntimeContext(pipeline_routes=...) + item.pipeline_routes.",
-                    DeprecationWarning,
-                    stacklevel=3,
-                )
-            breaker = self._get_legacy_breaker_locked(pid)
-            existing = self._custom_workers.get(cache_key)
-            if existing is not None:
-                self._custom_workers.move_to_end(cache_key)
-                self._custom_pins[cache_key] = self._custom_pins.get(cache_key, 0) + 1
-                active_pipe = self._custom_slot_pipes.get(id(existing), existing.pipeline)
-                guarantee = resolve_delivery_guarantee(active_pipe, effective_store)
-                return pid, existing, active_pipe, guarantee, breaker, ("pinned", cache_key)
-
-            effective_pipe = (
-                raw_pipe
-                if (
-                    effective_store is None
-                    or isinstance(raw_pipe, IdempotentPipelineWrapper)
-                )
-                else IdempotentPipelineWrapper(
-                    raw_pipe, effective_store, pipeline_name=pid
-                )
-            )
-            guarantee = resolve_delivery_guarantee(effective_pipe, effective_store)
+        effective_pipe = (
+            raw_pipe
             if (
-                self._require_idempotent_sinks
-                and guarantee == DELIVERY_GUARANTEE_AT_LEAST_ONCE
-            ):
-                raise ValueError(
-                    f"Legacy custom Sink {pid!r} has delivery_guarantee='at_least_once', "
-                    "rejected by require_idempotent_sinks=True."
-                )
-
-            if len(self._custom_workers) < self._max_legacy_custom_workers:
-                worker = self._make_worker(
-                    effective_pipe,
-                    sink_id=pid,
-                    thread_name=f"{self._spider_name}-custom-sink-{len(self._custom_workers)}",
-                    delivery_guarantee=guarantee,
-                    owns_pipeline=True,
-                )
-                self._custom_workers[cache_key] = worker
-                self._custom_slot_pipes[id(worker)] = effective_pipe
-                self._custom_pins[cache_key] = 1
-                return pid, worker, effective_pipe, guarantee, breaker, ("pinned", cache_key)
-
-            # Bounded LRU pool full: evict ONLY an unpinned LRU slot so no concurrent
-            # caller can experience use-after-close on an in-flight/unsubmitted pipeline!
-            evict_key: Optional[int] = None
-            for cand_key in list(self._custom_workers.keys()):
-                if self._custom_pins.get(cand_key, 0) == 0:
-                    evict_key = cand_key
-                    break
-
-            if evict_key is not None:
-                worker = self._custom_workers.pop(evict_key)
-                self._custom_pins.pop(evict_key, None)
-                worker.replace_active_pipeline(
-                    effective_pipe, delivery_guarantee=guarantee
-                )
-                self._custom_workers[cache_key] = worker
-                self._custom_slot_pipes[id(worker)] = effective_pipe
-                self._custom_pins[cache_key] = 1
-                return pid, worker, effective_pipe, guarantee, breaker, ("pinned", cache_key)
-
-            # Every pooled worker slot is actively pinned by concurrent threads:
-            # run on the least-queued worker as an isolated override and close on release.
-            worker = min(
-                self._custom_workers.values(),
-                key=lambda w: len(w._pending),
+                effective_store is None
+                or isinstance(raw_pipe, IdempotentPipelineWrapper)
             )
-            return (
-                pid,
-                worker,
-                effective_pipe,
-                guarantee,
-                breaker,
-                ("ephemeral", (worker, effective_pipe)),
+            else IdempotentPipelineWrapper(
+                raw_pipe, effective_store, pipeline_name=pid
+            )
+        )
+        guarantee = self._dynamic_guarantee(effective_pipe, effective_store)
+        if (
+            self._require_idempotent_sinks
+            and guarantee == DELIVERY_GUARANTEE_AT_LEAST_ONCE
+        ):
+            raise ValueError(
+                f"Legacy custom Sink {pid!r} has delivery_guarantee='at_least_once', "
+                "rejected by require_idempotent_sinks=True."
             )
 
-    def _release_custom_worker(self, handle: Tuple[str, Any]) -> None:
-        kind, payload = handle
-        if kind == "pinned":
+        return _CustomTarget(pid, effective_pipe, guarantee)
+
+    @contextmanager
+    def _reserve_workers(
+        self, buckets: List[Dict[str, Any]],
+    ) -> Iterator[Dict[int, _PerSinkWorker]]:
+        # 一个输出内即使交叠路由超过槽数，也要保留同一实例的线程和所有权。
+        # 先固定已缓存的实例，防止前面的新目标淘汰稍后才用到的实例。
+        reserved: Dict[int, _PerSinkWorker] = {}
+        retained = []
+        try:
+            targets = {t.instance: t for b in buckets for t in b["_targets"].custom}
+            static = {t.worker for b in buckets for t in b["_targets"].static}
             with self._lock:
-                cur = self._custom_pins.get(payload, 0)
-                if cur <= 1:
-                    self._custom_pins.pop(payload, None)
-                else:
-                    self._custom_pins[payload] = cur - 1
-        elif kind == "ephemeral":
-            worker, ephem_pipe = payload
-            worker.schedule_retire_override_pipeline(ephem_pipe)
+                if self._closing:
+                    raise RuntimeError("SinkRouter is closed")
+                if any(key in self._retired for key in targets):
+                    raise MigrationError("Legacy pipeline already retired. Supply a fresh instance.")
+                for key in targets:
+                    if key in self._static_workers:
+                        reserved[key] = self._static_workers[key]
+                    elif key in self._custom_workers:
+                        reserved[key] = self._custom_workers[key]
+                        self._custom_workers.move_to_end(key)
+                    elif key in self._custom_overflow:
+                        self._idle_overflow.pop(key, None)
+                        reserved[key] = self._custom_overflow[key][0]
+                    else:
+                        continue
+                    self._custom_pins[key] = self._custom_pins.get(key, 0) + 1
+                for key, target in targets.items():
+                    if key not in reserved:
+                        reserved[key] = self._new_custom_slot_locked(key, target)
+                        self._custom_pins[key] = 1
+                for worker in static.union(reserved.values()):
+                    worker.retain_output()
+                    retained.append(worker)
+            yield reserved
+        finally:
+            for worker in retained:
+                worker.release_output()
+            for key in reserved:
+                self._release_custom_worker(key)
+
+    def _new_custom_slot_locked(self, cache_key: int, target: _CustomTarget) -> _PerSinkWorker:
+        pid, effective_pipe, guarantee = target
+        if not self._legacy_warned:
+            self._legacy_warned = True
+            warnings.warn(
+                "Legacy dynamic item.pipelines is deprecated and scheduled for removal in 1.0.0; "
+                "migrate to static RuntimeContext(pipeline_routes=...) + item.pipeline_routes.",
+                DeprecationWarning,
+                stacklevel=3,
+            )
+        if (len(self._custom_workers) < self._max_legacy_custom_workers
+                and len(self._custom_workers) + len(self._static_workers) < self._max_sink_workers):
+            worker = self._make_worker(
+                effective_pipe,
+                sink_id=pid,
+                thread_name=f"{self._spider_name}-custom-sink-{len(self._custom_workers)}",
+                delivery_guarantee=guarantee,
+                owns_pipeline=True,
+            )
+            self._custom_workers[cache_key] = worker
+            return worker
+
+        # Bounded LRU pool full: evict ONLY an unpinned LRU slot so no concurrent
+        # caller can experience use-after-close on an in-flight/unsubmitted pipeline!
+        evict_key: Optional[int] = None
+        for cand_key in list(self._custom_workers.keys()):
+            if self._custom_pins.get(cand_key, 0) == 0:
+                evict_key = cand_key
+                break
+
+        if evict_key is not None:
+            worker = self._custom_workers[evict_key]
+            self._retired[evict_key] = _physical_pipeline(worker.pipeline)
+            worker.replace_active_pipeline(
+                effective_pipe, delivery_guarantee=guarantee
+            )
+            del self._custom_workers[evict_key]
+            self._custom_workers[cache_key] = worker
+            return worker
+
+        # 溢出实例仍归已有线程串行执行。
+        worker = min((self._custom_workers or self._static_workers).values(), key=lambda w: len(w._pending))
+        worker._own_override(effective_pipe)
+        self._custom_overflow[cache_key] = (worker, effective_pipe)
+        return worker
+
+    def _release_custom_worker(self, key: int) -> None:
+        with self._lock:
+            self._custom_pins[key] -= 1
+            if self._custom_pins[key]:
+                return
+            del self._custom_pins[key]
+            if key not in self._custom_overflow:
+                return
+            # 允许单槽的 [a,b] 在同一上下文重试。空闲溢出实例最多每线程一份。
+            self._idle_overflow[key] = None
+            if len(self._idle_overflow) <= self._max_legacy_custom_workers:
+                return
+            retired, _ = self._idle_overflow.popitem(last=False)
+            worker, pipe = self._custom_overflow[retired]
+            self._retired[retired] = _physical_pipeline(pipe)
+            del self._custom_overflow[retired]
+            worker.schedule_retire_override_pipeline(pipe)
 
     def _all_workers_locked(self) -> List[_PerSinkWorker]:
-        out: List[_PerSinkWorker] = []
-        seen: Set[int] = set()
-        for slot in self._default_slots:
-            for _, w in slot:
-                if id(w) not in seen:
-                    seen.add(id(w))
-                    out.append(w)
-        for slots in self._named_route_slots.values():
-            for slot in slots:
-                for _, w in slot:
-                    if id(w) not in seen:
-                        seen.add(id(w))
-                        out.append(w)
-        for w in self._custom_workers.values():
-            if id(w) not in seen:
-                seen.add(id(w))
-                out.append(w)
-        return out
-
-    def _handle_worker_exited(self, worker: _PerSinkWorker) -> None:
-        callback: Optional[Callable[[], None]] = None
-        with self._lock:
-            worker._exited = True
-            if worker in self._alive_on_close:
-                self._alive_on_close.discard(worker)
-                if not self._alive_on_close and self._on_all_exited is not None:
-                    callback = self._on_all_exited
-                    self._on_all_exited = None
-        if callback is not None:
-            try:
-                callback()
-            except Exception:
-                pass
+        return [*self._static_workers.values(), *self._custom_workers.values()]
 
     def sink_health(self) -> List[Dict[str, Any]]:
         with self._lock:
-            workers = self._all_workers_locked()
-        return [w.health() for w in workers]
+            custom = list(self._custom_workers.values())
+        states = []
+        for slots in [self._default_slots, *self._named_route_slots.values()]:
+            for slot in slots:
+                for target in slot:
+                    state = target.worker.health()
+                    if target.breaker is not target.worker._breaker:
+                        state.update(target.breaker.snapshot())
+                        state["delivery_guarantee"] = target.guarantee
+                    states.append(state)
+        return states + [w.health() for w in custom]
+
+    @contextmanager
+    def reserve_output(
+        self, buckets: List[Dict[str, Any]], request_id: str, run_id: str,
+        result_digest: str, batch_max_size: int, committed: Set[str],
+    ) -> Iterator[List[Dict[str, Any]]]:
+        bound = self._bind_output(buckets, request_id, run_id, result_digest, batch_max_size, committed)
+        with self._reserve_workers(bound) as workers:
+            for bucket in bound:
+                bucket["_reserved_workers"] = workers
+            yield bound
+
+    def _bind_output(
+        self, buckets: List[Dict[str, Any]], request_id: str, run_id: str,
+        result_digest: str, batch_max_size: int, committed: Set[str],
+        receipt_store: Optional[SinkReceiptStore] = None,
+    ) -> List[Dict[str, Any]]:
+        """在发布子请求前解析所有分段。线程和包装器只随本次调用传递，不写入快照。"""
+        bound = []
+        bindings = _ReceiptBindings()
+        for index, bucket in enumerate(buckets, 1):
+            location = f"request_id={request_id!r}, segment={index}"
+            segment = _versioned_bucket(bucket)
+            targets = _SegmentTargets([], [])
+            if bucket["rows"] and bucket["is_custom"]:
+                label = bucket["route_label"]
+                if not bucket["custom_pipelines"] or bucket.get("route_names"):
+                    raise MigrationError(f"{location}: unresolved custom route {label!r}")
+                for pipe in bucket["custom_pipelines"]:
+                    try:
+                        target = self._bind_custom_target(pipe, label, receipt_store)
+                    except (MigrationError, ValueError) as exc:
+                        raise type(exc)(f"{location}, route={label!r}: {exc}") from exc
+                    receipt = getattr(target.pipe, "_pipeline_name", target.pid)
+                    if target.pid in self._static_ids or receipt in self._receipt_owners:
+                        raise ValueError(f"{location}: custom target {target.pid!r} conflicts with a static route")
+                    _check_operation(target.pipe, target.pid, segment, location)
+                    bindings.check(target.pid, target.pipe, location)
+                    targets.custom.append(target)
+            elif bucket["rows"]:
+                names = bucket.get("route_names") or ()
+                for name in names or ("default",):
+                    slots = self._default_slots if name == "default" else self._named_route_slots.get(name)
+                    selected = self._select_slot(slots or [], request_id)
+                    if names and not selected:
+                        if segment["legacy_native_keys"]:
+                            raise LegacyNativeKeyError(f"{location}: unresolved legacy native key target {name!r}")
+                        raise KeyError(f"{location}: Unknown pipeline route {name!r}")
+                    for t in selected:
+                        _check_operation(t.pipe, t.pid, segment, location)
+                    targets.static.extend(selected)
+            segment["_targets"] = targets
+            bound.append(segment)
+        if any(b["legacy_native_keys"] for b in bound):
+            _check_native_replay([
+                (b, [(t.pid, t.pipe) for t in b["_targets"].static]
+                    + [(t.pid, t.pipe) for t in b["_targets"].custom])
+                for b in bound
+            ], run_id, request_id, result_digest, batch_max_size, committed)
+        return bound
 
     def commit_result(
         self,
@@ -2271,174 +1726,131 @@ class _SinkRouter:
         stop_event: Optional[threading.Event] = None,
         buckets: Optional[List[Dict[str, Any]]] = None,
         result_digest: Optional[str] = None,
+        before_write: Optional[Callable[[], None]] = None,
         invoke_pre_to_db: bool = True,
     ) -> SinkCommitResult:
-        if buckets is None:
-            if not items:
-                return SinkCommitResult(
-                    status=SinkCommitStatus.COMMITTED_AND_RECORDED,
-                    pipeline_id="",
-                    progress_key="",
-                )
-            buckets, item_events, _ = normalize_items_into_buckets(
-                items,
-                invoke_pre_to_db=invoke_pre_to_db,
-                item_dedup=item_dedup,
-                allow_legacy_item_pipelines=self._allow_legacy_item_pipelines,
-            )
-            if not buckets:
-                return SinkCommitResult(
-                    status=SinkCommitStatus.COMMITTED_AND_RECORDED,
-                    pipeline_id="",
-                    progress_key="",
-                )
-            effective_digest = result_digest or compute_result_digest([], item_events)
-        else:
-            if not buckets:
-                return SinkCommitResult(
-                    status=SinkCommitStatus.COMMITTED_AND_RECORDED,
-                    pipeline_id="",
-                    progress_key="",
-                )
-            effective_digest = result_digest or compute_result_digest(
-                [],
-                [
-                    {
-                        "operation": b["operation"],
-                        "table": b["table"],
-                        "route_label": b["route_label"],
-                        "update_keys": list(b["update_keys"]),
-                        "schema_version": b["schema_version"],
-                        "rows": b["rows"],
-                    }
-                    for b in buckets
-                ],
+        buckets, effective_digest = prepare_delivery(
+            items, buckets, result_digest, invoke_pre_to_db=invoke_pre_to_db,
+            item_dedup=item_dedup, allow_legacy_item_pipelines=self._allow_legacy_item_pipelines,
+        )
+        if not buckets:
+            return SinkCommitResult(
+                status=SinkCommitStatus.COMMITTED_AND_RECORDED,
+                pipeline_id="", progress_key="",
             )
 
         fencing_token = (
             int(getattr(lease, "fencing_token", 0) or 0) if lease is not None else 0
         )
 
-        for bucket in buckets:
-            rows: List[Dict[str, Any]] = bucket["rows"]
-            if not rows:
-                continue
-            op: str = bucket["operation"]
-            table: str = bucket["table"]
-            route_label: str = bucket["route_label"]
-            route_names: Tuple[str, ...] = tuple(bucket.get("route_names") or ())
-            update_keys: Tuple[str, ...] = tuple(bucket["update_keys"])
-            schema_version: str = bucket["schema_version"]
+        if not all(isinstance(b.get("_targets"), _SegmentTargets) for b in buckets):
+            try:
+                buckets = self._bind_output(
+                    buckets, request_id, run_id, effective_digest, batch_max_size, committed_pipelines, receipt_store,
+                )
+            except (ValueError, KeyError) as exc:
+                # 接管时找不到兼容入口须保留原派发。只转换预检错误，
+                # 真实写入异常仍按原有重试和业务失败流程处理。
+                if buckets[0].get("_restored_seed"):
+                    raise SeedTargetUnavailable(str(exc)) from exc
+                raise
+        custom = [b["_targets"].custom for b in buckets]
+        order = _DeliveryOrder(lease)
+        remaining = Counter(t.instance for group in custom for t in group)
+        reserved = buckets[0].get("_reserved_workers")
+        with (nullcontext(reserved) if reserved is not None else self._reserve_workers(buckets)) as workers:
+            for bucket, group in zip(buckets, custom):
+                rows: List[Dict[str, Any]] = bucket["rows"]
+                if not rows:
+                    continue
+                op: str = bucket["operation"]
+                table: str = bucket["table"]
+                update_keys: Tuple[str, ...] = bucket["update_keys"]
 
-            keys_sig = ",".join(update_keys)
-
-            def _run_target_chunks(
-                pipeline_id: str,
-                worker: _PerSinkWorker,
-                pipe_override: Optional[BasePipeline],
-                guarantee_override: Optional[str],
-                breaker_override: Optional[_SinkCircuitBreaker],
-            ) -> Optional[SinkCommitResult]:
-                if lease is not None and lease.is_stale:
-                    return SinkCommitResult(
-                        status=SinkCommitStatus.STALE,
-                        pipeline_id=pipeline_id,
-                        progress_key="",
-                        delivery_guarantee=guarantee_override or worker.delivery_guarantee,
-                        table=table,
-                    )
-                for chunk_idx, chunk in enumerate(chunk_rows(
-                    rows, bucket.get("_sink_batch_size", batch_max_size)
-                )):
+                def _run_target_chunks(
+                    pipeline_id: str,
+                    worker: _PerSinkWorker,
+                    pipe_override: Optional[BasePipeline],
+                    guarantee_override: Optional[str],
+                    breaker_override: Optional[_SinkCircuitBreaker],
+                ) -> Optional[SinkCommitResult]:
                     if lease is not None and lease.is_stale:
                         return SinkCommitResult(
                             status=SinkCommitStatus.STALE,
                             pipeline_id=pipeline_id,
                             progress_key="",
-                            delivery_guarantee=guarantee_override
-                            or worker.delivery_guarantee,
+                            delivery_guarantee=guarantee_override or worker.delivery_guarantee,
                             table=table,
                         )
-                    chunk_digest = compute_chunk_digest(
-                        op, table, update_keys, schema_version, chunk
-                    )
-                    progress_key = (
-                        f"{effective_digest}|{pipeline_id}|{op}|{table}|"
-                        f"{keys_sig}|v{schema_version}|{chunk_idx}:{chunk_digest}"
-                    )
-                    if progress_key in committed_pipelines:
-                        continue
-                    res = worker.execute_chunk_result(
-                        op=op,
-                        table=table,
-                        chunk=chunk,
-                        update_keys=update_keys,
-                        request_id=request_id,
-                        lease_token=lease_token,
-                        progress_key=progress_key,
-                        queue=queue,
-                        lease=lease,
-                        run_id=run_id,
-                        fencing_token=fencing_token,
-                        stop_event=stop_event,
-                        chunk_digest=chunk_digest,
-                        logical_pipeline_id=pipeline_id,
-                        pipeline_override=pipe_override,
-                        delivery_guarantee_override=guarantee_override,
-                        breaker_override=breaker_override,
-                    )
-                    if res.status != SinkCommitStatus.COMMITTED_AND_RECORDED:
-                        return res
-                    committed_pipelines.add(progress_key)
-                return None
-
-            if bucket["is_custom"]:
-                # Acquire/pin and release ONE legacy pipeline at a time so even
-                # len(item.pipelines) > max_legacy_custom_workers never evicts a pipe pre-use.
-                for raw_pipe in bucket["custom_pipelines"]:
-                    (
-                        pid,
-                        worker,
-                        active_pipe,
-                        guarantee,
-                        breaker,
-                        handle,
-                    ) = self._acquire_custom_worker(raw_pipe, route_label, receipt_store)
-                    try:
-                        non_ok = _run_target_chunks(
-                            pid, worker, active_pipe, guarantee, breaker
-                        )
-                    finally:
-                        self._release_custom_worker(handle)
-                    if non_ok is not None:
-                        return non_ok
-            else:
-                targets: List[Tuple[str, _PerSinkWorker]] = []
-                if route_names:
-                    for rname in route_names:
-                        slots = (
-                            self._default_slots
-                            if rname == "default"
-                            else self._named_route_slots.get(rname)
-                        )
-                        if slots is None:
-                            raise KeyError(
-                                f"Unknown pipeline route {rname!r}; registered routes: "
-                                f"{sorted(self._named_route_slots.keys())}"
+                    planned = bucket.get("_seed_item_keys", {}).get(pipeline_id)
+                    for index, (chunk, progress_key, chunk_digest, ordered_keys) in enumerate(order.chunks(
+                        bucket, pipeline_id, effective_digest, batch_max_size
+                    )):
+                        if lease is not None and lease.is_stale:
+                            return SinkCommitResult(
+                                status=SinkCommitStatus.STALE,
+                                pipeline_id=pipeline_id,
+                                progress_key="",
+                                delivery_guarantee=guarantee_override
+                                or worker.delivery_guarantee,
+                                table=table,
                             )
-                        targets.extend(self._select_slot(slots, request_id))
+                        seed = bucket.get("_seed_progress")
+                        if seed and seed.advance():
+                            continue
+                        if progress_key in committed_pipelines:
+                            continue
+                        res = worker.execute_chunk_result(
+                            op=op,
+                            table=table,
+                            chunk=chunk,
+                            update_keys=update_keys,
+                            request_id=request_id,
+                            lease_token=lease_token,
+                            progress_key=progress_key,
+                            queue=queue,
+                            lease=lease,
+                            run_id=run_id,
+                            fencing_token=fencing_token,
+                            stop_event=stop_event,
+                            chunk_digest=chunk_digest,
+                            ordered_keys=ordered_keys,
+                            seed_item_keys=planned[index] if planned else (),
+                            single_default_target=pipeline_id == self._single_default,
+                            legacy_native_keys=bucket.get("legacy_native_keys", False),
+                            before_write=before_write,
+                            logical_pipeline_id=pipeline_id,
+                            pipeline_override=pipe_override,
+                            delivery_guarantee_override=guarantee_override,
+                            breaker_override=breaker_override,
+                        )
+                        if res.status != SinkCommitStatus.COMMITTED_AND_RECORDED:
+                            return res
+                        if seed:
+                            seed.confirm()
+                        committed_pipelines.add(progress_key)
+                    return None
+
+                if bucket["is_custom"]:
+                    for target in group:
+                        with self._lock:
+                            breaker = self._get_legacy_breaker_locked(target.pid)
+                        non_ok = _run_target_chunks(
+                            target.pid, workers[target.instance], target.pipe, target.guarantee, breaker
+                        )
+                        remaining[target.instance] -= 1
+                        if not remaining[target.instance]:
+                            del workers[target.instance]
+                            self._release_custom_worker(target.instance)
+                        if non_ok is not None:
+                            return non_ok
                 else:
-                    targets.extend(self._select_slot(self._default_slots, request_id))
+                    for t in bucket["_targets"].static:
+                        non_ok = _run_target_chunks(t.pid, t.worker, t.pipe, t.guarantee, t.breaker)
+                        if non_ok is not None:
+                            return non_ok
 
-                for pipeline_id, worker in targets:
-                    non_ok = _run_target_chunks(pipeline_id, worker, None, None, None)
-                    if non_ok is not None:
-                        return non_ok
-
-        if item_dedup is not None:
-            all_fps = [fp for b in buckets for fp in b.get("fingerprints", ())]
-            if all_fps:
-                item_dedup.add(all_fps, skip_check=True)
+        register_fingerprints(buckets, item_dedup)
 
         return SinkCommitResult(
             status=SinkCommitStatus.COMMITTED_AND_RECORDED,
@@ -2462,6 +1874,7 @@ class _SinkRouter:
         stop_event: Optional[threading.Event] = None,
         buckets: Optional[List[Dict[str, Any]]] = None,
         result_digest: Optional[str] = None,
+        before_write: Optional[Callable[[], None]] = None,
         invoke_pre_to_db: bool = True,
     ) -> bool:
         res = self.commit_result(
@@ -2478,6 +1891,7 @@ class _SinkRouter:
             stop_event=stop_event,
             buckets=buckets,
             result_digest=result_digest,
+            before_write=before_write,
             invoke_pre_to_db=invoke_pre_to_db,
         )
         if res.status == SinkCommitStatus.COMMITTED_AND_RECORDED:
@@ -2488,44 +1902,34 @@ class _SinkRouter:
             raise SinkCommitUncertaintyError(res)
         return False
 
-    def close(
-        self,
-        timeout: Optional[float] = None,
-        *,
-        on_all_exited: Optional[Callable[[], None]] = None,
-    ) -> bool:
-        """
-        Gracefully stop and drain all sink workers.
-        Returns True iff every sink thread has exited; returns False when one or more sink
-        threads remain hung past `timeout` (in which case `on_all_exited` will be invoked
-        once the final hung sink thread exits).
-        """
-        close_timeout = (
-            max(0.05, float(timeout))
-            if timeout is not None
-            else self._close_timeout_seconds
-        )
+    @property
+    def close_failed(self) -> bool:
+        with self._lock:
+            return any(w.close_failed for w in self._all_workers_locked())
+
+    def close(self, timeout: Optional[float] = None) -> bool:
+        """Stop admission and join all workers against a single shared deadline."""
+        budget = max(0.05, float(timeout)) if timeout is not None else self._close_timeout_seconds
+        deadline = time.monotonic() + budget
         with self._lock:
             self._closing = True
             workers = self._all_workers_locked()
+            self._custom_overflow.clear()
+            self._idle_overflow.clear()
+        threads = [w.begin_close(bounded=True) for w in workers]
+        for thread in threads:
+            if thread is not None and thread is not threading.current_thread():
+                thread.join(timeout=max(0.0, deadline - time.monotonic()))
+        return not any(thread and thread.is_alive() for thread in threads)
 
-        threads: List[Tuple[_PerSinkWorker, Optional[threading.Thread]]] = [
-            (w, w.begin_close()) for w in workers
-        ]
-        deadline = time.monotonic() + close_timeout
-        for _, thread in threads:
-            if thread is not None and thread.is_alive():
-                remaining = max(0.0, deadline - time.monotonic())
-                if remaining > 0:
-                    thread.join(timeout=remaining)
-
+    def wait_closed(self) -> None:
+        # A callback on the last worker itself would still see a live thread.
         with self._lock:
-            still_alive = {w for w in workers if w.is_live_thread()}
-            if not still_alive:
-                return True
-            self._alive_on_close = still_alive
-            self._on_all_exited = on_all_exited
-            return False
+            workers = self._all_workers_locked()
+        for worker in workers:
+            thread = worker._thread
+            if thread is not None:
+                thread.join()
 
 
 _SinkDispatcher = _SinkRouter

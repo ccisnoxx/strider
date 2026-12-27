@@ -20,9 +20,11 @@ from collections import OrderedDict, deque
 from dataclasses import dataclass
 import threading
 import time
-from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Deque, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 import redis
+
+from strider.queue.root_ack import RELEASE_ROOT_ACKS_LUA, RootAckChanged
 
 from strider.queue.base import QueueConnectionError, QueueGovernanceConfig
 
@@ -113,6 +115,7 @@ end
 """
 
 # KEYS: [1] key_route, [2] key_active, [3] key_completed, [4] key_epoch, [5] key_reserved
+#       [6] root, [7] pending_root_acks, [8] ack_version, [9..10] tombstone_evictions, eviction_baseline
 # ARGV: [1] req_id, [2] target_partition, [3] target_band, [4] max_queue_size,
 #       [5] strict_global ("1"|"0"), [6] comp_ttl_seconds
 _COORD_ADMIT_LUA = (
@@ -139,6 +142,10 @@ local comp_ttl = tonumber(ARGV[6]) or 0
 local t = redis.call("TIME")
 local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
 
+if ARGV[8] ~= '' and (redis.call('GET', KEYS[8]) or '0') ~= ARGV[8] then
+    return {'ack_changed'}
+end
+if redis.call('HEXISTS', KEYS[7], req_id) == 1 then return {"duplicate", ""} end
 if comp_ttl > 0 then
     local cscore = redis.call("ZSCORE", completed_key, req_id)
     if cscore then
@@ -155,6 +162,9 @@ if existing_route then
     if state == "M" then return {"reserved", existing_route} end
     if redis.call("SISMEMBER", active_key, req_id) == 1 then
         local _, _, _, st, _ = parse_route(existing_route)
+        if st == "R" and (redis.call('GET', KEYS[6]) or '') ~= ARGV[7] then
+            return {"foreign", existing_route}
+        end
         if st == "R" or st == "L" then
             return {"reserved", existing_route}
         end
@@ -170,7 +180,16 @@ if strict_global and max_q > 0 then
     end
 end
 
+if ARGV[7] and ARGV[7] ~= '' then
+    redis.call('SET', KEYS[6], ARGV[7])  -- TTL starts at ACK, not admission
+else
+    redis.call('DEL', KEYS[6])
+end
 local epoch = redis.call("INCR", epoch_key)
+-- 分片只有协调器保存完成墓碑，首次准入后不再补签淘汰基线。
+if epoch == 1 and comp_ttl > 0 then
+    redis.pcall("MSETNX", KEYS[9], "0", KEYS[10], "1")
+end
 local route_val = target_p .. ":" .. target_band .. ":" .. string.format("%.6f", now) .. ":R:" .. tostring(epoch)
 redis.call("HSET", route_key, req_id, route_val)
 redis.call("SADD", active_key, req_id)
@@ -289,6 +308,7 @@ if expected_epoch > 0 then
 end
 redis.call("SREM", active_key, req_id)
 redis.call("HDEL", route_key, req_id)
+redis.call("DEL", KEYS[4])
 redis.call("ZREM", reserved_key, req_id)
 return 1
 """
@@ -328,6 +348,7 @@ if st == "M" then return 0 end
 local is_active = redis.call("SISMEMBER", active_key, req_id) == 1
 if not is_active then
     redis.call("HDEL", route_key, req_id)
+    redis.call("DEL", KEYS[4])
     redis.call("ZREM", reserved_key, req_id)
     return 1
 end
@@ -341,6 +362,7 @@ end
 if allow_unconfirmed then
     redis.call("SREM", active_key, req_id)
     redis.call("HDEL", route_key, req_id)
+    redis.call("DEL", KEYS[4])
     redis.call("ZREM", reserved_key, req_id)
     return 1
 end
@@ -354,6 +376,7 @@ local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
 if (now - admitted_at) >= min_age then
     redis.call("SREM", active_key, req_id)
     redis.call("HDEL", route_key, req_id)
+    redis.call("DEL", KEYS[4])
     redis.call("ZREM", reserved_key, req_id)
     return 1
 end
@@ -398,11 +421,17 @@ end
 
 redis.call("SREM", active_key, req_id)
 redis.call("ZREM", reserved_key, req_id)
+if mark_completed then
+    local root = redis.call("GET", KEYS[6])
+    if root then redis.call("HSET", KEYS[7], req_id, root) end
+end
 if remove_route then
     redis.call("HDEL", route_key, req_id)
+    if not mark_completed or comp_ttl <= 0 then redis.call("DEL", KEYS[6]) end
 end
 
 if mark_completed and comp_ttl > 0 then
+    redis.call('PEXPIRE', KEYS[6], math.ceil(comp_ttl * 1000))
     local t = redis.call("TIME")
     local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
     redis.call("ZADD", completed_key, now, req_id)
@@ -412,6 +441,7 @@ if mark_completed and comp_ttl > 0 then
         if total > max_tombstones then
             local evicted = tonumber(redis.call("ZREMRANGEBYRANK", completed_key, 0, total - max_tombstones - 1)) or 0
             if evicted > 0 and evictions_key and evictions_key ~= "" then
+                if not redis.call("GET", evictions_key) then redis.call("DEL", KEYS[8]) end
                 redis.call("INCRBY", evictions_key, evicted)
             end
         end
@@ -439,6 +469,7 @@ for i = 2, #ARGV do
         if redis.call("SISMEMBER", active_key, req_id) == 0 then
             redis.call("ZREM", reserved_key, req_id)
             if redis.call("HDEL", route_key, req_id) == 1 then
+                redis.call("DEL", KEYS[i + 2])
                 released = released + 1
             end
         end
@@ -762,6 +793,9 @@ class InMemoryPartitionCoordinator(PartitionCoordinator):
         self._epoch: int = 0
         self._active_scan_offset: int = 0
         self._completed: OrderedDict[str, float] = OrderedDict()
+        self._roots: Dict[str, str] = {}
+        self._pending_root_acks: Dict[str, str] = {}
+        self._ack_version = 0
         self._tombstone_evictions: int = 0
         self._high_streaks: Dict[int, int] = {}
 
@@ -776,6 +810,7 @@ class InMemoryPartitionCoordinator(PartitionCoordinator):
             return False
         if (now_ts - ts) >= completed_ttl:
             self._completed.pop(request_id, None)
+            self._roots.pop(request_id, None)
             return False
         return True
 
@@ -788,10 +823,15 @@ class InMemoryPartitionCoordinator(PartitionCoordinator):
         max_queue_size: Optional[int],
         strict_global: bool,
         completed_ttl: float,
+        root_identity: str = "",
+        _ack_version: Optional[int] = None,
     ) -> AdmissionResult:
         now_ts = self.now()
         with self._lock:
-            if self._is_completed_locked(request_id, now_ts, completed_ttl):
+            if _ack_version is not None and _ack_version != self._ack_version:
+                raise RootAckChanged
+            if (request_id in self._pending_root_acks or
+                    self._is_completed_locked(request_id, now_ts, completed_ttl)):
                 return AdmissionResult(status="duplicate")
             existing = self._routes.get(request_id)
             if existing is not None:
@@ -801,6 +841,8 @@ class InMemoryPartitionCoordinator(PartitionCoordinator):
                                            admitted_at=existing[2], state="M", epoch=existing[4])
                 if request_id in self._active:
                     st_label = "reserved" if existing[3] in ("R", "L") else "duplicate"
+                    if existing[3] == "R" and self._roots.get(request_id, "") != root_identity:
+                        st_label = "foreign"
                     return AdmissionResult(
                         status=st_label,
                         route=route,
@@ -820,6 +862,10 @@ class InMemoryPartitionCoordinator(PartitionCoordinator):
                     return AdmissionResult(status="full")
             self._epoch += 1
             epoch = self._epoch
+            if root_identity:
+                self._roots[request_id] = root_identity
+            else:
+                self._roots.pop(request_id, None)
             self._routes[request_id] = (partition, band, now_ts, "R", epoch)
             self._active.add(request_id)
             self._reserved[request_id] = now_ts
@@ -904,6 +950,7 @@ class InMemoryPartitionCoordinator(PartitionCoordinator):
                     return False
             self._active.discard(request_id)
             self._routes.pop(request_id, None)
+            self._roots.pop(request_id, None)
             self._reserved.pop(request_id, None)
             return True
 
@@ -927,6 +974,7 @@ class InMemoryPartitionCoordinator(PartitionCoordinator):
                 return False
             if request_id not in self._active:
                 self._routes.pop(request_id, None)
+                self._roots.pop(request_id, None)
                 self._reserved.pop(request_id, None)
                 return True
             if existing[3] not in ("R", "L"):
@@ -934,11 +982,13 @@ class InMemoryPartitionCoordinator(PartitionCoordinator):
             if allow_unconfirmed_evict:
                 self._active.discard(request_id)
                 self._routes.pop(request_id, None)
+                self._roots.pop(request_id, None)
                 self._reserved.pop(request_id, None)
                 return True
             if min_age_seconds > 0 and existing[2] > 0 and (now_ts - existing[2]) >= min_age_seconds:
                 self._active.discard(request_id)
                 self._routes.pop(request_id, None)
+                self._roots.pop(request_id, None)
                 self._reserved.pop(request_id, None)
                 return True
             return False
@@ -967,8 +1017,12 @@ class InMemoryPartitionCoordinator(PartitionCoordinator):
                 return False
             self._active.discard(request_id)
             self._reserved.pop(request_id, None)
+            if mark_completed and request_id in self._roots:
+                self._pending_root_acks[request_id] = self._roots[request_id]
             if remove_route:
                 self._routes.pop(request_id, None)
+                if not mark_completed or completed_ttl <= 0:
+                    self._roots.pop(request_id, None)
             if mark_completed and completed_ttl > 0:
                 self._completed[request_id] = now_ts
                 self._completed.move_to_end(request_id)
@@ -976,12 +1030,14 @@ class InMemoryPartitionCoordinator(PartitionCoordinator):
                 while self._completed:
                     _, oldest_ts = next(iter(self._completed.items()))
                     if oldest_ts <= cutoff:
-                        self._completed.popitem(last=False)
+                        evicted, _ = self._completed.popitem(last=False)
+                        self._roots.pop(evicted, None)
                     else:
                         break
                 if max_completed_tombstones > 0:
                     while len(self._completed) > max_completed_tombstones:
-                        self._completed.popitem(last=False)
+                        evicted, _ = self._completed.popitem(last=False)
+                        self._roots.pop(evicted, None)
                         self._tombstone_evictions += 1
             return True
 
@@ -1004,6 +1060,7 @@ class InMemoryPartitionCoordinator(PartitionCoordinator):
                         self._reserved.pop(rid, None)
                         if rid in self._routes:
                             self._routes.pop(rid, None)
+                            self._roots.pop(rid, None)
                             released += 1
                 else:
                     self._reserved.pop(rid, None)
@@ -1165,6 +1222,28 @@ class InMemoryPartitionCoordinator(PartitionCoordinator):
                 request_id in self._active,
             )
 
+    def iter_pending_root_ack_ids(self) -> Iterable[str]:
+        with self._lock:
+            return tuple(self._pending_root_acks)
+
+    def release_root_ack(self, request_id: str, identity: str) -> None:
+        with self._lock:
+            if self._pending_root_acks.get(request_id) == identity:
+                self._pending_root_acks.pop(request_id)
+                self._ack_version += 1
+
+    def root_ack_version(self) -> int:
+        with self._lock:
+            return self._ack_version
+
+    def completed_root(self, request_id: str, completed_ttl: float) -> str:
+        with self._lock:
+            if request_id in self._pending_root_acks:
+                return self._pending_root_acks[request_id]
+            if self._is_completed_locked(request_id, self.now(), completed_ttl):
+                return self._roots.get(request_id, "")
+            return ""
+
     def is_completed(self, request_id: str, *, completed_ttl: float) -> bool:
         now_ts = self.now()
         with self._lock:
@@ -1221,6 +1300,7 @@ class RedisPartitionCoordinator(PartitionCoordinator):
         self.key_active = f"{prefix}:active"
         self.key_completed = f"{prefix}:completed"
         self.key_tombstone_evictions = f"{prefix}:tombstone_evictions"
+        self.key_eviction_baseline = f"{prefix}:eviction_baseline"
         self.key_fairness = f"{prefix}:fairness"
         self.key_epoch = f"{prefix}:epoch"
         self.key_reserved = f"{prefix}:reserved"
@@ -1228,6 +1308,28 @@ class RedisPartitionCoordinator(PartitionCoordinator):
         self._active_scan_pending: Deque[str] = deque()
         self._active_scan_lock = threading.Lock()
 
+        self.key_pending_root_acks = f"{prefix}:pending_root_acks"
+        self.key_ack_version = f"{prefix}:ack_version"
+        self._script_release_root_ack = self._redis.register_script(RELEASE_ROOT_ACKS_LUA)
+        self._script_completions = self._redis.register_script(
+            "local function completed(ARGV)\n" + _COORD_IS_COMPLETED_LUA + """
+end
+local out = {}
+for i = 2, #ARGV do
+    local ack = redis.call('HGET', KEYS[2], ARGV[i])
+    local found = ack and 1 or completed({ARGV[i], ARGV[1]})
+    local identity = ack or (found == 1 and redis.call('GET', KEYS[i+1])) or ''
+    out[#out+1] = {found, identity}
+end
+return out
+"""
+        )
+        self._script_completed_root = self._redis.register_script(
+            "local function completed()\n" + _COORD_IS_COMPLETED_LUA +
+            "\nend\nlocal ack = redis.call('HGET', KEYS[3], ARGV[1])\n"
+            "if ack then return ack end\n"
+            "if completed() == 1 then return redis.call('GET', KEYS[2]) end return ''"
+        )
         self._script_admit = self._redis.register_script(_COORD_ADMIT_LUA)
         self._script_confirm_published = self._redis.register_script(
             _COORD_CONFIRM_PUBLISHED_LUA
@@ -1254,9 +1356,12 @@ class RedisPartitionCoordinator(PartitionCoordinator):
             self.key_active,
             self.key_completed,
             self.key_tombstone_evictions,
+            self.key_eviction_baseline,
             self.key_fairness,
             self.key_epoch,
             self.key_reserved,
+            self.key_pending_root_acks,
+            self.key_ack_version,
         ]
 
     def _call_redis(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
@@ -1283,6 +1388,8 @@ class RedisPartitionCoordinator(PartitionCoordinator):
         max_queue_size: Optional[int],
         strict_global: bool,
         completed_ttl: float,
+        root_identity: str = "",
+        _ack_version: Optional[int] = None,
     ) -> AdmissionResult:
         res = self._call_redis(
             self._script_admit,
@@ -1292,6 +1399,11 @@ class RedisPartitionCoordinator(PartitionCoordinator):
                 self.key_completed,
                 self.key_epoch,
                 self.key_reserved,
+                self.key_completed + ":root:" + request_id,
+                self.key_pending_root_acks,
+                self.key_ack_version,
+                self.key_tombstone_evictions,
+                self.key_eviction_baseline,
             ],
             args=[
                 request_id,
@@ -1300,8 +1412,12 @@ class RedisPartitionCoordinator(PartitionCoordinator):
                 int(max_queue_size or 0),
                 "1" if strict_global else "0",
                 float(completed_ttl or 0.0),
+                root_identity,
+                "" if _ack_version is None else _ack_version,
             ],
         )
+        if res and _to_str(res[0]) == "ack_changed":
+            raise RootAckChanged
         status = _to_str(res[0]) if res else "full"
         raw_route = _to_str(res[1]) if (res and len(res) > 1 and res[1]) else ""
         route, admitted_at, state, epoch = _parse_route_value(raw_route)
@@ -1357,7 +1473,8 @@ class RedisPartitionCoordinator(PartitionCoordinator):
         )
         res = self._call_redis(
             self._script_rollback,
-            keys=[self.key_route, self.key_active, self.key_reserved],
+            keys=[self.key_route, self.key_active, self.key_reserved,
+                  self.key_completed + ":root:" + request_id],
             args=[request_id, expected_prefix, int(expected_epoch or 0)],
         )
         return int(res or 0) == 1
@@ -1372,7 +1489,8 @@ class RedisPartitionCoordinator(PartitionCoordinator):
     ) -> bool:
         res = self._call_redis(
             self._script_evict_stale,
-            keys=[self.key_route, self.key_active, self.key_reserved],
+            keys=[self.key_route, self.key_active, self.key_reserved,
+                  self.key_completed + ":root:" + request_id],
             args=[
                 request_id,
                 float(min_age_seconds or 0.0),
@@ -1401,6 +1519,9 @@ class RedisPartitionCoordinator(PartitionCoordinator):
                 self.key_completed,
                 self.key_tombstone_evictions,
                 self.key_reserved,
+                self.key_completed + ":root:" + request_id,
+                self.key_pending_root_acks,
+                self.key_eviction_baseline,
             ],
             args=[
                 request_id,
@@ -1430,7 +1551,8 @@ class RedisPartitionCoordinator(PartitionCoordinator):
             batch = ids_list[idx : idx + chunk_size]
             res = self._call_redis(
                 self._script_release_many,
-                keys=[self.key_route, self.key_active, self.key_reserved],
+                keys=[self.key_route, self.key_active, self.key_reserved,
+                      *(self.key_completed + ":root:" + rid for rid in batch)],
                 args=[flag, *batch],
             )
             total += int(res or 0)
@@ -1580,6 +1702,20 @@ class RedisPartitionCoordinator(PartitionCoordinator):
                 out.append((rid, (-1, ""), admitted_at, state or "P", epoch))
         return out
 
+    def lookup_routes(self, request_ids: List[str]) -> Dict[str, Optional[Tuple[int, str]]]:
+        rows = self._call_redis(self._redis.hmget, self.key_route, request_ids)
+        return {rid: _parse_route_value(_to_str(raw))[0] if raw else None
+                for rid, raw in zip(request_ids, rows)}
+
+    def inspect_completions(self, request_ids: List[str], ttl: float) -> Dict[str, Tuple[bool, str]]:
+        rows = self._call_redis(
+            self._script_completions,
+            keys=[self.key_completed, self.key_pending_root_acks,
+                  *(self.key_completed + ":root:" + rid for rid in request_ids)],
+            args=[ttl, *request_ids],
+        )
+        return {rid: (bool(found), _to_str(identity)) for rid, (found, identity) in zip(request_ids, rows)}
+
     def lookup_route(self, request_id: str) -> Optional[Tuple[int, str]]:
         raw = self._call_redis(self._redis.hget, self.key_route, request_id)
         if not raw:
@@ -1600,6 +1736,37 @@ class RedisPartitionCoordinator(PartitionCoordinator):
             self._call_redis(self._redis.sismember, self.key_active, request_id)
         )
         return (route, state or "P", int(epoch), is_act)
+
+    def iter_pending_root_ack_ids(self) -> Iterable[str]:
+        cursor = 0
+        while True:
+            cursor, page = self._call_redis(
+                self._redis.hscan, self.key_pending_root_acks, cursor=cursor, count=128
+            )
+            yield from map(_to_str, page)
+            if not cursor:
+                return
+
+    def root_ack_version(self) -> int:
+        return int(self._call_redis(self._redis.get, self.key_ack_version) or 0)
+
+    def release_root_acks(self, identities: Dict[str, str]) -> None:
+        if identities:
+            self._call_redis(self._script_release_root_ack, keys=[self.key_pending_root_acks, self.key_ack_version],
+                             args=[value for pair in identities.items() for value in pair])
+
+    def release_root_ack(self, request_id: str, identity: str) -> None:
+        self._call_redis(self._script_release_root_ack, keys=[self.key_pending_root_acks, self.key_ack_version],
+                         args=[request_id, identity])
+
+    def completed_root(self, request_id: str, completed_ttl: float) -> str:
+        root = self._call_redis(
+            self._script_completed_root,
+            keys=[self.key_completed, self.key_completed + ":root:" + request_id,
+                  self.key_pending_root_acks],
+            args=[request_id, completed_ttl],
+        )
+        return _to_str(root) if root else ""
 
     def is_completed(self, request_id: str, *, completed_ttl: float) -> bool:
         if completed_ttl <= 0:
