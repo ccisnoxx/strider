@@ -1553,8 +1553,17 @@ if counts then
         local group = redis.call('HGET', counts, ARGV[13])
         if group and group ~= ARGV[14] then return -5 end
     end
-    if previous and (not frozen or ARGV[11] == '' or
-        redis.call('GET', previous) ~= ARGV[11]) then return -4 end
+    if previous then
+        if not frozen or ARGV[11] == '' or redis.call('GET', previous) ~= ARGV[11] then return -4 end
+        -- 历史读端有默认值，原记录丢字段不能解释为已释放、无后继或无待核投种。
+        local prior = cjson.decode(ARGV[11])
+        if prior.successor_run_id ~= cjson.null or prior.owner_lease_expires_at ~= cjson.null
+            or prior.launch_pending ~= false or prior.termination_unverified ~= false
+            or prior.seed_intent == nil or prior.seed_dataset == nil
+            or type(prior.seed_verified) ~= 'number' or prior.seed_verified < prior.seed_cursor then
+            return -4
+        end
+    end
 end
 
 if max_active >= 0 then
@@ -1757,13 +1766,17 @@ local rec = cjson.decode(raw)
 
 if type(rec.cooperation) == 'table' then return { "rejected", raw } end
 if (rec.run_context or rec.cooperation_json) and (type(rec.request_digest) ~= 'string'
+    or rec.seed_intent == nil or rec.seed_dataset == nil or rec.seed_generation == nil
+    or type(rec.seed_verified) ~= 'number' or type(rec.seed_cursor) ~= 'number'
+    or rec.seed_verified < rec.seed_cursor or type(rec.seed_complete) ~= 'boolean'
     or (rec.run_context and (type(rec.seed_generation) ~= 'string' or not rec.run_context.recovery_plan
         or type(rec.run_context.recovery_plan.seed_count) ~= 'number'
         or rec.run_id ~= rec.run_context.control_run_id))
     or (rec.cooperation_json and (type(rec.cooperation_attempt) ~= 'string' or rec.run_context
         or type(rec.cooperation_control_source) ~= 'string'
         or type(cjson.decode(rec.cooperation_json).seed_count) ~= 'number'))
-    or (execution_backend ~= '' and execution_backend ~= 'local_process')
+    or (execution_backend ~= '' and execution_backend ~= 'local_process' and execution_backend ~= 'docker')
+    or (execution_backend == 'docker' and (activation_token == '' or host_id == '' or supervisor_id == ''))
     or rec.successor_run_id ~= cjson.null
     or (rec.status ~= 'queued' and (rec.status ~= 'running' or not allow_expired_takeover
         or rec.activation_stage ~= 'claimed' or (tonumber(rec.owner_lease_expires_at) or 0) > now))) then
@@ -1866,6 +1879,15 @@ end
 local t = redis.call("TIME")
 local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
 
+-- 计划引用只能在本代活租约内一次性绑定真实容器。STOP 仍可绑定以便取证。
+if (rec.execution_backend == 'docker' or execution_backend == 'docker') and type(rec.request_digest) == 'string' then
+    if rec.execution_backend ~= 'docker' or execution_backend ~= 'docker'
+        or #execution_ref ~= 71 or not string.match(execution_ref, '^docker:[0-9a-f]+$')
+        or rec.activation_stage ~= 'spawned' or not rec.launch_pending
+        or (tonumber(rec.owner_lease_expires_at) or 0) <= now then
+        return { 'rejected', raw }
+    end
+end
 if pid_str ~= "" then
     rec.pid = tonumber(pid_str)
 else
@@ -1910,6 +1932,12 @@ if rec.exit_proof_json or rec.supervisor_id ~= supervisor_id
     or (tonumber(rec.owner_epoch or 0) or 0) ~= owner_epoch
     or (tonumber(rec.termination_fenced_epoch or 0) or 0) >= owner_epoch
     or (rec.status ~= "running" and rec.status ~= "stopping") then
+    return { "rejected", raw }
+end
+-- 一次领取只能发布一次 Docker 意图。迟到重发不能覆盖已绑定的真实容器。
+if (rec.execution_backend == 'docker' or execution_backend == 'docker') and type(rec.request_digest) == 'string'
+    and (rec.execution_backend ~= 'docker' or execution_backend ~= 'docker'
+         or rec.activation_stage ~= 'claimed' or execution_ref == '') then
     return { "rejected", raw }
 end
 if execution_backend ~= "" then
@@ -2139,13 +2167,42 @@ end
 local t = redis.call("TIME")
 local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
 
+-- 容器首次报到和心跳、回执使用相同执行身份。领取新代时清空首次心跳。
+local docker = rec.execution_backend == 'docker' and type(rec.request_digest) == 'string'
+-- 所有事件以执行引用结尾，投种事件的第 8 个参数仍是前序控制 ID。
+local execution_ref = ARGV[#ARGV]
+if mode == 'docker_begin' or docker or execution_ref ~= '' then
+    if not docker or activation_token == '' or owner_epoch < 1
+        or rec.activation_stage ~= 'activated' or rec.launch_pending or rec.termination_unverified
+        or rec.termination_fenced_epoch >= owner_epoch
+        or (tonumber(rec.owner_lease_expires_at) or 0) <= now
+        or (rec.status ~= 'running' and rec.status ~= 'stopping')
+        or rec.execution_ref ~= execution_ref then
+        return { 'rejected', raw }
+    end
+    if mode == 'docker_begin' then
+        local kind = rec.run_context and 'run_context' or rec.cooperation_json and 'cooperation' or ''
+        if kind ~= ARGV[8] or rec.worker_heartbeat_at ~= cjson.null or rec.status ~= 'running'
+            or rec.run_id ~= ARGV[4] or rec.request_digest ~= ARGV[5]
+            or rec.host_id ~= ARGV[6] or rec.supervisor_id ~= ARGV[7] then
+            return { 'rejected', raw }
+        end
+        mode = 'heartbeat'
+    elseif not tonumber(rec.worker_heartbeat_at) then
+        return { 'rejected', raw }
+    end
+    if rec.terminal_receipt ~= cjson.null then
+        return { mode == 'terminal' and 'duplicate' or 'rejected', raw }
+    end
+end
+
 if mode == 'seed' or mode == 'check_member' then
     local ctx = rec.run_context
     local cursor = tonumber(ARGV[5])
     local complete = ARGV[6] == '1'
     local group = rec.cooperation_json
     if type(rec.request_digest) ~= 'string' or rec.status ~= 'running'
-        or rec.activation_stage ~= 'activated' or rec.execution_backend ~= 'local_process'
+        or rec.activation_stage ~= 'activated' or (not docker and rec.execution_backend ~= 'local_process')
         or rec.termination_unverified or rec.launch_pending or rec.terminal_receipt ~= cjson.null
         or (tonumber(rec.owner_lease_expires_at) or 0) <= now
         or rec.termination_fenced_epoch >= owner_epoch
@@ -2243,7 +2300,10 @@ if mode == "terminal" then
         finished_at = now,
         owner_epoch = owner_epoch
     }
-    if run_result_json ~= "" then
+    if docker and run_result_json ~= "" then
+        -- 后续 Lua 迁移也不得改变结果的空数组与数值精度。
+        receipt_obj.run_result_json = run_result_json
+    elseif run_result_json ~= "" then
         local ok_rr, parsed_rr = pcall(cjson.decode, run_result_json)
         if ok_rr and type(parsed_rr) == "table" then
             receipt_obj.run_result = parsed_rr
@@ -2628,6 +2688,11 @@ class RedisRunStore(RunStore):
             data["cooperation_json"] = safe_dumps(data.pop("cooperation"))
         if "exit_proof" in data:
             data["exit_proof_json"] = safe_dumps(data.pop("exit_proof"))
+        receipt = data.get("terminal_receipt")
+        if (record.execution_backend == "docker" and record.request_digest is not None
+                and isinstance(receipt, dict) and "run_result" in receipt):
+            receipt = data["terminal_receipt"] = dict(receipt)
+            receipt["run_result_json"] = safe_dumps(receipt.pop("run_result"))
         return safe_dumps(data)
 
     @staticmethod
@@ -2639,6 +2704,9 @@ class RedisRunStore(RunStore):
             data["cooperation"] = safe_loads(data.pop("cooperation_json"), allow_legacy_literal=False)
         if "exit_proof_json" in data:
             data["exit_proof"] = safe_loads(data.pop("exit_proof_json"), allow_legacy_literal=False)
+        receipt = data.get("terminal_receipt")
+        if isinstance(receipt, dict) and "run_result_json" in receipt:
+            receipt["run_result"] = safe_loads(receipt.pop("run_result_json"), allow_legacy_literal=False)
         if data.get("request_digest") is not None:
             params = data.get("parameters_json")
             if not isinstance(params, str) or not params:
@@ -2759,7 +2827,7 @@ class RedisRunStore(RunStore):
             or safe_dumps(prev.parameters) != safe_dumps(record.parameters)
             or prev.status not in (RunStatus.FAILED, RunStatus.STOPPED)
             or prev.successor_run_id is not None or prev.owner_lease_expires_at is not None
-            or not isinstance(prev.exit_proof, LocalExitProof)
+            or not isinstance(prev.exit_proof, (LocalExitProof, DockerExitProof))
             or not prev.can_finalize_exit(prev.exit_code) or prev.exit_code is None
             or (plan.mode == "consume_only" and not prev.seed_complete)
         ):
@@ -3278,6 +3346,8 @@ class RedisRunStore(RunStore):
         execution_backend: str,
         execution_ref: str,
     ) -> Tuple[Optional[RunRecord], bool]:
+        if execution_backend == "docker" and type(owner_epoch) is not int:
+            return self.get(run_id), False
         res = self._script_record_launch_intent(
             keys=[self._run_key(run_id)],
             args=[
@@ -3336,6 +3406,8 @@ class RedisRunStore(RunStore):
         execution_backend: Optional[str] = None,
         execution_ref: Optional[str] = None,
     ) -> Tuple[Optional[RunRecord], bool]:
+        if execution_backend == "docker" and type(owner_epoch) is not int:
+            return self.get(run_id), False
         res = self._script_confirm_activation(
             keys=[self._run_key(run_id), self._lease_exp_key],
             args=[
@@ -3415,6 +3487,7 @@ class RedisRunStore(RunStore):
         self, context: RunContext | CooperationMember, *, owner_epoch: int, activation_token: str,
         cursor: int, complete: bool, intent: str = "", confirmed: str = "", dataset: str = "",
         member: Optional[RunRecord] = None, check_member: bool = False, verify_control_source: bool = False,
+        execution_ref: Optional[str] = None,
     ) -> RunRecord:
         """仅由已激活 Worker 在确认队列证据后推进。相同位置用于写入前查权。"""
         context.validate_progress(cursor, complete)
@@ -3442,11 +3515,26 @@ class RedisRunStore(RunStore):
                 context.control_run_id, cursor, int(complete),
                 context.runtime_run_id, previous, offset, mode,
                 plan.binding_id, plan.snapshot_id, plan.seed_count, intent, confirmed, dataset, *binding,
+                execution_ref or "",
             ],
         )
         if _decode_str(reply[0]) != "ok":
             raise RecoveryRejectedError("当前所有权、恢复计划或投种进度已失效")
         return self._decode_record(reply[1])
+
+    def _begin_docker_worker(
+        self, run_id: str, *, activation_token: str, owner_epoch: int, execution_ref: str,
+        request_digest: str, host_id: str, supervisor_id: str, plan_kind: str = "",
+    ) -> Optional[RunRecord]:
+        """实际容器获准执行的唯一入口。核准记录同时提供冻结参数。"""
+        if type(owner_epoch) is not int or owner_epoch < 1:
+            return None
+        status, raw = self._script_worker_event(
+            keys=[self._run_key(run_id)],
+            args=["docker_begin", activation_token, owner_epoch, run_id, request_digest,
+                  host_id, supervisor_id, plan_kind, execution_ref],
+        )
+        return self._decode_record(raw) if _decode_str(status) == "ok" else None
 
     def record_worker_heartbeat(
         self,
@@ -3454,10 +3542,13 @@ class RedisRunStore(RunStore):
         *,
         activation_token: str,
         owner_epoch: int,
+        execution_ref: Optional[str] = None,
     ) -> bool:
+        if execution_ref is not None and type(owner_epoch) is not int:
+            return False
         res = self._script_worker_event(
             keys=[self._run_key(run_id)],
-            args=["heartbeat", activation_token, int(owner_epoch)],
+            args=["heartbeat", activation_token, owner_epoch, "", "", "", "", execution_ref or ""],
         )
         return _decode_str(res[0]) == "ok"
 
@@ -3471,7 +3562,16 @@ class RedisRunStore(RunStore):
         exit_code: int,
         error: Optional[str] = None,
         run_result: Optional[Dict[str, Any]] = None,
+        execution_ref: Optional[str] = None,
     ) -> Tuple[Optional[RunRecord], bool]:
+        if execution_ref is not None and (
+            type(owner_epoch) is not int or type(exit_code) is not int or not 0 <= exit_code <= 255
+            or not isinstance(status, RunStatus) or not status.is_terminal
+            or (status == RunStatus.SUCCEEDED and exit_code != 0)
+            or (status == RunStatus.FAILED and exit_code == 0)
+            or (run_result is not None and not isinstance(run_result, dict))
+        ):
+            return self.get(run_id), False
         res = self._script_worker_event(
             keys=[self._run_key(run_id)],
             args=[
@@ -3482,6 +3582,7 @@ class RedisRunStore(RunStore):
                 int(exit_code),
                 "" if error is None else str(error),
                 safe_dumps(run_result) if isinstance(run_result, dict) else "",
+                execution_ref or "",
             ],
         )
         st = _decode_str(res[0])
@@ -3489,6 +3590,13 @@ class RedisRunStore(RunStore):
         if not raw:
             return None, False
         rec = self._decode_record(raw)
+        if st == "duplicate":
+            receipt = rec.terminal_receipt or {}
+            return rec, (
+                receipt.get("status") == status and receipt.get("exit_code") == exit_code
+                and receipt.get("error") == (error or None) and receipt.get("owner_epoch") == owner_epoch
+                and safe_dumps(receipt.get("run_result")) == safe_dumps(run_result)
+            )
         return rec, st == "ok"
 
     def check_owner_lease_active(self, run_id: str) -> Tuple[Optional[RunRecord], bool]:

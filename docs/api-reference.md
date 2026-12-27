@@ -1,6 +1,6 @@
 # Strider API 使用文档
 
-本文档涵盖 Strider（`1.0.0a3` 候选）的核心模块 API、配置项、运行契约与典型用法示例。
+本文档涵盖 Strider（`1.0.0a4` 候选）的核心模块 API、配置项、运行契约与典型用法示例。
 
 ---
 
@@ -669,19 +669,28 @@ supervisor.start()
 
 ##### F01 版本与冷切换
 
-2026-12-27 确认的[原生协议声明](../strider/protocols.py)适用于 `1.0.0a3` 框架候选。旧清单固定 `7bd66bc`、`1.0.0a2` 和五项 `"1"`，本地 a2 构建号不能替代新版本。保留 Python 3.12、Console 平台库修订 `0021`、清单 schema_version `"1"` 和 manifest_api_version `"strider.console/v1"`。正式切换须两仓对齐，禁止覆盖旧包。
+2026-12-27 确认 Strider `1.0.0a4` 的联合合同。保留 Python 3.12、Console 平台库修订 `0021`、清单 schema_version `"1"` 和 manifest_api_version `"strider.console/v1"`。历史 a2（7bd66bc）为五项 `"1"`，已提交但未发布的 a3 基线（210bb47）与 a4 的版本见下表。a3 的 Docker 验证构建只用于开发对照，不得覆盖 a3 或代替 a4。
 
-`from strider.protocols import console_protocols`。无参调用返回与联合清单 `protocols` 段同形的独立 JSON 可序列化字典，包括 manifest_api_version、下列字符串和 required_capabilities 列表。不读取部署、连接中间件或安装 Console 补丁。框架版本由 `strider/VERSION` 提供，安装后用 `importlib.metadata.version("strider")` 核对。声明说明本候选支持和要求的组合，不能证明运行环境、历史数据或适配器已满足它。
+[原生声明](../strider/protocols.py) `strider.protocols.console_protocols()` 返回独立的 JSON 可序列化字典。字段与联合清单 protocols 同形，版本按字符串严格比较。包含以下五项、manifest_api_version 和九项 required_capabilities。[合同测试](../tests/test_console_protocols.py)核对声明和入口。版本取自 `strider/VERSION`，安装后核对 `importlib.metadata.version("strider")`。声明不探测部署。Console 独立维护支持的组合，拒绝缺失、错值、错类型或降级。
 
-| 字段 | a3 | 归属和历史边界 |
-|---|---|---|
-| control_protocol_version | `"2"` | 框架。摘要、控制与运行身份、协作、恢复、投种进度和同代退出证明。缺必要身份的旧记录只供历史读取，不据此发 START。两类新计划均须显式给出合法 seed_count。 |
-| evidence_schema_version | `"2"` | 框架。同代退出、唯一 ACK、运行库存、同事务提交、任务和批次结算及精确集合各有来源和完整性条件。缺证保持未知，不从旧收据、成员计数或当前空库存补造成功。 |
-| storage_schema_version | `"2"` | 框架。MySQL 增量和 Redis 写入规则按下述冷切换。与 Console 平台库修订和 Request 序列化版本分别管理。 |
-| redis_identity_schema_version | `"1"` | Console 须保持 `strider:console:dataset_identity` 的 schema_version、dataset_id、generation。进程 run_id 单列。重启、克隆或回退时以回退域外的身份、代次及历史封存核对连续性。无法证明时停止采信，核销后按需换代。 |
-| settlement_adapter_version | `"2"` | Console 须为新 Spider、AirSpider、TaskSpider、BatchSpider 事务运行显式冻结适配器 ID、v2 和配置摘要。PythonScript 仍用 v1。历史按原冻结版本读取，版本不明或不支持时保留缺口，禁止按新默认值重判。 |
+| 字段 | a3 | a4 | 归属及边界 |
+|---|---|---|---|
+| control_protocol_version | "2" | "3" | 框架。保留请求摘要、控制与运行身份、恢复、协作、进度和同代退出。新增托管 Docker 双阶段激活、真实执行绑定、首次报到与按执行引用校验事件。两类计划须显式给出 seed_count。旧代、错容器或缺必要身份不能启动或推进。 |
+| evidence_schema_version | "2" | "2" | 框架。公开视图仍提供 terminal_receipt.run_result。退出证明、唯一 ACK、库存、提交、任务及批次结算、精确集合的来源和完整性规则不变。缺证保持未知。 |
+| storage_schema_version | "2" | "3" | 框架。托管 Docker 回执改以 run_result_json 保存，读端兼容原对象。绑定后继及领取计划时拒绝缺失的关键进度。相对已提交的 a3 基线无新增 MySQL DDL 或 Redis 键。独立于平台库修订和 Request 序列化版本。 |
+| redis_identity_schema_version | "1" | "1" | Console 保持 strider:console:dataset_identity 的 schema_version、dataset_id、generation。进程 run_id 单列。重启、克隆或回退须核对回退域外的身份、代次及封存。缺连续性时停止采信，核销后按需换代。 |
+| settlement_adapter_version | "2" | "2" | Console 为新 Spider、AirSpider、TaskSpider、BatchSpider 事务运行显式冻结适配器 ID、版本和配置摘要。PythonScript 沿用 v1 和 file_cursor。历史按原版本读取，不按当前默认值重判。 |
 
-**升级与回滚。** 沿用[第六轮](review6-acceptance.md#补充阶段升级与回滚)和[第七轮](review7-acceptance.md#L46)的核销要求。禁止新旧写入者共用同一活动存储。以下步骤需另行获准，声明和诊断入口均不执行迁移。
+**同版交付和镜像。** 正式候选须绑定可独立检出的源码提交、唯一 wheel 文件及来源、整包 SHA-256、按 Console 口径的包内容 SHA-256 和实测文件数。从该提交独立复建并核对全部 strider/ 字节。验证目录或未提交构建不得声明正式 commit、Git 核验通过或已发布。保留历次清单与实物，不能用同版本号替代来源核对。
+
+- Console、Dispatcher、Node Agent 和各业务 Worker 镜像安装同一份校验通过的 wheel。分别记录目标架构、基础镜像、依赖锁及业务源码摘要、镜像 digest 与实际 image ID。镜像内核对框架版本、实装内容、导入来源、协议及九项能力。节点对照冻结发布物的 image ID 启动并检查实际容器。禁止混版的 Supervisor 与 Worker。
+- Docker 行为另验。确认节点能用 docker exec -i 交付激活输入，容器可访问同一控制 Redis 和冻结的业务 Redis、MySQL、业务目标。先按新候选验普通运行 G1，再以相同发布组合验 G2 的真实节点、回执、退出、协作、恢复及故障竞争。签名检查和测试镜像均不能代替联验。F11 保持独立专项。
+
+**从 a3 冷切换。** 暂停受理、派发、自动恢复和回放。由旧版核销或隔离在途执行、租约、请求树、待核投种、协作 ACK、收据和事件。确认旧写端退出，保存同一停写点的平台库、MySQL、Redis、回退域外封存和配置，验证备份可恢复。按同版替换全部写端及读端，先只读预检，再做单次真实执行和退出核对。对已完成 a3 迁移的数据，无需因本次换版重跑旧 DDL。分库在途单项授权仍受有效期约束，不能假设 STOP 立即撤回。
+
+回退前先停新输入，用 a4 核销或隔离未决执行及写入，保留新证据和相应读端。a3 无法还原新版 Docker 原始结果，不得接管新版在途记录。旧记录缺证仅供历史核对，不补造后继、启动或成功事实。保留已提交业务写入，不清库、不降平台库，不将框架回退当成业务撤销。两种计划互斥，已到组成员不能单独恢复。
+
+**从 a2 或更早版本升级与回滚。** 另须沿用[第六轮](review6-acceptance.md#补充阶段升级与回滚)和[第七轮](review7-acceptance.md#L46)的核销要求。禁止新旧写入者共用同一活动存储。以下步骤需另行获准，声明和诊断入口均不执行迁移。
 
 1. 暂停受理、派发、自动恢复和回放。旧版排空或隔离租约、请求树、暂存发布、派发、批次、ACK、收据和事件。核实所有旧写入者已退出，保存同一停写点的 MySQL、Redis、平台数据、外部封存和配置，验证可恢复性。仍可恢复的旧快照保留隔离存储。
 2. 在业务事务外显式运行 `MysqlTaskDispatchStore.ensure_schema()`，补齐派发 seed_cursor 和树 child_identity、child_fence、child_reserved，旧树不推断可撤销。核对 InnoDB、精确身份索引和适用的 `utf8mb4_0900_bin` 列，旧身份列按[既有步骤](review5-acceptance.md#升级和回滚)离线迁移。保留 strider_task_fences、strider_sink_receipts 和 strider_task_run_results。在写端准备[提交表](#f06-同事务提交证据) strider_sink_commits、[任务结算及批次关联表](#f10-任务与批次只读诊断) strider_task_run_settlements 和 strider_batch_runs。使用部署实际表名，禁止在业务 DML 或只读预检中补表。
@@ -720,7 +729,7 @@ record, created = result.record, result.created
 **F04 本地恢复上下文。** [恢复测试](../tests/test_control_recovery.py)在项目开发树上完成本地验收。RunRecord、Redis 和 AdminRunView 保留 run_context、seed_cursor、seed_complete 和 successor_run_id。控制 ID 引用同一记录，START 领取、Supervisor 激活信封和 Worker 回读必须一致。恢复与协作互斥。
 
 - 本地 Spider 使用 `RecoveryPlan(mode, binding_id, snapshot_id, seed_count)` 和 `RunContext(control_run_id, runtime_run_id, recovery_plan, previous_control_run_id=None, resume_from=0)`。首次控制 ID 等于运行 ID，后继用新控制 ID、原运行 ID，从同链最新合法前序原子推导进度并绑定唯一后继。工厂接收 run_context。保留位置调用，公开参数名为 recovery_plan。
-- 调用 `RunService.create_run_once(new_id, entry, parameters, digest, recovery_plan=plan, previous_control_run_id=previous_id)`。第一次省略前序。后继限同一 Spider、规范参数和完整计划，前序须为 failed 或 stopped、持有 F03 同代本地退出证明、已释放租约且无后继。新控制 ID 可有自己的冻结摘要。Redis 以读到的前序整条原值做条件比较，把唯一后继、记录和 START 在同一脚本中写入，保留前序剩余 TTL。重入先按原 ID 和完整请求身份查证，无需重新消费前序。
+- 调用 `RunService.create_run_once(new_id, entry, parameters, digest, recovery_plan=plan, previous_control_run_id=previous_id)`。第一次省略前序。后继限同一 Spider、规范参数和完整计划，前序须为 failed 或 stopped、持有 F03 同代本地或托管 Docker 退出证明、已释放租约且无后继。新控制 ID 可有自己的冻结摘要。Redis 以读到的前序整条原值做条件比较，把唯一后继、记录和 START 在同一脚本中写入，保留前序剩余 TTL。重入先按原 ID 和完整请求身份查证，无需重新消费前序。
 - 工厂声明 `__strider_recovery_plans__`，同一模式只声明一次，接收 `run_id=ctx.runtime_run_id, parameters=..., stop_event=..., run_context=ctx`。返回带相同 run_context 的未启动 RuntimeExecutor 或持有该执行器的适配器。使用独占的 `<entry>:<runtime_run_id>`、严格运行 ID、启用完成墓碑的 RedisLeaseQueue、同运行 Redis 事件视图和幂等 Sink。绑定及声明校验失败不开始消费。执行器从原生 start_requests 或 seed 取得有序 Request 序列，禁止无 ID、重复 ID、非请求输出和不可核实的正文。checkpoint 工厂按 resume_from 产出后缀，框架在启动消费前核对原前缀。其余两种的输入约束见下文。[本地工厂示例](../tests/fixtures_recovery.py)。
 - 服务按 binding_id 与 snapshot_id 在控制命名空间 `runs:seed_counts` 固定数量。首次创建分配 seed_generation，首次绑定时在业务队列 `sq:{queue_id}:seed_proofs` 头中另分配数据集标识，控制端确认 seed_dataset 后才准许首项。后继不能向空库或同名不同标识的库补写。seed_verified 记录整条恢复链已确认的最长前缀，与本次重验游标区分。通用 save 和 transition 不得覆盖这些事实。
 - 由已激活且持有当前令牌、代次和有效租约的 Worker 在控制端逐项冻结 seed_intent。沿用队列入队脚本，原子登记位置、ID、规范正文和实际传输正文的摘要。控制端随后确认连续游标并清除意图。断连后同位置必须复核已有证明和调度索引、元数据、正文，或有效完成记录。只有授权尚未生效且证据连续时可补入相同请求。正常耗尽另行确认。Worker 实际新增数不替代已确认前缀。
@@ -749,11 +758,11 @@ plan = CooperationPlan.from_dict({
 - 缺字段表示未声明，None 表示未知，两者都不能新建计划。0 是明确空序列，仍需正常耗尽证明。拒绝布尔、负数、浮点、字符串和越界值。未知流可用普通无计划模式。不得根据样本补 0 或 1。
 - seed_cursor 是已确认的连续前缀长度，严格整数 0…N。seed_complete 是布尔，只有游标等于 N 且已证明正常耗尽才可为真。N=2 时 (2,false) 尚待结束证明，(1,true) 非法。同代重入保持进度，断点重放核实相同位置、ID 和正文，禁止重复有效投种。
 - 三种模式首次均从 0 投种。checkpoint 后继从已证前缀继续。consume_only 要求前序已完成，继承 (N,true)，resume_from=0 且不再投种。deterministic_reseed 从 0 重验完整序列，已生效位置不得重复生效。独立重跑重新预检并使用新运行和控制身份，不能继承 ACK 和游标，同快照数量不可变。
-- 旧记录缺数量或摘要可只读、审计和按可信旧身份停止对账，不能补签、自动恢复、接管投种或按残缺快照重跑。普通无计划 Spider 不增加数量要求。PythonScript 保持独立 file_cursor，原生 Docker 仅诊断及独立重跑。
+- 旧记录缺数量或摘要可只读、审计和按可信旧身份停止对账，不能补签、自动恢复、接管投种或按残缺快照重跑。普通无计划 Spider 不增加数量要求。PythonScript 保持独立 file_cursor。已提交的 a3 基线的 Docker 仍仅支持诊断及独立重跑，a4 支持范围见[Docker 协作与恢复](#docker-协作与恢复)。
 
 #### F02 协作组唯一 ACK 与 F05 完整性
 
-2026-12-27 冻结，适用于上述本地 F04 单物理 RedisLeaseQueue 协作。公开调用保留 `queue_inventory(queue)` 和 `RedisCooperation.settle(records)`。重复确认、跨代拒绝和缺证未决见 [F02 回归用例](../tests/test_cooperative_acks.py)。
+2026-12-27 冻结，适用于 F04 本地及托管 Docker 的单物理 RedisLeaseQueue 协作。公开调用保留 `queue_inventory(queue)` 和 `RedisCooperation.settle(records)`。重复确认、跨代拒绝和缺证未决见 [F02 回归用例](../tests/test_cooperative_acks.py)。
 
 - 组身份、runtime、业务命名空间、seed_generation 与 seed_dataset 限定证据。一次成功按队列现有运行结果引用（运行、发布 generation、request_id）判唯一。重试、续租、跨成员重领沿用发布身份。合法的全新发布有独立 generation。成员、owner_epoch、控制创建身份、领取令牌、尝试次数与 fence 仅证明本次资格及来源。投种入队时固定位置、凭据、发布代、数据集与实际正文的关联，领取再固定该次尝试及正文。ACK 拒绝错配、缺失或非正整数的尝试序号和 fence。
 - 只有通过 F04 到齐屏障的本代成员才可领取与 ACK。领取绑定实际成员，ACK 复核同一成员、同一发布、未到期的租约和执行资格。同库在变更点复核控制记录。异库逐次回控制端查权，在控制脚本内核对创建时的进程身份，以原租约剩余时间约束单次在途授权。STOP 后不得新授权，已在途的异库授权仍有竞争窗口。
@@ -775,6 +784,32 @@ plan = CooperationPlan.from_dict({
 **开发树实现与兼容边界。** 本地验收覆盖实际进程、Docker 和 Redis。Redis 在原控制记录内以 `exit_proof_json` 保存证明，避免 Lua 重编码损失时间精度。普通 Worker 不能自签证明。证明持久化后不再接受迟到的激活、启动意图、终态回执或 STOP 改写结果。未收到 Worker 回执时，独立证明只证实退出，不能用它补造业务交付结果。
 
 Docker 的 `strider.run_id`、`strider.owner_epoch` 和 `strider.launch` 三个标签用于创建结果不明时核验同次启动。最后一项是本次激活令牌的 SHA-256 摘要，标签不含原令牌。应允许 inspect 在退出后读取实际容器，提前自动删除会导致缺证。对完整 ID，终止请求先保留对象，Supervisor 在确认退出、持久化并释放后按实际 ID 清理。旧入口显式容器名冲突仍按原失败路径处理。新入口名称冲突或只返回名称时不终止无法确认归属的对象。
+
+##### 普通 Docker Worker 的激活与回执
+
+2026-12-27 冻结的 a4 合同。已提交的 a3 基线未提供这一通道，不能据此打开旧候选的 Docker 业务准入。适用于 RedisRunStore、带请求摘要的 create_run_once 和未携带协作或恢复计划的普通 Docker 运行。历史非托管启动保持原调用。现有 Worker 工厂签名、公开创建接口、RunRecord、AdminRunView 和业务三表不变。
+
+1. Supervisor 先记录本代启动意图。Docker 容器进入有时限的等待状态。后端按返回的完整容器 ID 检查存活状态、真实 ID 与三个启动标签。Supervisor 仅能在本代有效租约内一次性绑定该执行引用，再调用后端 activate。迟到意图不得覆盖已绑定的容器。通过指向该 ID 的 docker exec -i 标准输入和容器内一次性 Unix 套接字交付激活身份及 Redis 连接，不将其写入镜像、参数、日志或挂载文件。要求 Linux 容器、可使用 exec、临时目录和同版 Python Worker，控制 Redis 地址、库和命名空间从容器内也须可达且一致。
+2. Worker 在工厂前向原 Redis 控制记录原子报到。核对运行、请求摘要、主机、Supervisor、实际执行引用、后端、激活身份、代次、租约、阶段和停止栅栏。首次心跳是本代一次性报到标记，业务参数取自核准记录。等待超时、断连、STOP、重复报到或身份不符均不得执行业务。创建结果不明时沿用标签和 inspect 查证，激活响应丢失时保留原执行对象，不重新派发。
+3. 沿用 Worker 事件脚本按实际执行引用和本代资格记录心跳与 terminal_receipt。终态包含 status、exit_code、error、finished_at、owner_epoch，有原生运行结果时保存 run_result。Redis 记录键绑定控制 ID。已激活 Worker 收到停止时可报实际结果。相同回执重入保持原证，矛盾回执、旧代或已保存退出证明后的写入不得覆盖。回执无法确认则保留缺口，禁止按退出码补造业务成功。
+4. Supervisor 仍仅按 docker.inspect 独立出证，先存证再释放，最后清理实际容器。接管核对原执行身份，保留已存回执和原代证明。没有回执的真实退出仍可出证，不能据此通过业务验收。停旧写端并排空或核对在途容器后才能换版或回退，不能让旧 Worker 接手新握手。普通运行不携带投种计划，带计划的执行条件见下节。
+
+**开发树实现和读取约定。** [普通 Spider 实机用例](../tests/test_docker_worker.py)与[退出证明回归](../tests/test_control_exit_proof.py)已通过。托管 Docker 的 Worker 事件在原 store 接口额外传入 `execution_ref`，省略或不符均会拒绝。终态只接受实际的 succeeded、failed、stopped，代次和退出码须为整数，成功须为 0、失败须非零。先存的有效回执优先于迟到的 STOP，原主、同 ID 重启与异主接管按同一顺序处理。工厂直接抛出 SystemExit 或 Worker 在返回结果前消失时，保留缺证，不能用预设退出码填充回执。
+
+对外仍通过 RedisRunStore 和 AdminRunView 读取 `terminal_receipt.run_result`。托管 Docker 在原 Redis 回执内用 `run_result_json` 保存原始结果，防止 Lua 重编码改变空列表或大整数，保留旧对象读法。无新增 Redis 键、MySQL 表或新业务结算逻辑。旧读端不能依赖该私有编码取完整结果，回退前须先排空或隔离新运行并保留相应读端。
+
+##### Docker 协作与恢复
+
+2026-12-27 冻结的 a4 扩展合同。仅限同版 Supervisor、RedisRunStore 和支持双阶段激活的 Docker Worker，沿用 F04 的公开创建、工厂、投种及组接口，单个 RedisLeaseQueue 和运行绑定的事件视图。与普通 Docker 一样要求控制和业务地址均可从容器实际访问。已提交的 a3 基线、此前普通 Docker 验证构建均不能承接本合同。
+
+- 激活沿用原私有通道。携带冻结的 run_context 或 cooperation 及原记录的投种进度和绑定身份，两种计划互斥。报到按原控制 ID、摘要、代次、令牌和真实容器校验。工厂前比对控制记录，缺失、历史残缺、错组或错计划不能降级成普通运行。心跳、进度、成员查权、领取及 ACK 授权和终态均须源于该执行，旧代及未报到者不得推进。其他未适配后端继续拒绝。
+- 恢复使用原 RunContext 和 RecoverySeedStream。前序须 failed 或 stopped、同代退出已证且释放，按原 CAS 仅绑定一个后继。checkpoint 从已证前缀续种，consume_only 仅继承已证耗尽，deterministic_reseed 从零比对原位置和正文。新控制 ID 沿用首轮 runtime、冻结快照、seed_generation、seed_dataset、进度与待核意图。重复恢复读取既有后继，不重复新增业务。未激活且无启动意图时可按原规则换代，已有容器凭原执行取证收尾，不另起同一成员。
+- 协作按冻结名单各自创建，工厂仍接收共享运行 ID 和独立控制 ID。成员到齐前禁止投种，仅 seeder 产生根请求。一次调用不能同时指定协作和恢复，不引入失败组内更换已到成员或按单成员续种。组失败或证据不足保持未决。沿用 [F02、F05](#f02-协作组唯一-ack-与-f05-完整性) 同一发布的唯一 ACK、运行结果和封存值，两个成员各自持有真实退出证明。跨库逐次查权及授权有效期、重启后库外封存校验的边界不变。
+- 复用原控制记录、投种意图和位置索引、组成员执行引用、ACK 及 MySQL 业务证据，无新增表或版本声明。升级或回退须停旧写端并排空或隔离在途组，保留同版读端和证据。不得混用旧 Worker、以清库方式恢复或把框架结算当成平台业务裁决。
+
+**开发树验收。** [双成员与三种恢复实机用例](../tests/test_docker_seed.py)和[前序缺证回归](../tests/test_control_recovery.py)已通过。原子报到先校验计划类型，随后 Worker 用报到返回的控制快照核对完整计划和投种字段。类型相同但内容不同可能留下首次心跳，仍须在工厂前退出，不能据此推断已投种或已交付。
+
+重复创建先按原控制 ID 查证。新建恢复后继在前序原值比对时要求明确的空后继、空租约、无待核启动或终止，以及完整的投种证据字段。待核意图和数据集允许原记录中的显式空值，缺字段不得借用历史读端的默认值。已确认位置不能落后于游标。缺证的旧记录可供核对，不能据此绑定新后继或领取缺失进度的计划。
 
 #### F05 队列与事件只读库存
 

@@ -1,0 +1,16 @@
+FROM redis:7.4.5-bookworm@sha256:90e7a336d044f1abc9e9dbc05d65566850896d11453bbd1dd0fb7e5059f0e8fb AS redis
+FROM python:3.12.11-slim-bookworm@sha256:519591d6871b7bc437060736b9f7456b8731f1499a57e22e6c285135ae657bf7 AS dependencies
+WORKDIR /app
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_DISABLE_PIP_VERSION_CHECK=1
+COPY --from=redis /usr/local/bin/redis-server /usr/local/bin/redis-server
+COPY scripts/docker_requirements.txt .
+RUN python -m pip install --no-cache-dir -r docker_requirements.txt && redis-server --version
+
+FROM dependencies
+COPY dist/*.whl ./
+RUN python -m pip install --no-index --no-deps ./*.whl && python -m pip check
+COPY tests/ ./tests/
+COPY scripts/verify_distribution.py ./scripts/
+# 只在核验时只读挂载检出源码。Supervisor 与 Worker 运行时仅有已安装包。
+RUN --mount=type=bind,source=strider,target=/app/strider \
+    python -IB scripts/verify_distribution.py ./*.whl

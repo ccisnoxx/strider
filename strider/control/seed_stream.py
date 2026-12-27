@@ -1,4 +1,4 @@
-"""在本地 Worker 中绑定控制代次与业务队列的有序投种证据。"""
+"""绑定本地或托管 Docker Worker 的控制代次与业务队列的有序投种证据。"""
 
 from dataclasses import replace
 from hashlib import sha256
@@ -20,12 +20,13 @@ from strider.queue.redis_lease import RedisLeaseQueue
 class RecoverySeedStream:
     def __init__(
         self, store: RedisRunStore, context: RunContext | CooperationMember, owner_epoch: int,
-        activation_token: str, parameters: dict[str, Any],
+        activation_token: str, parameters: dict[str, Any], *, execution_ref: str | None = None,
     ):
         self.store = store
         self.context = context
         self.owner_epoch = owner_epoch
         self.activation_token = activation_token
+        self.execution_ref = execution_ref
         record = store.get(context.control_run_id)
         if (
             record is None or not record.request_digest
@@ -57,6 +58,7 @@ class RecoverySeedStream:
             self.context, owner_epoch=self.owner_epoch, activation_token=self.activation_token,
             cursor=cursor, complete=complete, intent=intent, confirmed=confirmed, dataset=self.dataset,
             member=self.member, check_member=check_member,
+            execution_ref=self.execution_ref,
             verify_control_source=self.group is not None and self.owner_key is None,
         )
 

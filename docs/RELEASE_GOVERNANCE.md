@@ -83,25 +83,30 @@ gh api /repos/ccisnoxx/strider/branches/master/protection \
 
 ## 3. 签名 Release Tag 与发布流程
 
-发布构件与部署切换分开执行。a3 部署遵循 [F01 冷切换合同](api-reference.md#f01-版本与冷切换)和[既有检查表](review3-preflight.md#计划升级与回滚)。
+发布构件与部署切换分开执行。a4 部署遵循 [F01 冷切换合同](api-reference.md#f01-版本与冷切换)和[既有检查表](review3-preflight.md#计划升级与回滚)。
 同一队列或 Outbox 命名空间禁止新旧版本混跑。异常接管测试通过不豁免排空、停写和备份。
 
 正式版本（及 pre-release 灰度版本）发布应严格满足：
 
 1. **版本一致性**：更新 `strider/VERSION` 并确保 `CHANGELOG` / Release Notes 明确标注各模块的交付语义（例如单分片 Queue 强原子、MySQL 事务型 Sink 同库幂等、普通 Sink at-least-once、完成墓碑有限窗口去重）。
-2. **本地预检**：
-   - 运行完整 CI 测试矩阵与 `ruff` / `mypy` / `pip-audit`；
-   - 执行 `python -m build --no-isolation --outdir dist .` 验证 wheel 与 sdist 隔离安装。
-3. **GPG 或 SSH 签名 Tag**：
+2. **本地预检**。记录已获准交付的完整源码提交，独立干净检出该提交并核对版本。运行完整 CI 测试矩阵与 `ruff`、`mypy`、`pip-audit`。为本次构建指定空的独立目录 `OUT`，执行 `python -m build --no-isolation --outdir "$OUT" .`。分别隔离安装 wheel 和 sdist。按 [F01 合同](api-reference.md#f01-版本与冷切换) 核实 Git 来源、内容、整包、协议、能力和镜像一致性。保留精确文件名及摘要，只将该次验收的制品用于后续交付。
+3. **GPG 或 SSH 签名 Tag**。以下为获准正式交付后的示例。先将 `CANDIDATE_COMMIT` 设为已验收的完整提交 ID，确认签名和目标提交一致后才可推送。未提交的工作树候选不执行此步骤。
+
    ```bash
-   # 创建签名附注 Tag（请替换版本号）
-   git tag -s "v1.0.0a3" -m "Release Strider v1.0.0a3"
-   git tag -v "v1.0.0a3"
-   git push origin "v1.0.0a3"
+   set -eu
+   test "$(git rev-parse HEAD)" = "${CANDIDATE_COMMIT:?}"
+   git tag -s "v1.0.0a4" "$CANDIDATE_COMMIT" -m "Release Strider v1.0.0a4"
+   git tag -v "v1.0.0a4"
+   test "$(git rev-parse 'v1.0.0a4^{commit}')" = "$CANDIDATE_COMMIT"
+   git push origin "v1.0.0a4"
    ```
-4. **GitHub Release 与构件校验和**：
+
+4. **GitHub Release 与构件校验和**。在预检阶段对 `OUT` 内的 `strider-1.0.0a4-py3-none-any.whl` 和 `strider-1.0.0a4.tar.gz` 生成与验收记录一致的 `SHA256SUMS.txt`。获准发布后只复核和上传这两个文件及校验和。
+
    ```bash
-   shasum -a 256 dist/strider-*.whl dist/strider-*.tar.gz > dist/SHA256SUMS.txt
-   gh release create "v1.0.0a3" dist/strider-*.whl dist/strider-*.tar.gz dist/SHA256SUMS.txt \
-     --verify-tag --prerelease --generate-notes
+   set -eu
+   cd "${OUT:?}"
+   shasum -a 256 -c SHA256SUMS.txt
+   gh release create "v1.0.0a4" strider-1.0.0a4-py3-none-any.whl strider-1.0.0a4.tar.gz SHA256SUMS.txt \
+     --repo ccisnoxx/strider --verify-tag --prerelease --generate-notes
    ```

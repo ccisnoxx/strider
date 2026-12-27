@@ -691,6 +691,12 @@ def _default_command_runner(
     )
 
 
+@dataclass
+class _DockerExecution(SpawnedExecution):
+    activation_input: Optional[bytes] = field(default=None, repr=False)
+    activation_timeout: float = 0.0
+
+
 class DockerExecutionBackend(ExecutionBackend):
     """
     Docker execution with identity-bound inspection before container cleanup.
@@ -792,18 +798,16 @@ class DockerExecutionBackend(ExecutionBackend):
             cmd.extend(["-e", f"{k}={v}"])
         cmd.extend(self.extra_run_args)
         cmd.append(self.image)
-        cmd.extend(
-            [
-                self.python_executable,
-                "-m",
-                "strider.control.worker_entry",
-                "--target",
-                target,
-                f"--run-id={run_id}",
-                "--params-json",
-                safe_dumps(bootstrap_envelope.get("parameters") or {}),
-            ]
-        )
+        cmd.extend([self.python_executable, "-m", "strider.control.worker_entry",
+                    "--target", target, f"--run-id={run_id}"])
+        managed = "request_digest" in bootstrap_envelope
+        if managed:
+            if not bootstrap_envelope.get("store_config"):
+                raise ValueError("Docker 激活缺少控制存储")
+            cmd.extend(["--docker-activation", hashlib.sha256(activation_token.encode()).hexdigest(),
+                        "--activation-timeout", str(activation_timeout_seconds)])
+        else:
+            cmd.extend(["--params-json", safe_dumps(bootstrap_envelope.get("parameters") or {})])
         res = self._runner(cmd, None, self.command_timeout_seconds)
         if res.returncode != 0:
             err_txt = (
@@ -818,16 +822,53 @@ class DockerExecutionBackend(ExecutionBackend):
             else str(res.stdout or "")
         )
         container_id = out_txt.strip().splitlines()[-1].strip() if out_txt.strip() else ""
-        if not container_id or (bootstrap_envelope.get("require_container_id")
+        if not container_id or ((managed or bootstrap_envelope.get("require_container_id"))
                                 and not re.fullmatch(r"[0-9a-f]{64}", container_id)):
             raise RuntimeError("docker run did not return a valid container ID")
-        return SpawnedExecution(
-            execution_backend=self.backend_name,
-            execution_ref=f"docker:{container_id}",
+        ref = f"docker:{container_id}"
+        payload = None
+        if managed:
+            # 返回值只是候选 ID，核对同代标签后才允许将它绑定到控制记录。
+            observed = self.probe(RunRecord(
+                run_id=run_id, spider_name="", owner_epoch=owner_epoch,
+                activation_token=activation_token, execution_backend=self.backend_name,
+                execution_ref=ref, launch_pending=True,
+            ))
+            if not observed.verified or not observed.alive or observed.container_id != container_id:
+                raise RuntimeError("Docker 创建结果与本代启动意图不符或不可核实")
+            # 业务参数只从 Worker 报到时核准的原控制记录取得。
+            payload = safe_dumps({
+                **bootstrap_envelope.get("docker_seed", {}),
+                "run_id": run_id, "execution_ref": ref,
+                **{k: bootstrap_envelope[k] for k in (
+                    "request_digest", "host_id", "supervisor_id", "activation_token",
+                    "owner_epoch", "store_config", "heartbeat_interval",
+                )},
+            }).encode()
+        return _DockerExecution(
+            execution_backend=self.backend_name, execution_ref=ref,
             metadata={"run_id": run_id, "owner_epoch": owner_epoch},
-            pid=None,
-            process_birth_time=None,
+            activation_input=payload, activation_timeout=activation_timeout_seconds,
         )
+
+    def activate(self, execution: SpawnedExecution, *, activation_token: str, owner_epoch: int) -> None:
+        if not isinstance(execution, _DockerExecution) or execution.activation_input is None:
+            return
+        if execution.metadata["owner_epoch"] != owner_epoch or not execution.execution_ref:
+            raise ValueError("Docker 激活代次或执行引用不符")
+        payload, execution.activation_input = execution.activation_input, None
+        cmd = [
+            self.docker_bin, "exec", "-i", execution.execution_ref[7:],
+            self.python_executable, "-m", "strider.control.docker_activation",
+            hashlib.sha256(activation_token.encode()).hexdigest(), str(execution.activation_timeout),
+        ]
+        try:
+            sent = self._runner(cmd, payload, min(self.command_timeout_seconds, execution.activation_timeout))
+        except (OSError, subprocess.TimeoutExpired):
+            sent = None
+        if sent is None or sent.returncode != 0:
+            # 交付后可能只丢失响应。原句柄已经登记，继续 inspect，不能重新启动或补发。
+            log.warning("Docker 激活送达未确认，按原执行核对 %s", execution.execution_ref)
 
     def poll_status(self, execution: SpawnedExecution) -> Optional[ExecutionProbeResult]:
         probe_res = self.probe(

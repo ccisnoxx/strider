@@ -41,7 +41,14 @@ class DockerCLI:
             if self.timeout:
                 raise subprocess.TimeoutExpired(cmd, timeout)
             return subprocess.CompletedProcess(cmd, 0, CID.encode())
+        if op == "exec":
+            assert cmd[2:4] == ["-i", CID]
+            self.envelope = json.loads(stdin)
+            return subprocess.CompletedProcess(cmd, 0)
         if op == "inspect":
+            if self.ops == ["run", "inspect"] and not self.timeout:
+                data = [self.actual, "running", True, 0, "", self.labels]
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(data).encode())
             if self.phase == "missing":
                 return subprocess.CompletedProcess(cmd, 1, b"", b"No such container")
             if self.phase == "unavailable":
@@ -67,7 +74,8 @@ class Case:
         if kind == "inspect":
             self.backend = c.DockerExecutionBackend("fixture", command_runner=self.cli)
         if kind == "docker":
-            args = ["--network", "none"]
+            # 与测试控制端共享本轮专用的 loopback Redis。
+            args = ["--network", os.environ["STRIDER_TEST_DOCKER_NETWORK"]]
             if source := os.getenv("STRIDER_TEST_DOCKER_SOURCE"):
                 args.extend(["-v", f"{source}:/src:ro", "-v", "f03libs:/libs:ro",
                              "-e", "PYTHONPATH=/src:/libs", "-e", "PYTHONDONTWRITEBYTECODE=1"])
@@ -147,7 +155,7 @@ def case(request, queue_redis, tmp_path):
                 docker("rm", "-f", cid)
 
 
-def check_proof(item, status):
+def check_proof(item, status, *, injected_receipt=False):
     rec = item.get()
     proof = rec.exit_proof
     assert rec.status.value == status and rec.owner_lease_expires_at is None
@@ -162,7 +170,12 @@ def check_proof(item, status):
         assert isinstance(proof, c.LocalExitProof) and rec.terminal_receipt["exit_code"] == proof.exit_code
     else:
         assert isinstance(proof, c.DockerExitProof) and rec.execution_ref.startswith("docker:")
-        assert rec.terminal_receipt is None
+        if injected_receipt or (item.kind == "docker" and not item.cli.timeout):
+            assert rec.terminal_receipt["exit_code"] == proof.exit_code
+            assert rec.terminal_receipt["status"] == status
+            assert rec.terminal_receipt["owner_epoch"] == rec.owner_epoch
+        else:
+            assert rec.terminal_receipt is None
     return proof
 
 
@@ -186,6 +199,10 @@ def test_actual_exit(case, outcome):
 @pytest.mark.parametrize("point", ["before_save", "before_release", "before_reread"])
 def test_interrupt_and_takeover(case, point):
     case.start()
+    interrupt_and_takeover(case, point)
+
+
+def interrupt_and_takeover(case, point):
     original_get = case.store.get
 
     def fail_after_release(rid):
@@ -432,7 +449,10 @@ def test_recover_docker_after_losing_create_response(case):
     assert case.get().launch_pending and not case.get().exit_proof
     assert case.store.count_active_runs() == 1
     if case.kind == "docker":
-        assert int(docker("wait", actual[0])) == 0
+        # docker run 的响应丢失，未发 ACTIVATE，容器等到超时退出而不执行工厂。
+        case.cli.code = 2
+        assert int(docker("wait", actual[0])) == case.cli.code
+        assert case.get().worker_heartbeat_at is None
     case.expire()
     assert case.observer(case.reopen()).reconcile_runs() == 1
     assert check_proof(case, "stopped").execution_ref == "docker:" + actual[0]
@@ -483,13 +503,15 @@ def test_lease_expires_between_read_and_proof_cas(case):
 def test_disappeared_container_cannot_release_even_with_receipt(case):
     case.start()
     rec = case.get()
-    assert case.store.record_worker_terminal(
-        rec.run_id, activation_token=rec.activation_token, owner_epoch=rec.owner_epoch,
-        status=c.RunStatus.SUCCEEDED, exit_code=0,
-    )[1]
     if case.kind == "docker":
+        assert rec.terminal_receipt and rec.terminal_receipt["exit_code"] == 0
         assert docker("rm", rec.execution_ref[7:]) == rec.execution_ref[7:]
     else:
+        assert case.store._begin_docker_worker(**activation(case))
+        assert case.store.record_worker_terminal(
+            rec.run_id, activation_token=rec.activation_token, owner_epoch=rec.owner_epoch,
+            status=c.RunStatus.SUCCEEDED, exit_code=0, execution_ref=rec.execution_ref,
+        )[1]
         case.cli.phase = "missing"
     case.sup.process_once(timeout=0)
     case.expire()
@@ -519,3 +541,128 @@ def test_f04_explicit_name_conflict_cannot_stop_existing_container(case, invalid
     assert rec.launch_pending and rec.execution_ref == "docker:shared-worker"
     assert not rec.exit_proof and case.store.count_active_runs() == 1
     assert "stop" not in case.cli.ops and "rm" not in case.cli.ops
+
+
+def activation(case):
+    return {k: v for k, v in case.cli.envelope.items() if k not in ("store_config", "heartbeat_interval")}
+
+
+@pytest.mark.parametrize("case", ["inspect"], indirect=True)
+def test_docker_one_activation_and_immutable_receipt(case):
+    case.start()
+    rec = case.get()
+    assert rec.worker_heartbeat_at is None
+    auth = activation(case)
+    assert auth["execution_ref"] == f"docker:{CID}"
+    assert case.cli.envelope["store_config"]["namespace"] == case.rid
+    for key, value in (("owner_epoch", 2), ("owner_epoch", True), ("activation_token", "wrong"),
+                       ("request_digest", "different"), ("execution_ref", "docker:" + "e" * 64),
+                       ("host_id", "other"), ("supervisor_id", "other")):
+        assert case.store._begin_docker_worker(**{**auth, key: value}) is None
+    event = {k: auth[k] for k in ("activation_token", "owner_epoch", "execution_ref", "run_id")}
+    result = dict(status=c.RunStatus.SUCCEEDED, exit_code=0,
+                  run_result={"succeeded": 2, "missing": [], "counter": 2**60 + 1})
+    assert not case.store.record_worker_heartbeat(**event)
+    assert not case.store.record_worker_terminal(**event, **result)[1]
+    assert case.store._begin_docker_worker(**auth).parameters == rec.parameters
+    assert case.store._begin_docker_worker(**auth) is None
+    assert case.store.record_worker_heartbeat(**event)
+    assert not case.store.record_launch_intent(
+        case.rid, rec.supervisor_id, 1, execution_backend="docker", execution_ref="docker:late",
+    )[1]
+    for field, value in (("activation_token", "old"), ("owner_epoch", 2), ("execution_ref", "docker:other"),
+                         ("owner_epoch", True), ("owner_epoch", 1.5), ("owner_epoch", "1")):
+        old = {**event, field: value}
+        assert not case.store.record_worker_heartbeat(**old)
+        assert not case.store.record_worker_terminal(**old, **result)[1]
+    for field, value in (("exit_code", False), ("exit_code", 0.5), ("exit_code", 1),
+                         ("status", c.RunStatus.RUNNING), ("status", c.RunStatus.FAILED)):
+        assert not case.store.record_worker_terminal(**event, **{**result, field: value})[1]
+    assert case.get().terminal_receipt is None
+    first, ok = case.store.record_worker_terminal(**event, **result)
+    assert ok and first.terminal_receipt["run_result"] == result["run_result"]
+    assert case.store.record_worker_terminal(**event, **result) == (first, True)
+    assert not case.store.record_worker_terminal(**event, status=c.RunStatus.FAILED, exit_code=1)[1]
+    assert not case.store.record_worker_heartbeat(**event)
+    assert case.get() == first
+    case.sup.reap_finished()
+    assert case.get().terminal_receipt == first.terminal_receipt
+    assert not case.store.record_worker_terminal(**event, **result)[1]
+
+
+@pytest.mark.parametrize("case", ["inspect"] + (["docker"] if IMAGE else []), indirect=True)
+@pytest.mark.parametrize("outcome", ["normal", "failed"])
+@pytest.mark.parametrize("observer", ["original", "restart", "takeover"])
+def test_docker_receipt_precedes_late_stop(case, observer, outcome):
+    case.start(outcome)
+    status = c.RunStatus.FAILED if outcome == "failed" else c.RunStatus.SUCCEEDED
+    if case.kind == "inspect":
+        auth = activation(case)
+        assert case.store._begin_docker_worker(**auth)
+        assert case.store.record_worker_terminal(
+            case.rid, activation_token=auth["activation_token"], execution_ref=auth["execution_ref"],
+            owner_epoch=1, status=status, exit_code=case.cli.code, error="failure" if case.cli.code else None,
+        )[1]
+    receipt = case.get().terminal_receipt
+    assert receipt and receipt["status"] == status.value
+    case.service.stop_run(case.rid)
+    if observer == "original":
+        case.sup.reap_finished()
+    else:
+        other = case.observer(case.reopen())
+        if observer == "restart":
+            other.supervisor_id = case.sup.supervisor_id
+            assert other._handle_stop(case.queue.consume())
+        else:
+            case.expire()
+            assert other.reconcile_runs() == 1
+    check_proof(case, status.value, injected_receipt=case.kind == "inspect")
+    assert case.get().terminal_receipt == receipt
+    assert case.get().error == receipt["error"]
+
+
+@pytest.mark.parametrize("case", ["inspect"], indirect=True)
+def test_docker_no_control_connection_never_records_intent(case):
+    case.service.create_run_once(case.rid, "demo", {}, "a" * 64)
+    with patch.object(case.sup, "_extract_worker_store_config", return_value=None):
+        assert case.sup._handle_start(case.queue.consume())
+    rec = case.get()
+    assert rec.status == c.RunStatus.FAILED and rec.execution_ref is None
+    assert not case.store.count_active_runs() and not case.cli.ops
+
+
+@pytest.mark.parametrize("case", ["inspect"], indirect=True)
+def test_docker_valid_looking_id_with_other_launch_never_activates(case):
+    real = case.backend._runner
+
+    def unrelated(cmd, data, timeout):
+        result = real(cmd, data, timeout)
+        if cmd[1] == "run":
+            case.cli.labels["strider.launch"] = "other"
+        return result
+
+    case.service.create_run_once(case.rid, "demo", {}, "a" * 64)
+    with patch.object(case.backend, "_runner", side_effect=unrelated):
+        assert case.sup._handle_start(case.queue.consume())
+    assert case.get().launch_pending and case.store.count_active_runs() == 1
+    assert not {"exec", "stop", "rm"}.intersection(case.cli.ops)
+
+
+@pytest.mark.parametrize("case", ["inspect"], indirect=True)
+@pytest.mark.parametrize("fault", ["stop", "expired", "fenced", "unverified"])
+def test_docker_cannot_start_after_loss_of_authority(case, fault):
+    case.start()
+    rec = case.get()
+    if fault == "expired":
+        case.expire()
+    elif fault == "stop":
+        case.service.stop_run(case.rid)
+    elif fault == "fenced":
+        assert case.store.claim_termination(
+            case.rid, expected_owner_epoch=1, expected_execution_ref=rec.execution_ref,
+            terminator_id=rec.supervisor_id, allow_same_owner=True,
+        )[1]
+    else:
+        case.store.save(replace(rec, termination_unverified=True))
+    assert case.store._begin_docker_worker(**activation(case)) is None
+    assert case.get().worker_heartbeat_at is None

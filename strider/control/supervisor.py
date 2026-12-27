@@ -371,16 +371,21 @@ class WorkerSupervisor:
             return True
 
         target = self.spider_registry.get(record.spider_name)
+        store_config = self._extract_worker_store_config()
+        missing_control = (
+            record.request_digest is not None and isinstance(self.execution_backend, DockerExecutionBackend)
+            and isinstance(self.store, RedisRunStore) and not store_config
+        )
         invalid_recovery = record.has_seed_plan and (
             not record.request_digest
             or (record.has_recovery and (record.run_context is None or not record.seed_generation))
             or (record.has_cooperation and (
                 not record.cooperation or not record.cooperation_attempt or not record.cooperation_control_source
             ))
-            or not isinstance(self.execution_backend, LocalProcessExecutionBackend)
+            or not isinstance(self.execution_backend, (LocalProcessExecutionBackend, DockerExecutionBackend))
             or not isinstance(self.store, RedisRunStore)
         )
-        if not target or invalid_recovery:
+        if not target or invalid_recovery or missing_control:
             now = self.store.server_time()
 
             def _mark_unregistered(rec: RunRecord):
@@ -394,10 +399,12 @@ class WorkerSupervisor:
                 ):
                     return False
                 rec.status = RunStatus.FAILED
-                rec.error = (
-                    "恢复或协作身份不完整，或执行后端不支持本地投种合同"
-                    if invalid_recovery else f"Unregistered spider: {rec.spider_name!r}"
-                )
+                if invalid_recovery:
+                    rec.error = "恢复或协作身份不完整，或执行后端不支持投种合同"
+                elif missing_control:
+                    rec.error = "Docker 激活缺少控制存储连接"
+                else:
+                    rec.error = f"Unregistered spider: {rec.spider_name!r}"
                 rec.finished_at = now
 
             self.store.transition(
@@ -442,11 +449,13 @@ class WorkerSupervisor:
             "activation_token": activation_token,
             "owner_epoch": owner_epoch,
             "heartbeat_interval": self.worker_heartbeat_interval_seconds,
-            "store_config": self._extract_worker_store_config(),
+            "store_config": store_config,
         }
-        if claimed_record.run_context is not None:
+        if claimed_record.has_seed_plan and isinstance(self.execution_backend, DockerExecutionBackend):
+            bootstrap_envelope["docker_seed"] = claimed_record._seed_fields()
+        elif claimed_record.run_context is not None:
             bootstrap_envelope["run_context"] = claimed_record.run_context.to_dict()
-        if claimed_record.cooperation is not None:
+        elif claimed_record.cooperation is not None:
             bootstrap_envelope["cooperation"] = claimed_record.cooperation.to_dict()
 
         # C4: For remote backends with deterministic execution_ref (e.g. Kubernetes Jobs),
@@ -476,6 +485,11 @@ class WorkerSupervisor:
         if (claimed_record.request_digest is not None
                 and isinstance(self.execution_backend, DockerExecutionBackend)):
             bootstrap_envelope["require_container_id"] = True
+            if isinstance(self.store, RedisRunStore):
+                bootstrap_envelope.update(
+                    request_digest=claimed_record.request_digest,
+                    supervisor_id=self.supervisor_id, host_id=self.host_id,
+                )
             if not planned_ref:
                 planned_ref = self.execution_backend.launch_ref(claimed_record.run_id, owner_epoch)
         intent_rec: Optional[RunRecord] = None
@@ -857,11 +871,18 @@ class WorkerSupervisor:
         if not ok or saved is None:
             return False
         if owned:
+            # 与正常收割和异主接管一致，已核对代次及退出码的回执优先于迟到的 STOP。
+            receipt = saved.terminal_receipt
+            if receipt:
+                final_status = RunStatus(receipt["status"])
+            elif stopping:
+                final_status = RunStatus.STOPPED
+            else:
+                final_status = RunStatus.SUCCEEDED if proof.exit_code == 0 else RunStatus.FAILED
             _, released = self.store.release_owner(
                 saved.run_id, self.supervisor_id, saved.owner_epoch,
-                final_status=RunStatus.STOPPED if stopping else (
-                    RunStatus.SUCCEEDED if proof.exit_code == 0 else RunStatus.FAILED
-                ), exit_code=proof.exit_code,
+                final_status=final_status, exit_code=proof.exit_code,
+                error=receipt.get("error") if receipt and final_status == RunStatus.FAILED else None,
             )
         else:
             released = self._apply_reconciled_terminal(

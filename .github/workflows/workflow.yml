@@ -143,7 +143,7 @@ jobs:
 
   lint-and-wheel-clean-install:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -278,6 +278,7 @@ jobs:
               pass
           print('CLEAN_WHEEL_INSTALL_OK', len(lua_files), len(js_files), pkg_dir)
           ")
+          /tmp/strider_clean_venv/bin/python -IB scripts/verify_distribution.py dist/strider-*.whl
           python -m venv /tmp/strider_sdist_venv
           /tmp/strider_sdist_venv/bin/pip install --upgrade pip "setuptools>=77.0" wheel
           /tmp/strider_sdist_venv/bin/pip install --no-build-isolation dist/strider-*.tar.gz
@@ -305,6 +306,10 @@ jobs:
           assert (pkg_dir / 'templates' / 'project_template' / 'setting.py').is_file()
           print('CLEAN_SDIST_INSTALL_OK', pkg_dir)
           ")
+          /tmp/strider_sdist_venv/bin/python -IB scripts/verify_distribution.py dist/strider-*.tar.gz
+
+      - name: Replay all 41 Docker Worker cases with the verified wheel
+        run: python -IB scripts/replay_docker.py dist/strider-*.whl "$RUNNER_TEMP/strider-docker.xml"
 
   typecheck:
     runs-on: ubuntu-latest

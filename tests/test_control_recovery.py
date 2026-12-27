@@ -391,7 +391,10 @@ def test_reject_incomplete_or_different_predecessor(runs):
     assert not runs.get_run("next") and not runs.command_queue.stats().pending
 
 
-@pytest.mark.parametrize("field", ["seed_count", "request_digest", "exit_proof_json", "cursor"])
+@pytest.mark.parametrize("field", [
+    "seed_count", "request_digest", "exit_proof_json", "cursor", "seed_intent", "seed_verified",
+    "seed_dataset", "successor_run_id", "owner_lease_expires_at", "launch_pending", "termination_unverified",
+])
 def test_legacy_or_corrupt_evidence_cannot_be_adopted(runs, field):
     fail_after_activation(runs, activate(runs, create(runs, "first").record))
     client = runs.store.redis_client
@@ -412,6 +415,39 @@ def test_legacy_or_corrupt_evidence_cannot_be_adopted(runs, field):
     with pytest.raises(control.RecoveryRejectedError):
         create(runs, "next", "first")
     assert client.get(key) == before and runs.command_queue.stats().pending == 0
+
+
+def test_lost_successor_field_cannot_fork_chain(runs):
+    runs.max_active_runs = 2
+    fail_after_activation(runs, activate(runs, create(runs, "first").record))
+    second = create(runs, "second", "first").record
+    client = runs.store.redis_client
+    key = runs.store._run_key("first")
+    data = json.loads(client.get(key))
+    assert data.pop("successor_run_id") == "second"
+    client.set(key, json.dumps(data))
+    before = client.get(key)
+    assert create(runs, "second", "first").record == second
+    with pytest.raises(control.RecoveryRejectedError):
+        create(runs, "third", "first")
+    assert client.get(key) == before and not runs.get_run("third")
+    assert runs.command_queue.stats().pending == 1
+
+
+@pytest.mark.parametrize("field", ["seed_verified", "seed_dataset", "seed_intent"])
+def test_docker_cannot_claim_partial_successor(runs, field):
+    fail_after_activation(runs, activate(runs, create(runs, "first").record))
+    create(runs, "second", "first")
+    client = runs.store.redis_client
+    key = runs.store._run_key("second")
+    data = json.loads(client.get(key))
+    del data[field]
+    client.set(key, json.dumps(data))
+    before = client.get(key)
+    assert not runs.store.claim_owner(
+        "second", "sup", "host", 30, activation_token="t", execution_backend="docker",
+    )[1]
+    assert client.get(key) == before and runs.command_queue.stats().pending == 1
 
 
 def test_consume_only_requires_observed_end(runs):
@@ -585,10 +621,11 @@ def test_unverified_start_and_wrong_factory_cannot_seed(runs):
     key = uuid4().hex
     store = runs.store
     create(runs, key)
-    record, claimed = store.claim_owner(
-        key, "sup", "host", 30, activation_token="t", execution_backend="docker",
-    )
-    assert not claimed and record.owner_epoch == 0
+    for backend, token in (("kubernetes", "t"), ("docker", None)):
+        record, claimed = store.claim_owner(
+            key, "sup", "host", 30, activation_token=token, execution_backend=backend,
+        )
+        assert not claimed and record.owner_epoch == 0
     data = json.loads(store.redis_client.get(store._run_key(key)))
     del data["run_context"]["recovery_plan"]["seed_count"]
     store.redis_client.set(store._run_key(key), json.dumps(data))
