@@ -42,7 +42,7 @@ jobs:
 
       - name: Run full automated test suite (auto-discovers new tests/test_*.py)
         run: |
-          pytest tests/ \
+          python -m pytest tests/ \
             --ignore=tests/air-spider \
             --ignore=tests/batch-spider \
             --ignore=tests/batch-spider-integration \
@@ -133,7 +133,7 @@ jobs:
           STRIDER_MYSQL_TEST_USER: root
           STRIDER_MYSQL_TEST_PASS: strider_test_pw
         run: |
-          pytest tests/test_mysql8_integration.py tests/review3_cutover.py tests/review4_cutover.py \
+          python -m pytest tests/test_mysql8_integration.py tests/review3_cutover.py tests/review4_cutover.py \
             tests/test_review4_settlement.py tests/test_review4_intent*.py \
             tests/test_review4_sink.py tests/test_review4_layout.py \
             tests/review5_cutover.py tests/test_review5_dispatch.py tests/test_review5_sink.py \
