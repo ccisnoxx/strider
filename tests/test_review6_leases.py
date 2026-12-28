@@ -1497,6 +1497,41 @@ def test_overlapping_seed_takeover(single_source, interrupt):
         second.context.close()
 
 
+def test_renewal_scan_time_counts_toward_interval():
+    # 两条续租各耗时 65 ms，整轮 130 ms 能赶上 150 ms 租期，再等 30 ms 就会失租。
+    now = 0.0
+    src = InMemoryTaskSource([{"id": 1}, {"id": 2}], clock=lambda: now, max_retries=0)
+    runner = runner_for(BaseParser(), src, [])
+    claims = src.claim_tasks(lease_seconds=0.15)
+    assert len(claims) == 2
+    runner._preparing.update((c.task_id, c.lease_token, None) for c in claims)
+    renew = src.renew_task
+    results = []
+
+    def slow_renew(task_id, **kwargs):
+        nonlocal now
+        ok = renew(task_id, **kwargs)
+        results.append((task_id, ok))
+        now += 0.065
+        return ok
+
+    rounds = iter([False, False, True])
+
+    def wait(delay):
+        nonlocal now
+        now += delay
+        return next(rounds)
+
+    try:
+        with patch("strider.core.task_leases.monotonic", lambda: now), \
+                patch.object(src, "renew_task", side_effect=slow_renew), \
+                patch.object(runner._bg_stop_event, "wait", side_effect=wait):
+            runner._task_lease_renewer_loop()
+        assert sorted(results) == [("1", True), ("1", True), ("2", True), ("2", True)]
+        assert src.reap_expired_tasks() == (0, 0)
+    finally:
+        runner.context.close()
+
 
 @pytest.mark.parametrize("batch_source", ["mysql"], indirect=True)
 def test_mysql_locked_claim_does_not_block_sibling_renewal(batch_source):
@@ -1523,7 +1558,9 @@ def test_mysql_locked_claim_does_not_block_sibling_renewal(batch_source):
                 conn.begin()
                 cursor.execute(f"SELECT id FROM `{src.task_table}` WHERE id=1 FOR UPDATE")
                 assert cursor.fetchall() == [(1,)]
-                pool.submit(runner._task_lease_renewer_loop).result(timeout=2)
+                with patch.object(src, "renew_task", wraps=src.renew_task) as renew:
+                    pool.submit(runner._task_lease_renewer_loop).result(timeout=2)
+                assert sorted(call.args[0] for call in renew.call_args_list) == ["1", "2"]
                 during = deadlines()
                 assert during[1] == before[1] and during[2] > before[2]
                 assert store.get_dispatch("d").status == TaskDispatchStatus.STAGED
