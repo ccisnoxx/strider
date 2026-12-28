@@ -398,6 +398,9 @@ def test_stop_returns_waiting_and_unstarted_claims_without_budget(batch_source):
         return tasks
 
     class Parser(BaseParser):
+        # 首条 parse 等待 STOP 时，派发线程仍须能为第二条任务投种并触发队列背压。
+        thread_safe = True
+
         def start_requests(self, task):
             prepared.append(task.id)
             yield Request("https://example.invalid/" + str(task.id), request_id=str(task.id), auto_request=False)
