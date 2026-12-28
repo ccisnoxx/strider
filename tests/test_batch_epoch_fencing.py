@@ -87,6 +87,9 @@ class _SqliteTxConn:
             self._raw.execute("BEGIN")
             self._in_tx = True
 
+    def begin(self) -> None:
+        self.ensure_tx()
+
     def commit(self) -> None:
         if self._in_tx:
             self._raw.execute("COMMIT")
@@ -265,6 +268,13 @@ class _SqliteMysqlAdapter:
         try:
             if upper.startswith("CREATE TABLE IF NOT EXISTS"):
                 tbl = sql.split("`")[1]
+                if tbl == "strider_batch_runs":
+                    # 保留实际列及复合主键，把 MySQL 表内二级索引拆为 SQLite 独立索引。
+                    columns, secondary = sql.split(", KEY by_batch ", 1)
+                    index_columns = secondary.split(") ENGINE=", 1)[0]
+                    conn.execute(columns + ")")
+                    conn.execute(f"CREATE INDEX IF NOT EXISTS by_batch ON `{tbl}` {index_columns}")
+                    return 1
                 if "batch_date" in sql:
                     conn.execute(
                         f"CREATE TABLE IF NOT EXISTS `{tbl}` ("

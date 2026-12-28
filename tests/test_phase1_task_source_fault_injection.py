@@ -268,6 +268,7 @@ class FakeMysqlDB:
         self.executed = []
         self.task_rows = {}
         self.batch_rows = []
+        self.linked_batches = set()
         self.last_batch_id = 0
         self.locks_acquired = []
 
@@ -401,7 +402,14 @@ class FakeMysqlCursor:
             )
             return 1
 
-        if upper.startswith("UPDATE `SHARED_BATCHES`"):
+        if upper.startswith("SELECT 1 FROM `STRIDER_BATCH_RUNS`"):
+            if tuple(params) in self.db.linked_batches:
+                self._rows = [(1,)]
+            return len(self._rows)
+
+        # 封批前的锁定读和更新使用相同的名称、代次与开批状态谓词。
+        lock_batch = upper.startswith("SELECT ID FROM `SHARED_BATCHES`")
+        if lock_batch or upper.startswith("UPDATE `SHARED_BATCHES`"):
             if "SET `opening_stage` = %s" in sql:
                 stage = params[0]
                 bid = params[1]
@@ -413,11 +421,11 @@ class FakeMysqlCursor:
                         affected += 1
                 return affected
             is_close = "`is_done` = 1" in sql
-            idx = 0
-            tot, done, fail, bid = params[0], params[1], params[2], params[3]
-            idx = 4
+            idx = 0 if lock_batch else 3
+            bid = params[idx]
+            idx += 1
             bname = None
-            if "`batch_name` = %s" in sql:
+            if "HEX(`batch_name`) = HEX(%s)" in sql or "`batch_name` = %s" in sql:
                 bname = params[idx]
                 idx += 1
             expected_epoch = None
@@ -446,9 +454,10 @@ class FakeMysqlCursor:
                     and epoch_ok
                     and stage_ok
                 ):
-                    r["total_count"] = tot
-                    r["done_count"] = done
-                    r["fail_count"] = fail
+                    if lock_batch:
+                        self._rows.append((r["id"],))
+                        return 1
+                    r["total_count"], r["done_count"], r["fail_count"] = params[:3]
                     if is_close:
                         r["is_done"] = 1
                     affected += 1
@@ -660,8 +669,18 @@ def test_mysql_batch_coordinator_batch_name_isolation_schema_gate_and_server_tim
     assert db.locks_acquired[0] != db.locks_acquired[1]
     assert all(len(lock_n) <= 64 for lock_n in db.locks_acquired)
 
+    # 锁定读必须命中同名同代批次。有关联的批次不能通过无运行身份的入口关闭。
+    assert not coord_a.close_batch(bb.batch_id)
+    assert not coord_a.close_batch(ba.batch_id, expected_batch_epoch=ba.batch_epoch + 1)
+    link = ("shared_batches", "product_a", ba.batch_id)
+    db.linked_batches.add(link)
+    with pytest.raises(ValueError, match="必须由同代运行关闭"):
+        coord_a.close_batch(ba.batch_id, expected_batch_epoch=ba.batch_epoch)
+    db.linked_batches.remove(link)
+
     # Closing product_a MUST NOT affect product_b!
     assert coord_a.close_batch(ba.batch_id, total_count=10, done_count=10, fail_count=0) is True
+    assert not coord_a.close_batch(ba.batch_id)
     assert coord_a.open_batch() is None  # product_a within 1-day interval (using MySQL server_now!)
     bb_reopened = coord_b.open_batch()
     assert bb_reopened is not None and bb_reopened.batch_id == bb.batch_id and bb_reopened.is_new is False
