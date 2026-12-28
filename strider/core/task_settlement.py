@@ -799,6 +799,12 @@ class _TaskSettlement:
                         if disp and self._owns_intent(disp, event):
                             raise EventBackpressureRetryError("Waiting for task lease handoff")
                         raise RuntimeError("Unrelated task lease cannot adopt this event")
+                    # 接管派发在发布完成前仍需续租。提前执行旧拒绝会撤销新租约，
+                    # 使发布者无法写入 PUBLISHED，派发也就无法收敛。
+                    if state == -1 and successor.status in (
+                        TaskDispatchStatus.STAGED, TaskDispatchStatus.PUBLISHING,
+                    ):
+                        raise EventBackpressureRetryError("Waiting for task handoff publication")
                     disp = successor
                     dispatch_id, lease_token = disp.dispatch_id, disp.claim_token
                 elif actual != 2:

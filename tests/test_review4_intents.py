@@ -16,7 +16,7 @@ from test_review2_stage1_fixes import (
 )
 from strider.core.base_parser import BaseParser
 from strider.core.events import (
-    EventOutboxDispatcher, InMemoryEventOutboxStore, RedisEventOutboxStore, PostCommitEvent,
+    EventBackpressureRetryError, EventOutboxDispatcher, InMemoryEventOutboxStore, RedisEventOutboxStore, PostCommitEvent,
     TaskStateEvent, bind_runtime_event_with_task_context,
 )
 from strider.core.runtime import ParserWorker, RetryConfig, RuntimeConfig
@@ -99,6 +99,44 @@ def test_request_intent_is_adopted_in_either_handoff_order(intent_store, registe
     assert store.finish_node("run", "root", "succeeded").action == "none"
     decision = store.mark_published(second.dispatch_id, claim_token=second.claim_token)
     assert decision.explicit_updated and decision.claim_token == "token-b"
+
+
+def test_inherited_rejection_waits_for_successor_publication(intent_store):
+    now = 100.0
+    source = InMemoryTaskSource([{"id": "t"}], clock=lambda: now)
+    source.reset_for_new_batch(batch_epoch=1)
+    store = intent_store
+    runner = TaskBatchRunner(
+        RuntimeConfig(spider_name="handoff"), run_id="run", task_source=source,
+        dispatch_store=store, queue=InMemoryLeaseQueue(), pipelines=[],
+        parser_registry=ParserRegistry([BaseParser()]),
+    )
+    try:
+        first = source.claim_tasks(batch_id="batch", batch_epoch=1, lease_seconds=60)[0]
+        store.stage_dispatch(_dispatch(token=first.lease_token))
+        event = _event(store)
+        assert _mark(store, event)[1]
+        now += 61
+        assert source.reap_expired_tasks()[0] == 1
+        token = source.claim_tasks(batch_id="batch", batch_epoch=1)[0].lease_token
+        store.stage_dispatch(_dispatch("second", token))
+
+        def assert_deferred():
+            with pytest.raises(EventBackpressureRetryError):
+                runner._handle_task_state_event(event)
+            assert source.get_task_lease_state("t") == (2, token, 1)
+            assert not store.has_applied_intent(safe_dumps(event.to_dict()))
+
+        assert_deferred()
+        assert store.mark_publishing("second", claim_token=token)
+        assert_deferred()
+        store.mark_published("second", claim_token=token)
+        runner._handle_task_state_event(event)
+        assert source.get_state("t") == -1
+        assert store.get_dispatch("second").source_settled
+    finally:
+        runner._close_seed_parsers()
+        runner.context.close()
 
 
 @pytest.mark.parametrize("fault", ["token", "round", "task", "state"])
