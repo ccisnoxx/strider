@@ -12,6 +12,9 @@ def cooperating(*, run_id, control_run_id, parameters, stop_event):
     client.rpush(f"{run_id}:members", control_run_id)
 
     class Seeds(BaseParser):
+        # seeder 解析首条请求时会等同伴消费，投种线程必须能同时产出下一条请求。
+        thread_safe = True
+
         def start_requests(self):
             client.rpush(f"{run_id}:generators", control_run_id)
             if not client.blpop(f"{run_id}:release", timeout=5):

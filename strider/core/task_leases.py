@@ -1,5 +1,6 @@
 """任务准备和发布期间的领取凭据、续租与过期回收。"""
 
+from time import monotonic
 from typing import Any, Dict, Optional, Sequence
 
 from strider.core.task_dispatch import RedisTaskDispatchStore, TaskDispatchStatus
@@ -64,12 +65,16 @@ class _TaskLeases:
                 "nack_task", epoch, lease_token=token, _return_claim=True,
             ))
 
-    def _renew_claim(self, task_id: str, token: str, epoch: Optional[int]) -> bool:
-        return self.task_source.renew_task(
-            task_id, **self._ts_kwargs_with_epoch(
-                "renew_task", epoch, lease_token=token, lease_seconds=self._task_lease_seconds,
-            )
+    def _renew_claim(
+        self, task_id: str, token: str, epoch: Optional[int], *, background: bool = False
+    ) -> bool:
+        renew = self.task_source.renew_task
+        kwargs = self._ts_kwargs_with_epoch(
+            "renew_task", epoch, lease_token=token, lease_seconds=self._task_lease_seconds,
         )
+        if background and isinstance(self.task_source, MysqlTaskSource) and _supports_kwarg(renew, "_nowait"):
+            kwargs["_nowait"] = True
+        return renew(task_id, **kwargs)
 
     def _require_claim(self, task_id: str, token: str, epoch: Optional[int]) -> None:
         if self._stop_event.is_set():
@@ -105,20 +110,27 @@ class _TaskLeases:
 
 
     def _task_lease_renewer_loop(self) -> None:
-        while not self._bg_stop_event.wait(self._task_renew_interval_seconds):
+        interval = self._task_renew_interval_seconds
+        delay = interval
+        while not self._bg_stop_event.wait(delay):
+            delay = interval
+            started = monotonic()
             try:
                 # Snapshot before the durable list: a claim removed during this scan
                 # is already staged (or returned). Never hold the mirror lock over I/O.
                 with self._track_lock:
                     preparing = tuple(self._preparing)
-                renewed = set()
+                skip_repeat = set()
                 for key in preparing:
                     if self._bg_stop_event.is_set():
                         return
                     try:
-                        if self._renew_claim(*key):
-                            renewed.add(key)
+                        if self._renew_claim(*key, background=True):
+                            skip_repeat.add(key)
                     except Exception as exc:
+                        # 准备和派发可能引用同一令牌。未知留到下一轮，避免同轮重复争锁。
+                        if isinstance(self.task_source, MysqlTaskSource):
+                            skip_repeat.add(key)
                         log.warning("Task lease renewal unknown for %s: %s", key[0], redact_exception(exc))
                 store = self.dispatch_store
                 to_renew = (store.iter_lease_renewals(self.context.run_id)
@@ -147,10 +159,10 @@ class _TaskLeases:
                         else self._resolve_task_epoch(disp.task_id)
                     )
                     key = (disp.task_id, disp.claim_token, disp_epoch)
-                    if key in renewed:
+                    if key in skip_repeat:
                         continue
                     try:
-                        ok = self._renew_claim(*key)
+                        ok = self._renew_claim(*key, background=True)
                     except Exception as exc:
                         log.warning("Task lease renewal unknown for %s: %s", disp.task_id, redact_exception(exc))
                         continue
@@ -209,6 +221,10 @@ class _TaskLeases:
                                 self.dispatch_store.mark_source_settled(disp.dispatch_id)
             except Exception as exc:
                 log.warning("TaskLeaseRenewer transient error: %s", redact_exception(exc))
+            else:
+                if preparing:
+                    # 准备期间整批续租的 I/O 计入间隔。超时不累计补跑，空闲和失败仍按原间隔等待。
+                    delay = max(0.0, interval - (monotonic() - started))
 
     def _reap_source(self) -> None:
         # Reap the whole inventory, but never attribute a neighbour's expired

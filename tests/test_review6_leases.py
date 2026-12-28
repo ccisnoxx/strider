@@ -398,6 +398,9 @@ def test_stop_returns_waiting_and_unstarted_claims_without_budget(batch_source):
         return tasks
 
     class Parser(BaseParser):
+        # 首条 parse 等待 STOP 时，派发线程仍须能为第二条任务投种并触发队列背压。
+        thread_safe = True
+
         def start_requests(self, task):
             prepared.append(task.id)
             yield Request("https://example.invalid/" + str(task.id), request_id=str(task.id), auto_request=False)
@@ -1493,3 +1496,81 @@ def test_overlapping_seed_takeover(single_source, interrupt):
         second._close_seed_parsers()
         second.context.close()
 
+
+def test_renewal_scan_time_counts_toward_interval():
+    # 两条续租各耗时 65 ms，整轮 130 ms 能赶上 150 ms 租期，再等 30 ms 就会失租。
+    now = 0.0
+    src = InMemoryTaskSource([{"id": 1}, {"id": 2}], clock=lambda: now, max_retries=0)
+    runner = runner_for(BaseParser(), src, [])
+    claims = src.claim_tasks(lease_seconds=0.15)
+    assert len(claims) == 2
+    runner._preparing.update((c.task_id, c.lease_token, None) for c in claims)
+    renew = src.renew_task
+    results = []
+
+    def slow_renew(task_id, **kwargs):
+        nonlocal now
+        ok = renew(task_id, **kwargs)
+        results.append((task_id, ok))
+        now += 0.065
+        return ok
+
+    rounds = iter([False, False, True])
+
+    def wait(delay):
+        nonlocal now
+        now += delay
+        return next(rounds)
+
+    try:
+        with patch("strider.core.task_leases.monotonic", lambda: now), \
+                patch.object(src, "renew_task", side_effect=slow_renew), \
+                patch.object(runner._bg_stop_event, "wait", side_effect=wait):
+            runner._task_lease_renewer_loop()
+        assert sorted(results) == [("1", True), ("1", True), ("2", True), ("2", True)]
+        assert src.reap_expired_tasks() == (0, 0)
+    finally:
+        runner.context.close()
+
+
+@pytest.mark.parametrize("batch_source", ["mysql"], indirect=True)
+def test_mysql_locked_claim_does_not_block_sibling_renewal(batch_source):
+    from strider.core.task_dispatch import TaskDispatchRecord, TaskDispatchStatus
+
+    src, store = batch_source
+    runner = runner_for(BaseParser(), src, [], store=store)
+    claims = src.claim_tasks(lease_seconds=0.05)
+    assert len(claims) == 2
+    runner._preparing.update((c.task_id, c.lease_token, None) for c in claims)
+    first = next(c for c in claims if c.task_id == "1")
+    # 登记交接期，同一令牌可能同时出现在准备集合与持久派发记录中。
+    record = TaskDispatchRecord("d", "r", "", "1", "1", first.lease_token, TaskDispatchStatus.STAGED)
+    assert store.stage_dispatch(record)[0] == "staged"
+
+    def deadlines():
+        return dict(src.db.find(f"SELECT id, claim_expires_at FROM `{src.task_table}`"))
+
+    before = deadlines()
+    try:
+        with patch.object(runner._bg_stop_event, "wait", side_effect=[False, True]), ThreadPoolExecutor(1) as pool:
+            conn, cursor = src.db.get_connection()
+            try:
+                conn.begin()
+                cursor.execute(f"SELECT id FROM `{src.task_table}` WHERE id=1 FOR UPDATE")
+                assert cursor.fetchall() == [(1,)]
+                with patch.object(src, "renew_task", wraps=src.renew_task) as renew:
+                    pool.submit(runner._task_lease_renewer_loop).result(timeout=2)
+                assert sorted(call.args[0] for call in renew.call_args_list) == ["1", "2"]
+                during = deadlines()
+                assert during[1] == before[1] and during[2] > before[2]
+                assert store.get_dispatch("d").status == TaskDispatchStatus.STAGED
+            finally:
+                conn.rollback()
+                src.db.close_connection(conn, cursor)
+        with patch.object(runner._bg_stop_event, "wait", side_effect=[False, True]):
+            runner._task_lease_renewer_loop()
+        assert deadlines()[1] > before[1]
+        for task in claims:
+            assert src.get_task_lease_state(task.task_id)[:2] == (2, task.lease_token)
+    finally:
+        runner.context.close()

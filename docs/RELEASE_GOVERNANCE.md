@@ -83,7 +83,7 @@ gh api /repos/ccisnoxx/strider/branches/master/protection \
 
 ## 3. 签名 Release Tag 与发布流程
 
-发布构件与部署切换分开执行。a4 部署遵循 [F01 冷切换合同](api-reference.md#f01-版本与冷切换)和[既有检查表](review3-preflight.md#计划升级与回滚)。
+发布构件与部署切换分开执行。a5 部署遵循 [F01 冷切换合同](api-reference.md#f01-版本与冷切换)和[既有检查表](review3-preflight.md#计划升级与回滚)。
 同一队列或 Outbox 命名空间禁止新旧版本混跑。异常接管测试通过不豁免排空、停写和备份。
 
 正式版本（及 pre-release 灰度版本）发布应严格满足：
@@ -95,18 +95,18 @@ gh api /repos/ccisnoxx/strider/branches/master/protection \
    ```bash
    set -eu
    test "$(git rev-parse HEAD)" = "${CANDIDATE_COMMIT:?}"
-   git tag -s "v1.0.0a4" "$CANDIDATE_COMMIT" -m "Release Strider v1.0.0a4"
-   git tag -v "v1.0.0a4"
-   test "$(git rev-parse 'v1.0.0a4^{commit}')" = "$CANDIDATE_COMMIT"
-   git push origin "v1.0.0a4"
+   git tag -s "v1.0.0a5" "$CANDIDATE_COMMIT" -m "Release Strider v1.0.0a5"
+   git tag -v "v1.0.0a5"
+   test "$(git rev-parse 'v1.0.0a5^{commit}')" = "$CANDIDATE_COMMIT"
+   git push origin "v1.0.0a5"
    ```
 
-4. **GitHub Release 与构件校验和**。在预检阶段对 `OUT` 内的 `strider-1.0.0a4-py3-none-any.whl` 和 `strider-1.0.0a4.tar.gz` 生成与验收记录一致的 `SHA256SUMS.txt`。获准发布后只复核和上传这两个文件及校验和。
+4. **GitHub Release 与构件校验和**。在预检阶段对 `OUT` 内的 `strider-1.0.0a5-py3-none-any.whl` 和 `strider-1.0.0a5.tar.gz` 生成与验收记录一致的 `SHA256SUMS.txt`。获准发布后只复核和上传这两个文件及校验和。
 
    ```bash
    set -eu
    cd "${OUT:?}"
    shasum -a 256 -c SHA256SUMS.txt
-   gh release create "v1.0.0a4" strider-1.0.0a4-py3-none-any.whl strider-1.0.0a4.tar.gz SHA256SUMS.txt \
+   gh release create "v1.0.0a5" strider-1.0.0a5-py3-none-any.whl strider-1.0.0a5.tar.gz SHA256SUMS.txt \
      --repo ccisnoxx/strider --verify-tag --prerelease --generate-notes
    ```
