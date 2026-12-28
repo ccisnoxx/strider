@@ -64,12 +64,16 @@ class _TaskLeases:
                 "nack_task", epoch, lease_token=token, _return_claim=True,
             ))
 
-    def _renew_claim(self, task_id: str, token: str, epoch: Optional[int]) -> bool:
-        return self.task_source.renew_task(
-            task_id, **self._ts_kwargs_with_epoch(
-                "renew_task", epoch, lease_token=token, lease_seconds=self._task_lease_seconds,
-            )
+    def _renew_claim(
+        self, task_id: str, token: str, epoch: Optional[int], *, background: bool = False
+    ) -> bool:
+        renew = self.task_source.renew_task
+        kwargs = self._ts_kwargs_with_epoch(
+            "renew_task", epoch, lease_token=token, lease_seconds=self._task_lease_seconds,
         )
+        if background and isinstance(self.task_source, MysqlTaskSource) and _supports_kwarg(renew, "_nowait"):
+            kwargs["_nowait"] = True
+        return renew(task_id, **kwargs)
 
     def _require_claim(self, task_id: str, token: str, epoch: Optional[int]) -> None:
         if self._stop_event.is_set():
@@ -116,7 +120,7 @@ class _TaskLeases:
                     if self._bg_stop_event.is_set():
                         return
                     try:
-                        if self._renew_claim(*key):
+                        if self._renew_claim(*key, background=True):
                             renewed.add(key)
                     except Exception as exc:
                         log.warning("Task lease renewal unknown for %s: %s", key[0], redact_exception(exc))
@@ -150,7 +154,7 @@ class _TaskLeases:
                     if key in renewed:
                         continue
                     try:
-                        ok = self._renew_claim(*key)
+                        ok = self._renew_claim(*key, background=True)
                     except Exception as exc:
                         log.warning("Task lease renewal unknown for %s: %s", disp.task_id, redact_exception(exc))
                         continue

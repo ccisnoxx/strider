@@ -1496,3 +1496,44 @@ def test_overlapping_seed_takeover(single_source, interrupt):
         second._close_seed_parsers()
         second.context.close()
 
+
+
+@pytest.mark.parametrize("batch_source", ["mysql"], indirect=True)
+def test_mysql_locked_claim_does_not_block_sibling_renewal(batch_source):
+    from strider.core.task_dispatch import TaskDispatchRecord, TaskDispatchStatus
+
+    src, store = batch_source
+    runner = runner_for(BaseParser(), src, [], store=store)
+    claims = src.claim_tasks(lease_seconds=0.05)
+    assert len(claims) == 2
+    runner._preparing.update((c.task_id, c.lease_token, None) for c in claims)
+    first = next(c for c in claims if c.task_id == "1")
+    # 登记交接期，同一令牌可能同时出现在准备集合与持久派发记录中。
+    record = TaskDispatchRecord("d", "r", "", "1", "1", first.lease_token, TaskDispatchStatus.STAGED)
+    assert store.stage_dispatch(record)[0] == "staged"
+
+    def deadlines():
+        return dict(src.db.find(f"SELECT id, claim_expires_at FROM `{src.task_table}`"))
+
+    before = deadlines()
+    try:
+        with patch.object(runner._bg_stop_event, "wait", side_effect=[False, True]), ThreadPoolExecutor(1) as pool:
+            conn, cursor = src.db.get_connection()
+            try:
+                conn.begin()
+                cursor.execute(f"SELECT id FROM `{src.task_table}` WHERE id=1 FOR UPDATE")
+                assert cursor.fetchall() == [(1,)]
+                pool.submit(runner._task_lease_renewer_loop).result(timeout=2)
+                during = deadlines()
+                assert during[1] == before[1] and during[2] > before[2]
+                assert store.get_dispatch("d").status == TaskDispatchStatus.STAGED
+            finally:
+                conn.rollback()
+                src.db.close_connection(conn, cursor)
+        with patch.object(runner._bg_stop_event, "wait", side_effect=[False, True]):
+            runner._task_lease_renewer_loop()
+        assert deadlines()[1] > before[1]
+        for task in claims:
+            assert src.get_task_lease_state(task.task_id)[:2] == (2, task.lease_token)
+    finally:
+        runner.context.close()

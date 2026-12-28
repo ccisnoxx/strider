@@ -7,6 +7,8 @@ import uuid
 import warnings
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
+from pymysql.err import ProgrammingError
+
 from strider.core.exceptions import MigrationError
 from strider.db.identity import require_innodb
 from strider.core.runtime_config import MysqlConfig
@@ -557,6 +559,7 @@ class MysqlTaskSource(TaskSource):
         lease_token: str,
         lease_seconds: Optional[float] = None,
         batch_epoch: Optional[int] = None,
+        _nowait: bool = False,
     ) -> bool:
         if not lease_token:
             return False
@@ -582,6 +585,19 @@ class MysqlTaskSource(TaskSource):
         )
         conn, cursor = self._db.get_connection()
         try:
+            if _nowait:
+                # 后台逐行续租不能因一行被锁而饿死同批其他任务。锁冲突按未知处理，
+                # 不能当作令牌失效。前台仍用原有条件 UPDATE 核验写入资格。
+                conn.begin()
+                try:
+                    cursor.execute(
+                        f"SELECT id FROM `{self._task_table}` WHERE id = %s FOR UPDATE NOWAIT",
+                        (task_id,),
+                    )
+                    _fetch_one_drained(cursor)
+                except ProgrammingError as exc:
+                    if exc.args[:1] != (1064,):  # 旧版 MySQL 不支持 NOWAIT，沿用原续租路径。
+                        raise
             affected = cursor.execute(sql, params)
             conn.commit()
             return bool(affected)
