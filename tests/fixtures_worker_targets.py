@@ -18,6 +18,12 @@ def quick_run_target(*, run_id, parameters, stop_event):
     return None
 
 
+def counted_run_target(*, run_id, parameters, stop_event):
+    """每次真实执行追加一行，使重复激活不会被覆盖。"""
+    with Path(parameters["output_file"]).open("a", encoding="utf-8") as output:
+        output.write(json.dumps({"run_id": run_id, "pid": os.getpid()}) + "\n")
+
+
 class _GracefulLongRunner:
     def __init__(self, *, run_id, parameters, stop_event):
         self.run_id = run_id
@@ -44,3 +50,53 @@ def graceful_sigterm_target(*, run_id, parameters, stop_event):
     return _GracefulLongRunner(
         run_id=run_id, parameters=parameters, stop_event=stop_event
     )
+
+
+def docker_orders(*, run_id, parameters, stop_event):
+    """真实 Docker Worker 用例。两个外部可观测的等待点分别在投种前和回执前。"""
+    from redis import Redis
+
+    from strider import Item, RedisEventOutboxStore, Request, Spider
+    from strider.db.mysqldb import MysqlDB
+    from strider.pipelines.mysql_pipeline import MysqlPipeline
+    from strider.pipelines.receipt import MysqlReceiptStore
+    from strider.queue import RedisLeaseQueue
+
+    class Order(Item):
+        __table_name__ = "orders"
+
+    class Orders(Spider):
+        name = "orders"
+
+        def start_requests(self):
+            if not client.blpop("resume:" + run_id, timeout=15):
+                raise TimeoutError("未收到开始投种指令")
+            for number in (1, 2):
+                yield Request(f"http://127.0.0.1:{parameters['port']}/orders/{number}")
+
+        def parse(self, request, response):
+            number = int(response.text)
+            yield Order(id=number, amount=number * 100)
+
+    client = Redis(host="biz", decode_responses=True)
+    client.incr("calls:" + run_id)
+    assert parameters["frozen"] == [[], 2**60 + 1]
+    db = MysqlDB(ip="db", user_name="root", user_pass=os.environ["STRIDER_TEST_G2_PASSWORD"], db=run_id)
+    pipeline = MysqlPipeline(db=db, target_table="orders", pipeline_id="main", insert_policy="strict")
+    worker = Orders.as_runtime_adapter(
+        run_id=run_id, thread_count=1, keep_alive=False, queue=RedisLeaseQueue(run_id, redis_client=client),
+        event_outbox=RedisEventOutboxStore(run_id, redis_client=client), pipelines=[pipeline],
+        receipt_store=MysqlReceiptStore(db),
+    )
+    worker.pipeline = pipeline
+    if parameters["interrupt"]:
+        worker.run_blocking()
+        client.set("committed:" + run_id, "1")
+        stop_event.wait(15)
+        raise TimeoutError("等待外部中断超时")
+    return worker
+
+
+def exit_during_factory(*, run_id, parameters, stop_event):
+    """模拟参数解析器在工厂返回前退出。"""
+    raise SystemExit(2)

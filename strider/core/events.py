@@ -9,17 +9,28 @@ explicit handler allowlist registration, and dead-letter inspection/replay.
 """
 
 from abc import ABC, abstractmethod
+from contextvars import ContextVar
+from functools import wraps
 from dataclasses import dataclass, field
 from enum import Enum
-import hashlib
 import json
 import threading
 import time
-from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple, Union, cast
 import uuid
 
 import redis
 
+from strider.core.event_identity import (
+    compute_deterministic_event_id as compute_deterministic_event_id,
+    deferred_child_identity,
+    event_receipt_signature as event_receipt_signature,
+    compute_deterministic_event_key as compute_deterministic_event_key,
+)
+from strider.core.event_run_index import (
+    BACKFILL_LUA, DUE_COUNT_LUA, INDEX_BUILD_LUA, INVENTORY_LUA, RUN_INDEX_LUA, TASK_STATE_PAGE_LUA,
+    VERIFY_ALIASES_LUA, VERIFY_MEMBERS_LUA, run_prefix,
+)
 from strider.core.schema_limits import MAX_ERROR_MESSAGE_LENGTH
 from strider.core.serialization import SerializationError, safe_dumps, safe_loads
 from strider.utils.log import log
@@ -84,42 +95,6 @@ def _validate_event_payload(payload: Optional[Dict[str, Any]]) -> Dict[str, Any]
     # Validate strict JSON Schema V2 safety upfront so unserializable payloads fail fast
     safe_dumps(payload)
     return dict(payload)
-
-
-def compute_deterministic_event_id(idempotency_key: str) -> str:
-    digest = hashlib.sha256(str(idempotency_key).encode("utf-8")).hexdigest()[:32]
-    return f"evt_{digest}"
-
-
-def event_receipt_signature(event_data: Dict[str, Any]) -> str:
-    """Exact event identity and authority, independent of its creation timestamp."""
-    content = {k: v for k, v in event_data.items() if k != "created_at"}
-    return hashlib.sha1(safe_dumps(content).encode("utf-8")).hexdigest()
-
-
-def compute_deterministic_event_key(
-    *,
-    run_id: str,
-    request_id: str,
-    scope: str,
-    logical_index: int,
-    event_type: str,
-    handler_name: str,
-    payload: Dict[str, Any],
-) -> str:
-    canonical = safe_dumps(
-        {
-            "run_id": str(run_id or ""),
-            "request_id": str(request_id or ""),
-            "scope": str(scope or ""),
-            "logical_index": int(logical_index),
-            "event_type": str(event_type or ""),
-            "handler_name": str(handler_name or ""),
-            "payload": payload,
-        }
-    )
-    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:40]
-    return f"ek_{digest}"
 
 
 @dataclass(frozen=True)
@@ -668,12 +643,83 @@ class EventOutboxStore(ABC):
         pass
 
 
-class InMemoryEventOutboxStore(EventOutboxStore):
+class _RunOutboxView:
+    """复用注入实例的锁、客户端及扩展方法，每次调用独立绑定运行。"""
+
+    def __init__(self, store: "_ScopedOutbox", run_id: str):
+        self._store = store
+        self._run_id = run_id
+
+    def get_event(self, event_id: str) -> Optional[OutboxEventRecord]:
+        record = self._store.get_event(event_id)
+        if not record or record.event.run_id == self._run_id:
+            return record
+        # P0-04 旧延后发布死信只用于核对失败。旧键同时绑定运行和子请求，
+        # 树仍需核验实际父子关系。匿名在途事件不得领取或作为成功依据。
+        ev = record.event
+        child = ev.payload.get("child_id")
+        if (not ev.run_id and record.status == EventStatus.DEAD
+                and ev.event_type == _EVENT_TYPE_DEFERRED_CHILD
+                and ev.handler_name == DEFERRED_CHILD_PUBLISH_HANDLER
+                and isinstance(child, str) and child
+                and (ev.idempotency_key, ev.event_id) == deferred_child_identity(self._run_id, child)):
+            return record
+        return None
+
+    def __getattr__(self, name: str) -> Any:
+        method = getattr(self._store, name)
+        if not callable(method):
+            return method
+
+        @wraps(method)
+        def invoke(*args: Any, **kw: Any) -> Any:
+            scope = self._store._scope
+            token = scope.set(self._run_id)
+            try:
+                return method(*args, **kw)
+            finally:
+                scope.reset(token)
+
+        return invoke
+
+
+class _ScopedOutbox(EventOutboxStore):
+    def __init__(self) -> None:
+        self._scope: ContextVar[str] = ContextVar("outbox_run_id", default="")
+
+    def for_run(self, run_id: str) -> EventOutboxStore:
+        if not run_id or self._scope.get() not in ("", run_id):
+            raise ValueError("Invalid Outbox run_id")
+        return cast(EventOutboxStore, _RunOutboxView(self, run_id))
+
+    def _bound_events(self, events: Sequence[RuntimeEvent]) -> List[RuntimeEvent]:
+        run = self._scope.get()
+        result = []
+        for event in events:
+            if not isinstance(event, RuntimeEvent):
+                raise TypeError(f"Expected RuntimeEvent, got {type(event).__name__}")
+            if run and event.run_id and run != event.run_id:
+                raise ValueError("Outbox event belongs to another run_id")
+            if run and not event.run_id:
+                event = RuntimeEvent.from_dict({**event.to_dict(), "run_id": run})
+            result.append(event)
+        return result
+
+    @staticmethod
+    def _check_batch_owner(owners: Dict[Tuple[str, str], str], event: RuntimeEvent) -> None:
+        # 管理端也可一次登记多个运行。生成默认身份后再检查批内冲突。
+        for identity in (("id", event.event_id), ("key", event.idempotency_key)):
+            if owners.setdefault(identity, event.run_id) != event.run_id:
+                raise ValueError("Outbox event_id or idempotency_key belongs to another run")
+
+
+class InMemoryEventOutboxStore(_ScopedOutbox):
     """Thread-safe in-memory EventOutboxStore mirroring RedisEventOutboxStore semantics."""
 
     supports_lease_renewal: bool = True
 
     def __init__(self, *, clock: Callable[[], float] = time.time):
+        super().__init__()
         self._clock = clock
         self._lock = threading.Lock()
         self._events: Dict[str, RuntimeEvent] = {}
@@ -681,6 +727,10 @@ class InMemoryEventOutboxStore(EventOutboxStore):
         self._idem_to_id: Dict[str, str] = {}
         self._request_events: Dict[str, Set[str]] = {}
         self._task_terminal_receipts: Dict[str, EventStatus] = {}
+
+    def _visible(self, eid: str) -> bool:
+        run = self._scope.get()
+        return not run or (eid in self._events and self._events[eid].run_id == run)
 
     def _build_record_locked(self, event_id: str) -> Optional[OutboxEventRecord]:
         ev = self._events.get(event_id)
@@ -704,32 +754,47 @@ class InMemoryEventOutboxStore(EventOutboxStore):
         now = float(self._clock())
         newly = 0
         event_ids: List[str] = []
+        bound_events = []
+        owners: Dict[Tuple[str, str], str] = {}
+        for raw in self._bound_events(events):
+            idem_key = raw.idempotency_key or compute_deterministic_event_key(
+                run_id=raw.run_id,
+                request_id=raw.request_id,
+                scope="direct",
+                logical_index=0,
+                event_type=raw.event_type,
+                handler_name=raw.handler_name,
+                payload=raw.payload,
+            )
+            eid = raw.event_id or compute_deterministic_event_id(idem_key)
+            bound = RuntimeEvent(
+                event_type=raw.event_type,
+                handler_name=raw.handler_name,
+                payload=dict(raw.payload),
+                idempotency_key=idem_key,
+                event_id=eid,
+                max_attempts=raw.max_attempts,
+                run_id=raw.run_id,
+                request_id=raw.request_id,
+                parser_name=raw.parser_name,
+                created_at=raw.created_at if raw.created_at > 0 else now,
+            )
+            self._check_batch_owner(owners, bound)
+            bound_events.append(bound)
         with self._lock:
-            for raw in events:
-                if not isinstance(raw, RuntimeEvent):
-                    raise TypeError(f"Expected RuntimeEvent, got {type(raw).__name__}")
-                idem_key = raw.idempotency_key or compute_deterministic_event_key(
-                    run_id=raw.run_id,
-                    request_id=raw.request_id,
-                    scope="direct",
-                    logical_index=0,
-                    event_type=raw.event_type,
-                    handler_name=raw.handler_name,
-                    payload=raw.payload,
-                )
-                eid = raw.event_id or compute_deterministic_event_id(idem_key)
-                bound = RuntimeEvent(
-                    event_type=raw.event_type,
-                    handler_name=raw.handler_name,
-                    payload=dict(raw.payload),
-                    idempotency_key=idem_key,
-                    event_id=eid,
-                    max_attempts=raw.max_attempts,
-                    run_id=raw.run_id,
-                    request_id=raw.request_id,
-                    parser_name=raw.parser_name,
-                    created_at=raw.created_at if raw.created_at > 0 else now,
-                )
+            for bound in bound_events:
+                existing = self._idem_to_id.get(bound.idempotency_key)
+                for candidate_id in (bound.event_id, existing):
+                    current = self._events.get(candidate_id) if candidate_id else None
+                    if current and current.run_id != bound.run_id:
+                        raise ValueError("Outbox event_id or idempotency_key belongs to another run")
+                    if existing and candidate_id == existing and (
+                        not current or bound.idempotency_key != current.idempotency_key
+                        and bound.idempotency_key not in self._meta[existing].get("aliases", ())
+                    ):
+                        raise ValueError(f"Unverified Outbox alias for event {candidate_id!r}")
+            for bound in bound_events:
+                eid, idem_key = bound.event_id, bound.idempotency_key
                 if (
                     bound.event_type == _EVENT_TYPE_TASK_STATE
                     and event_receipt_signature(bound.to_dict()) in self._task_terminal_receipts
@@ -741,6 +806,7 @@ class InMemoryEventOutboxStore(EventOutboxStore):
                     event_ids.append(existing_id)
                     continue
                 if eid in self._events:
+                    self._meta[eid].setdefault("aliases", set()).add(idem_key)
                     self._idem_to_id[idem_key] = eid
                     event_ids.append(eid)
                     continue
@@ -776,7 +842,7 @@ class InMemoryEventOutboxStore(EventOutboxStore):
             due = [
                 (float(meta.get("next_retry_at", 0.0)), eid)
                 for eid, meta in self._meta.items()
-                if meta["status"] == EventStatus.PENDING.value
+                if self._visible(eid) and meta["status"] == EventStatus.PENDING.value
                 and float(meta.get("next_retry_at", 0.0)) <= now
             ]
             due.sort(key=lambda pair: (pair[0], pair[1]))
@@ -799,6 +865,7 @@ class InMemoryEventOutboxStore(EventOutboxStore):
             meta = self._meta.get(event_id)
             if (
                 meta is None
+                or not self._visible(event_id)
                 or meta["status"] != EventStatus.LEASED.value
                 or meta.get("lease_token") != lease_token
             ):
@@ -821,6 +888,7 @@ class InMemoryEventOutboxStore(EventOutboxStore):
             meta = self._meta.get(event_id)
             if (
                 meta is None
+                or not self._visible(event_id)
                 or meta["status"] != EventStatus.LEASED.value
                 or meta.get("lease_token") != lease_token
             ):
@@ -845,6 +913,7 @@ class InMemoryEventOutboxStore(EventOutboxStore):
                 meta = self._meta.get(event_id)
                 if (
                     meta is None
+                    or not self._visible(event_id)
                     or meta["status"] != EventStatus.LEASED.value
                     or meta.get("lease_token") != lease_token
                 ):
@@ -871,6 +940,7 @@ class InMemoryEventOutboxStore(EventOutboxStore):
             ev = self._events.get(event_id)
             if (
                 meta is None
+                or not self._visible(event_id)
                 or ev is None
                 or meta["status"] != EventStatus.LEASED.value
                 or meta.get("lease_token") != lease_token
@@ -907,7 +977,7 @@ class InMemoryEventOutboxStore(EventOutboxStore):
             expired = [
                 (float(meta.get("lease_expires_at", 0.0)), eid)
                 for eid, meta in self._meta.items()
-                if meta["status"] == EventStatus.LEASED.value
+                if self._visible(eid) and meta["status"] == EventStatus.LEASED.value
                 and float(meta.get("lease_expires_at", 0.0)) <= now
             ]
             expired.sort(key=lambda pair: (pair[0], pair[1]))
@@ -947,10 +1017,12 @@ class InMemoryEventOutboxStore(EventOutboxStore):
         with self._lock:
             return {
                 eid: EventStatus(self._meta[eid]["status"])
-                for eid in event_ids if eid in self._meta
+                for eid in event_ids if eid in self._meta and self._visible(eid)
             }
 
     def get_task_state_outcome(self, event: RuntimeEvent) -> Optional[EventStatus]:
+        if self._scope.get() and self._scope.get() != event.run_id:
+            return None
         signature = event_receipt_signature(event.to_dict())
         with self._lock:
             record = self._build_record_locked(event.event_id)
@@ -964,7 +1036,7 @@ class InMemoryEventOutboxStore(EventOutboxStore):
                 [
                     event
                     for eid, event in self._events.items()
-                    if event.event_type == _EVENT_TYPE_TASK_STATE
+                    if self._visible(eid) and event.event_type == _EVENT_TYPE_TASK_STATE
                     and self._meta[eid]["status"] in ("pending", "leased")
                 ]
             )
@@ -976,7 +1048,7 @@ class InMemoryEventOutboxStore(EventOutboxStore):
             dead_ids = [
                 (float(meta.get("updated_at", 0.0)), eid)
                 for eid, meta in self._meta.items()
-                if meta["status"] == EventStatus.DEAD.value
+                if self._visible(eid) and meta["status"] == EventStatus.DEAD.value
             ]
             dead_ids.sort(key=lambda pair: (pair[0], pair[1]))
             out: List[OutboxEventRecord] = []
@@ -995,7 +1067,7 @@ class InMemoryEventOutboxStore(EventOutboxStore):
         now = float(self._clock())
         with self._lock:
             meta = self._meta.get(event_id)
-            if meta is None or meta["status"] != EventStatus.DEAD.value:
+            if not self._visible(event_id) or meta is None or meta["status"] != EventStatus.DEAD.value:
                 return False
             meta["status"] = EventStatus.PENDING.value
             meta["next_retry_at"] = now
@@ -1013,7 +1085,9 @@ class InMemoryEventOutboxStore(EventOutboxStore):
             EventStatus.DEAD.value: 0,
         }
         with self._lock:
-            for meta in self._meta.values():
+            for eid, meta in self._meta.items():
+                if not self._visible(eid):
+                    continue
                 st = str(meta["status"])
                 if st in counts:
                     counts[st] += 1
@@ -1024,8 +1098,8 @@ class InMemoryEventOutboxStore(EventOutboxStore):
         with self._lock:
             return sum(
                 1
-                for meta in self._meta.values()
-                if meta["status"] == EventStatus.PENDING.value
+                for eid, meta in self._meta.items()
+                if self._visible(eid) and meta["status"] == EventStatus.PENDING.value
                 and float(meta.get("next_retry_at", 0.0)) <= now
             )
 
@@ -1033,7 +1107,9 @@ class InMemoryEventOutboxStore(EventOutboxStore):
         now = float(self._clock())
         earliest: Optional[float] = None
         with self._lock:
-            for meta in self._meta.values():
+            for eid, meta in self._meta.items():
+                if not self._visible(eid):
+                    continue
                 if meta["status"] != EventStatus.PENDING.value:
                     continue
                 ts = float(meta.get("next_retry_at", 0.0))
@@ -1048,7 +1124,7 @@ class InMemoryEventOutboxStore(EventOutboxStore):
             return False
         with self._lock:
             for eid, meta in self._meta.items():
-                if meta["status"] not in (
+                if not self._visible(eid) or meta["status"] not in (
                     EventStatus.PENDING.value,
                     EventStatus.LEASED.value,
                 ):
@@ -1062,7 +1138,7 @@ class InMemoryEventOutboxStore(EventOutboxStore):
         if not request_id:
             return False
         with self._lock:
-            return bool(self._request_events.get(request_id))
+            return any(self._visible(eid) for eid in self._request_events.get(request_id, ()))
 
     def purge_terminal_events(
         self,
@@ -1092,8 +1168,9 @@ class InMemoryEventOutboxStore(EventOutboxStore):
             if ev is not None:
                 if ev.event_type == _EVENT_TYPE_TASK_STATE and meta:
                     self._task_terminal_receipts[event_receipt_signature(ev.to_dict())] = EventStatus(meta["status"])
-                if ev.idempotency_key and self._idem_to_id.get(ev.idempotency_key) == eid:
-                    self._idem_to_id.pop(ev.idempotency_key, None)
+                for key in (ev.idempotency_key, *(meta or {}).get("aliases", ())):
+                    if self._idem_to_id.get(key) == eid:
+                        self._idem_to_id.pop(key)
                 if ev.request_id:
                     req_set = self._request_events.get(ev.request_id)
                     if req_set is not None:
@@ -1107,7 +1184,7 @@ class InMemoryEventOutboxStore(EventOutboxStore):
                 candidates = [
                     (float(meta.get("updated_at", 0.0)), eid)
                     for eid, meta in self._meta.items()
-                    if meta["status"] == EventStatus.SUCCEEDED.value
+                    if self._visible(eid) and meta["status"] == EventStatus.SUCCEEDED.value
                     and float(meta.get("updated_at", 0.0)) <= cutoff
                 ]
                 candidates.sort(key=lambda pair: (pair[0], pair[1]))
@@ -1120,7 +1197,7 @@ class InMemoryEventOutboxStore(EventOutboxStore):
                 candidates = [
                     (float(meta.get("updated_at", 0.0)), eid)
                     for eid, meta in self._meta.items()
-                    if meta["status"] == EventStatus.DEAD.value
+                    if self._visible(eid) and meta["status"] == EventStatus.DEAD.value
                     and float(meta.get("updated_at", 0.0)) <= cutoff
                 ]
                 candidates.sort(key=lambda pair: (pair[0], pair[1]))
@@ -1136,7 +1213,9 @@ class InMemoryEventOutboxStore(EventOutboxStore):
         oldest_succ: Optional[float] = None
         oldest_dead: Optional[float] = None
         with self._lock:
-            for meta in self._meta.values():
+            for eid, meta in self._meta.items():
+                if not self._visible(eid):
+                    continue
                 st = str(meta["status"])
                 counts[st] = counts.get(st, 0) + 1
                 if st == EventStatus.PENDING.value:
@@ -1186,7 +1265,7 @@ end
 """
 
 
-_REDIS_OUTBOX_STAGE_LUA = _REDIS_OUTBOX_DEFERRED_INDEX_HELPER + """
+_REDIS_OUTBOX_STAGE_LUA = RUN_INDEX_LUA + _REDIS_OUTBOX_DEFERRED_INDEX_HELPER + """
 if redis.replicate_commands then
     pcall(redis.replicate_commands)
 end
@@ -1202,8 +1281,34 @@ local count = tonumber(ARGV[1]) or 0
 local newly = 0
 local out = {}
 local base = 2
+-- 显式 ID 和幂等键仍在命名空间内唯一。跨运行冲突须在写入批次前拒绝。
 for i = 0, count - 1 do
-    local off = base + i * 6
+    local off = base + i * 8
+    local key = ARGV[off + 1]
+    local existing = redis.call('HGET', idem_key, key)
+    for _, eid in ipairs({ARGV[off], existing}) do
+        if eid then
+            local raw = redis.call('HGET', meta_key, eid)
+            local body = redis.call('HGET', data_key, eid)
+            if raw and body then
+                local meta, event = cjson.decode(raw), cjson.decode(body)
+                if event.event_id ~= eid then return {-2, {eid}} end
+                if (event.run_id or '') ~= ARGV[off + 6] or
+                    (meta.run_id and meta.run_id ~= event.run_id) then
+                    return {-1, {}}
+                end
+                if existing == eid and event.idempotency_key ~= key and
+                    not (meta.aliases and meta.aliases[key] == true) then
+                    return {-2, {eid}}
+                end
+            elseif raw or body or existing == eid then
+                return {-2, {eid}}
+            end
+        end
+    end
+end
+for i = 0, count - 1 do
+    local off = base + i * 8
     local event_id = ARGV[off]
     local ikey = ARGV[off + 1]
     local req_id = ARGV[off + 2]
@@ -1218,6 +1323,11 @@ for i = 0, count - 1 do
     elseif existing_id then
         table.insert(out, existing_id)
     elseif redis.call("HEXISTS", data_key, event_id) == 1 then
+        -- 附加键随本条库存保存。正文和原任务状态签名不变。
+        local meta = cjson.decode(redis.call('HGET', meta_key, event_id))
+        meta.aliases = meta.aliases or {}
+        meta.aliases[ikey] = true
+        redis.call('HSET', meta_key, event_id, cjson.encode(meta))
         redis.call("HSET", idem_key, ikey, event_id)
         table.insert(out, event_id)
     else
@@ -1225,6 +1335,9 @@ for i = 0, count - 1 do
         redis.call("HSET", data_key, event_id, event_json)
         local meta = {
             status = "pending",
+            run_id = ARGV[off + 6],
+            event_type = ARGV[off + 7],
+            request_id = req_id,
             attempts = 0,
             max_attempts = max_attempts,
             lease_token = "",
@@ -1233,7 +1346,7 @@ for i = 0, count - 1 do
             last_error = "",
             updated_at = now
         }
-        redis.call("HSET", meta_key, event_id, cjson.encode(meta))
+        save_meta(meta_key, event_id, meta, now)
         redis.call("ZADD", ready_key, now, event_id)
         update_deferred_index(KEYS[6], data_key, event_id, true)
         if req_id and req_id ~= "" then
@@ -1246,7 +1359,7 @@ end
 return { newly, out }
 """
 
-_REDIS_OUTBOX_CLAIM_LUA = """
+_REDIS_OUTBOX_CLAIM_LUA = RUN_INDEX_LUA + """
 if redis.replicate_commands then
     pcall(redis.replicate_commands)
 end
@@ -1261,7 +1374,7 @@ local limit = tonumber(ARGV[1]) or 10
 local lease_seconds = tonumber(ARGV[2]) or 30.0
 local token_prefix = ARGV[3] or "evl_"
 
-local candidates = redis.call("ZRANGEBYSCORE", ready_key, "-inf", now, "LIMIT", 0, limit)
+local candidates = candidates(ready_key, meta_key, 'pending', now, limit)
 local out = {}
 for idx, eid in ipairs(candidates) do
     local removed = redis.call("ZREM", ready_key, eid)
@@ -1277,8 +1390,7 @@ for idx, eid in ipairs(candidates) do
             meta.lease_token = tok
             meta.lease_expires_at = expires
             meta.updated_at = now
-            local encoded_meta = cjson.encode(meta)
-            redis.call("HSET", meta_key, eid, encoded_meta)
+            local encoded_meta = save_meta(meta_key, eid, meta, expires)
             redis.call("ZADD", leased_key, expires, eid)
             table.insert(out, { eid, raw_data, encoded_meta })
         end
@@ -1287,7 +1399,7 @@ end
 return out
 """
 
-_REDIS_OUTBOX_ACK_LUA = _REDIS_OUTBOX_DEFERRED_INDEX_HELPER + """
+_REDIS_OUTBOX_ACK_LUA = RUN_INDEX_LUA + _REDIS_OUTBOX_DEFERRED_INDEX_HELPER + """
 if redis.replicate_commands then
     pcall(redis.replicate_commands)
 end
@@ -1304,7 +1416,7 @@ if not raw_meta then
     return 0
 end
 local meta = cjson.decode(raw_meta)
-if meta.status ~= "leased" or meta.lease_token ~= tok then
+if not owned(meta) or meta.status ~= "leased" or meta.lease_token ~= tok then
     return 0
 end
 redis.call("ZREM", leased_key, eid)
@@ -1312,13 +1424,13 @@ meta.status = "succeeded"
 meta.lease_token = ""
 meta.lease_expires_at = 0
 meta.updated_at = now
-redis.call("HSET", meta_key, eid, cjson.encode(meta))
+save_meta(meta_key, eid, meta, now)
 redis.call("ZADD", succeeded_key, now, eid)
 update_deferred_index(KEYS[5], KEYS[4], eid, false)
 return 1
 """
 
-_REDIS_OUTBOX_NACK_LUA = _REDIS_OUTBOX_DEFERRED_INDEX_HELPER + """
+_REDIS_OUTBOX_NACK_LUA = RUN_INDEX_LUA + _REDIS_OUTBOX_DEFERRED_INDEX_HELPER + """
 if redis.replicate_commands then
     pcall(redis.replicate_commands)
 end
@@ -1341,7 +1453,7 @@ if not raw_meta then
     return 0
 end
 local meta = cjson.decode(raw_meta)
-if meta.status ~= "leased" or meta.lease_token ~= tok then
+if not owned(meta) or meta.status ~= "leased" or meta.lease_token ~= tok then
     return 0
 end
 redis.call("ZREM", leased_key, eid)
@@ -1359,7 +1471,7 @@ end
 local max_attempts = tonumber(meta.max_attempts) or 3
 if force_dead or (consume_attempt and attempts >= max_attempts) then
     meta.status = "dead"
-    redis.call("HSET", meta_key, eid, cjson.encode(meta))
+    save_meta(meta_key, eid, meta, now)
     redis.call("ZADD", dead_key, now, eid)
     update_deferred_index(KEYS[6], KEYS[5], eid, false)
     return 2
@@ -1367,12 +1479,12 @@ end
 local next_at = now + math.max(0.0, delay_seconds)
 meta.status = "pending"
 meta.next_retry_at = next_at
-redis.call("HSET", meta_key, eid, cjson.encode(meta))
+save_meta(meta_key, eid, meta, next_at)
 redis.call("ZADD", ready_key, next_at, eid)
 return 1
 """
 
-_REDIS_OUTBOX_REAP_LUA = _REDIS_OUTBOX_DEFERRED_INDEX_HELPER + """
+_REDIS_OUTBOX_REAP_LUA = RUN_INDEX_LUA + _REDIS_OUTBOX_DEFERRED_INDEX_HELPER + """
 if redis.replicate_commands then
     pcall(redis.replicate_commands)
 end
@@ -1386,7 +1498,7 @@ local meta_key = KEYS[4]
 local retry_delay = tonumber(ARGV[1]) or 0.5
 local limit = tonumber(ARGV[2]) or 100
 
-local expired = redis.call("ZRANGEBYSCORE", leased_key, "-inf", now, "LIMIT", 0, limit)
+local expired = candidates(leased_key, meta_key, 'leased', now, limit)
 local requeued = 0
 local dead = 0
 local dead_ids = {}
@@ -1405,7 +1517,7 @@ for _, eid in ipairs(expired) do
         local max_attempts = tonumber(meta.max_attempts) or 3
         if attempts >= max_attempts then
             meta.status = "dead"
-            redis.call("HSET", meta_key, eid, cjson.encode(meta))
+            save_meta(meta_key, eid, meta, now)
             redis.call("ZADD", dead_key, now, eid)
             update_deferred_index(KEYS[6], KEYS[5], eid, false)
             dead = dead + 1
@@ -1414,7 +1526,7 @@ for _, eid in ipairs(expired) do
             local next_at = now + math.max(0.0, retry_delay)
             meta.status = "pending"
             meta.next_retry_at = next_at
-            redis.call("HSET", meta_key, eid, cjson.encode(meta))
+            save_meta(meta_key, eid, meta, next_at)
             redis.call("ZADD", ready_key, next_at, eid)
             requeued = requeued + 1
         end
@@ -1423,7 +1535,7 @@ end
 return { requeued, dead, dead_ids }
 """
 
-_REDIS_OUTBOX_REPLAY_LUA = _REDIS_OUTBOX_DEFERRED_INDEX_HELPER + """
+_REDIS_OUTBOX_REPLAY_LUA = RUN_INDEX_LUA + _REDIS_OUTBOX_DEFERRED_INDEX_HELPER + """
 if redis.replicate_commands then
     pcall(redis.replicate_commands)
 end
@@ -1435,15 +1547,10 @@ local meta_key = KEYS[3]
 
 local eid = ARGV[1]
 local reset_attempts = ARGV[2] == "1"
-local removed = redis.call("ZREM", dead_key, eid)
-if removed ~= 1 then
-    return 0
-end
 local raw_meta = redis.call("HGET", meta_key, eid)
-if not raw_meta then
-    return 0
-end
+if not raw_meta then return 0 end
 local meta = cjson.decode(raw_meta)
+if not owned(meta) or redis.call("ZREM", dead_key, eid) ~= 1 then return 0 end
 meta.status = "pending"
 meta.next_retry_at = now
 meta.updated_at = now
@@ -1451,23 +1558,14 @@ if reset_attempts then
     meta.attempts = 0
     meta.last_error = ""
 end
-redis.call("HSET", meta_key, eid, cjson.encode(meta))
+save_meta(meta_key, eid, meta, now)
 redis.call("ZADD", ready_key, now, eid)
 update_deferred_index(KEYS[5], KEYS[4], eid, true)
 return 1
 """
 
 
-_REDIS_OUTBOX_DUE_COUNT_LUA = """
-if redis.replicate_commands then
-    pcall(redis.replicate_commands)
-end
-local t = redis.call("TIME")
-local now = tonumber(t[1]) + (tonumber(t[2]) / 1000000.0)
-return tonumber(redis.call("ZCOUNT", KEYS[1], "-inf", now)) or 0
-"""
-
-_REDIS_OUTBOX_RENEW_LUA = """
+_REDIS_OUTBOX_RENEW_LUA = RUN_INDEX_LUA + """
 if redis.replicate_commands then
     pcall(redis.replicate_commands)
 end
@@ -1488,11 +1586,11 @@ for i = 2, #ARGV, 2 do
         local raw_meta = redis.call("HGET", meta_key, eid)
         if raw_meta then
             local meta = cjson.decode(raw_meta)
-            if meta.status == "leased" and meta.lease_token == tok then
+            if owned(meta) and meta.status == "leased" and meta.lease_token == tok then
                 local expires = now + lease_seconds
                 meta.lease_expires_at = expires
                 meta.updated_at = now
-                redis.call("HSET", meta_key, eid, cjson.encode(meta))
+                save_meta(meta_key, eid, meta, expires)
                 redis.call("ZADD", leased_key, expires, eid)
                 renewed = renewed + 1
             end
@@ -1502,7 +1600,7 @@ end
 return renewed
 """
 
-_REDIS_OUTBOX_PURGE_LUA = """
+_REDIS_OUTBOX_PURGE_LUA = RUN_INDEX_LUA + INVENTORY_LUA + """
 if redis.replicate_commands then
     pcall(redis.replicate_commands)
 end
@@ -1531,40 +1629,42 @@ local function purge_zset(zkey, max_age)
         return 0
     end
     local cutoff = now - max_age
-    local expired = redis.call("ZRANGEBYSCORE", zkey, "-inf", cutoff, "LIMIT", 0, limit)
+    local expired = candidates(zkey, meta_key, zkey == dead_key and 'dead' or 'succeeded', cutoff, limit)
     local removed = 0
     for _, eid in ipairs(expired) do
         local raw_data = redis.call("HGET", data_key, eid)
-        if raw_data then
-            local event = cjson.decode(raw_data)
-            if event.event_type == 'task_state' then
-                -- stage_events stores canonical JSON with created_at first.
-                -- Removing that scalar matches event_receipt_signature().
-                local content = string.gsub(raw_data, '^{"created_at":[^,]+,', '{', 1)
-                local signature = redis.sha1hex(content)
-                redis.call('HSET', KEYS[7], signature, zkey == dead_key and 'dead' or 'succeeded')
+        local raw_meta = redis.call('HGET', meta_key, eid)
+        local meta = raw_meta and cjson.decode(raw_meta)
+        local event = raw_data and cjson.decode(raw_data)
+        local status = zkey == dead_key and 'dead' or 'succeeded'
+        local other = zkey == dead_key and succeeded_key or dead_key
+        if not consistent(eid, status, meta, event) or redis.call('ZSCORE', other, eid)
+            or redis.call('ZSCORE', KEYS[8], eid) or redis.call('ZSCORE', KEYS[9], eid) then
+            error('Outbox inventory inconsistent for event ' .. eid)
+        end
+        if event.event_type == 'task_state' then
+            -- stage_events stores canonical JSON with created_at first.
+            -- Removing that scalar matches event_receipt_signature().
+            local content = string.gsub(raw_data, '^{"created_at":[^,]+,', '{', 1)
+            redis.call('HSET', KEYS[7], redis.sha1hex(content), status)
+        end
+        for key in pairs(meta.aliases or {}) do
+            if redis.call('HGET', idem_key, key) == eid then
+                redis.call('HDEL', idem_key, key)
             end
         end
+        update_index(eid, meta, nil)
         redis.call("ZREM", zkey, eid)
         redis.call("HDEL", data_key, eid)
         redis.call("HDEL", meta_key, eid)
-        if raw_data then
-            local ok, ev = pcall(cjson.decode, raw_data)
-            if ok and type(ev) == "table" then
-                local ikey = ev.idempotency_key
-                if ikey and ikey ~= "" then
-                    if redis.call("HGET", idem_key, ikey) == eid then
-                        redis.call("HDEL", idem_key, ikey)
-                    end
-                end
-                local rid = ev.request_id
-                if rid and rid ~= "" then
-                    local left = tonumber(redis.call("HINCRBY", req_key, rid, -1)) or 0
-                    if left <= 0 then
-                        redis.call("HDEL", req_key, rid)
-                    end
-                end
-            end
+        local ikey = event.idempotency_key
+        if ikey and ikey ~= "" and redis.call("HGET", idem_key, ikey) == eid then
+            redis.call("HDEL", idem_key, ikey)
+        end
+        local rid = event.request_id
+        if rid ~= "" then
+            local left = tonumber(redis.call("HINCRBY", req_key, rid, -1)) or 0
+            if left <= 0 then redis.call("HDEL", req_key, rid) end
         end
         removed = removed + 1
     end
@@ -1634,7 +1734,7 @@ def _to_str(val: Any) -> str:
     return str(val)
 
 
-class RedisEventOutboxStore(EventOutboxStore):
+class RedisEventOutboxStore(_ScopedOutbox):
     """
     Redis Cluster-safe single-slot EventOutboxStore powered by server-TIME Lua scripts.
     """
@@ -1654,6 +1754,7 @@ class RedisEventOutboxStore(EventOutboxStore):
         socket_timeout: float = 5.0,
         socket_connect_timeout: float = 5.0,
     ):
+        super().__init__()
         if not namespace or "{" in namespace or "}" in namespace:
             raise ValueError(
                 f"Invalid EventOutbox namespace {namespace!r}: must be non-empty without '{{' or '}}'"
@@ -1670,6 +1771,7 @@ class RedisEventOutboxStore(EventOutboxStore):
         self.key_req = f"{prefix}:req"
         self.key_deferred_active = f"{prefix}:deferred_active_v1"
         self.key_task_terminal_receipts = f"{prefix}:task_terminal_receipts_v1"
+        self.key_run_index = f"{prefix}:by_run_v1"
 
         self._owns_client = redis_client is None
         self._closed = False
@@ -1693,18 +1795,97 @@ class RedisEventOutboxStore(EventOutboxStore):
                 socket_connect_timeout=socket_connect_timeout,
             )
 
+        self._script_index_build = self._redis.register_script(INDEX_BUILD_LUA)
+        self._script_verify_members = self._redis.register_script(VERIFY_MEMBERS_LUA)
+        self._script_verify_aliases = self._redis.register_script(VERIFY_ALIASES_LUA)
+        self._script_backfill = self._redis.register_script(BACKFILL_LUA)
+        self._script_task_page = self._redis.register_script(TASK_STATE_PAGE_LUA)
         self._script_stage = self._redis.register_script(_REDIS_OUTBOX_STAGE_LUA)
         self._script_claim = self._redis.register_script(_REDIS_OUTBOX_CLAIM_LUA)
         self._script_ack = self._redis.register_script(_REDIS_OUTBOX_ACK_LUA)
         self._script_nack = self._redis.register_script(_REDIS_OUTBOX_NACK_LUA)
         self._script_reap = self._redis.register_script(_REDIS_OUTBOX_REAP_LUA)
         self._script_replay = self._redis.register_script(_REDIS_OUTBOX_REPLAY_LUA)
-        self._script_due_count = self._redis.register_script(_REDIS_OUTBOX_DUE_COUNT_LUA)
+        self._script_due_count = self._redis.register_script(DUE_COUNT_LUA)
         self._script_renew = self._redis.register_script(_REDIS_OUTBOX_RENEW_LUA)
         self._script_purge = self._redis.register_script(_REDIS_OUTBOX_PURGE_LUA)
         self._script_has_active_type = self._redis.register_script(
             _REDIS_OUTBOX_HAS_ACTIVE_TYPE_LUA
         )
+
+    def for_run(self, run_id: str) -> EventOutboxStore:
+        view = super().for_run(run_id)
+        # 仅完整扫描完成后发布标记。并发登记、状态变更及清理与索引同脚本提交。
+        build = self._script_index_build(keys=[self.key_run_index], args=["open", uuid.uuid4().hex])
+        if build:
+            self._backfill_run_index(build)
+        return view
+
+    def rebuild_run_index(self) -> None:
+        """旧版写入后在停写窗口重建派生索引，保留全局库存、正文与回执。"""
+        if self._scope.get():
+            raise ValueError("Outbox run index rebuild requires the unscoped administrative store")
+        build = self._script_index_build(keys=[self.key_run_index], args=["reset", uuid.uuid4().hex])
+        self._backfill_run_index(build)
+
+    def _inventory_pages(self, key: str, *, ordered: bool = False) -> Iterator[List[Any]]:
+        # COUNT 是提示而非上限。限制每次脚本处理的 ID 数量。
+        cursor = 0
+        while True:
+            if ordered:
+                cursor, entries = self._redis.zscan(key, cursor=cursor, count=128)
+                ids = [eid for eid, _ in entries]
+            else:
+                cursor, fields = self._redis.hscan(key, cursor=cursor, count=128)
+                ids = list(fields)
+            for start in range(0, len(ids), 128):
+                yield ids[start:start + 128]
+            if not cursor:
+                break
+
+    def _backfill_run_index(self, build: Union[str, bytes]) -> None:
+        states = [self.key_ready, self.key_leased, self.key_succeeded, self.key_dead]
+        for page in self._inventory_pages(self.key_meta):
+            self._script_backfill(
+                keys=[self.key_meta, self.key_data, *states, self.key_idem, self.key_run_index],
+                args=[*page, ""],
+            )
+        for key in [self.key_data, *states]:
+            for page in self._inventory_pages(key, ordered=key in states):
+                self._script_verify_members(
+                    keys=[self.key_meta, key], args=[*page, "body" if key == self.key_data else "state"],
+                )
+        for page in self._inventory_pages(self.key_idem):
+            self._script_verify_aliases(keys=[self.key_idem, self.key_data, self.key_meta], args=page)
+        self._script_index_build(keys=[self.key_run_index], args=["publish", build])
+
+    def _run_range(self, category: str, name: str, *, run: Optional[str] = None) -> Tuple[bytes, bytes]:
+        p = run_prefix(self._scope.get() if run is None else run, category, name)
+        return b"[" + p, b"[" + p + b"\xff"
+
+    def _verified_rows(self, pipe: Any) -> List[Any]:
+        pipe.zscore(self.key_run_index, "!checked-v2")
+        rows = pipe.execute()
+        if rows.pop() is None:
+            raise redis.ResponseError("Outbox run index is not verified")
+        return rows
+
+    def _has_run_entries(self, category: str, value: str) -> bool:
+        pipe = self._redis.pipeline()
+        pipe.zlexcount(self.key_run_index, *self._run_range(category, value))
+        return bool(self._verified_rows(pipe)[0])
+
+    def _first_rows(self, status: str, limit: int) -> List[Tuple[str, float]]:
+        low, high = self._run_range("s", status)
+        pipe = self._redis.pipeline()
+        pipe.zrangebylex(self.key_run_index, low, high, start=0, num=limit)
+        rows = self._verified_rows(pipe)[0]
+        offset = len(low) - 1
+        result = []
+        for row in rows:
+            raw = row if isinstance(row, bytes) else row.encode()
+            result.append((raw[offset + 24:].decode(), float(raw[offset:offset + 24])))
+        return result
 
     @staticmethod
     def _decode_record(raw_data: Any, raw_meta: Any) -> OutboxEventRecord:
@@ -1728,9 +1909,8 @@ class RedisEventOutboxStore(EventOutboxStore):
         if not events:
             return 0, []
         args: List[Any] = [len(events)]
-        for raw in events:
-            if not isinstance(raw, RuntimeEvent):
-                raise TypeError(f"Expected RuntimeEvent, got {type(raw).__name__}")
+        owners: Dict[Tuple[str, str], str] = {}
+        for raw in self._bound_events(events):
             idem_key = raw.idempotency_key or compute_deterministic_event_key(
                 run_id=raw.run_id,
                 request_id=raw.request_id,
@@ -1753,6 +1933,7 @@ class RedisEventOutboxStore(EventOutboxStore):
                 parser_name=raw.parser_name,
                 created_at=raw.created_at if raw.created_at > 0 else time.time(),
             )
+            self._check_batch_owner(owners, bound)
             args.extend(
                 [
                     bound.event_id,
@@ -1761,6 +1942,8 @@ class RedisEventOutboxStore(EventOutboxStore):
                     int(bound.max_attempts),
                     safe_dumps(bound.to_dict()),
                     event_receipt_signature(bound.to_dict()) if bound.event_type == _EVENT_TYPE_TASK_STATE else "",
+                    bound.run_id,
+                    bound.event_type,
                 ]
             )
         res = self._script_stage(
@@ -1772,10 +1955,15 @@ class RedisEventOutboxStore(EventOutboxStore):
                 self.key_req,
                 self.key_deferred_active,
                 self.key_task_terminal_receipts,
+                self.key_run_index,
             ],
-            args=args,
+            args=[*args, self._scope.get()],
         )
         newly = int(res[0]) if res else 0
+        if newly == -2:
+            raise ValueError(f"Unverified Outbox alias or incomplete inventory for event {_to_str(res[1][0])!r}")
+        if newly == -1:
+            raise ValueError("Outbox event_id or idempotency_key belongs to another run")
         eids = [_to_str(x) for x in (res[1] if res and len(res) > 1 and res[1] else [])]
         return newly, eids
 
@@ -1790,8 +1978,8 @@ class RedisEventOutboxStore(EventOutboxStore):
             return []
         prefix = f"evl_{uuid.uuid4().hex[:16]}_"
         rows = self._script_claim(
-            keys=[self.key_ready, self.key_leased, self.key_data, self.key_meta],
-            args=[int(limit), float(lease_seconds), prefix],
+            keys=[self.key_ready, self.key_leased, self.key_data, self.key_meta, self.key_run_index],
+            args=[int(limit), float(lease_seconds), prefix, self._scope.get()],
         )
         out: List[OutboxEventRecord] = []
         for row in rows or []:
@@ -1803,8 +1991,8 @@ class RedisEventOutboxStore(EventOutboxStore):
         code = int(
             self._script_ack(
                 keys=[self.key_leased, self.key_succeeded, self.key_meta,
-                      self.key_data, self.key_deferred_active],
-                args=[event_id, lease_token],
+                      self.key_data, self.key_deferred_active, self.key_run_index],
+                args=[event_id, lease_token, self._scope.get()],
             )
         )
         return code == 1
@@ -1843,8 +2031,8 @@ class RedisEventOutboxStore(EventOutboxStore):
                 flat_args.append(tok)
             total += int(
                 self._script_renew(
-                    keys=[self.key_leased, self.key_meta],
-                    args=flat_args,
+                    keys=[self.key_leased, self.key_meta, self.key_run_index],
+                    args=[*flat_args, self._scope.get()],
                 )
                 or 0
             )
@@ -1864,7 +2052,7 @@ class RedisEventOutboxStore(EventOutboxStore):
         return int(
             self._script_nack(
                 keys=[self.key_ready, self.key_leased, self.key_dead, self.key_meta,
-                      self.key_data, self.key_deferred_active],
+                      self.key_data, self.key_deferred_active, self.key_run_index],
                 args=[
                     event_id,
                     lease_token,
@@ -1872,6 +2060,7 @@ class RedisEventOutboxStore(EventOutboxStore):
                     safe_err,
                     "1" if force_dead else "0",
                     "1" if consume_attempt else "0",
+                    self._scope.get(),
                 ],
             )
         )
@@ -1886,8 +2075,8 @@ class RedisEventOutboxStore(EventOutboxStore):
             return 0, 0, []
         res = self._script_reap(
             keys=[self.key_ready, self.key_leased, self.key_dead, self.key_meta,
-                      self.key_data, self.key_deferred_active],
-            args=[max(0.0, float(retry_delay_seconds)), int(limit)],
+                      self.key_data, self.key_deferred_active, self.key_run_index],
+            args=[max(0.0, float(retry_delay_seconds)), int(limit), self._scope.get()],
         )
         if not res or len(res) < 2:
             return 0, 0, []
@@ -1919,12 +2108,18 @@ class RedisEventOutboxStore(EventOutboxStore):
         if not event_ids:
             return {}
         rows = self._redis.hmget(self.key_meta, list(event_ids))
-        return {
-            eid: EventStatus(json.loads(_to_str(raw))["status"])
-            for eid, raw in zip(event_ids, rows) if raw is not None
-        }
+        result = {}
+        run = self._scope.get()
+        for eid, raw in zip(event_ids, rows):
+            if raw is not None:
+                meta = json.loads(_to_str(raw))
+                if not run or run == meta.get("run_id"):
+                    result[eid] = EventStatus(meta["status"])
+        return result
 
     def get_task_state_outcome(self, event: RuntimeEvent) -> Optional[EventStatus]:
+        if self._scope.get() and self._scope.get() != event.run_id:
+            return None
         signature = event_receipt_signature(event.to_dict())
         # Only a live record of this exact identity may supersede its receipt.
         # An explicitly reused event_id is a different business event.
@@ -1946,6 +2141,33 @@ class RedisEventOutboxStore(EventOutboxStore):
         return EventStatus(_to_str(result[2])) if result[2] else None
 
     def iter_active_task_states(self) -> Iterator[RuntimeEvent]:
+        # 迭代器离开调用作用域后才消费，须在创建时固定所属运行。
+        run_id = self._scope.get()
+        if run_id:
+            return self._run_task_states(run_id)
+        return self._active_task_states()
+
+    def _run_task_states(self, run_id: str) -> Iterator[RuntimeEvent]:
+        prefix = run_prefix(run_id, "t", _EVENT_TYPE_TASK_STATE)
+        low, high = b"[" + prefix, b"[" + prefix + b"\xff"
+        while True:
+            rows = self._script_task_page(
+                keys=[self.key_run_index, self.key_meta, self.key_data],
+                args=[low, high, len(prefix), run_id],
+            )
+            if not rows:
+                return
+            low = b"(" + _to_str(rows[0]).encode()
+            for eid, raw in rows[1:]:
+                if not raw:
+                    raise ValueError("Active Outbox event has no payload")
+                event = RuntimeEvent.from_dict(safe_loads(_to_str(raw), allow_legacy_literal=False))
+                if (event.event_id != _to_str(eid) or event.run_id != run_id
+                        or event.event_type != _EVENT_TYPE_TASK_STATE):
+                    raise ValueError("Task state event differs from its Outbox index")
+                yield event
+
+    def _active_task_states(self) -> Iterator[RuntimeEvent]:
         # The old request index stores counts, not IDs. Page the two live
         # inventories once at startup, without scanning retained history.
         for index in (self.key_ready, self.key_leased):
@@ -1971,7 +2193,8 @@ class RedisEventOutboxStore(EventOutboxStore):
     def get_dead_events(self, limit: int = 100) -> List[OutboxEventRecord]:
         if limit <= 0:
             return []
-        eids = self._redis.zrange(self.key_dead, 0, int(limit) - 1)
+        eids = ([eid for eid, _ in self._first_rows("dead", limit)] if self._scope.get()
+                else self._redis.zrange(self.key_dead, 0, int(limit) - 1))
         if not eids:
             return []
         str_ids = [_to_str(e) for e in eids]
@@ -1982,7 +2205,9 @@ class RedisEventOutboxStore(EventOutboxStore):
         out: List[OutboxEventRecord] = []
         for raw_data, raw_meta in zip(datas or [], metas or []):
             if raw_data is not None and raw_meta is not None:
-                out.append(self._decode_record(raw_data, raw_meta))
+                record = self._decode_record(raw_data, raw_meta)
+                if self._scope.get() in ("", record.event.run_id):
+                    out.append(record)
         return out
 
     def replay_dead_event(
@@ -1994,31 +2219,35 @@ class RedisEventOutboxStore(EventOutboxStore):
         code = int(
             self._script_replay(
                 keys=[self.key_ready, self.key_dead, self.key_meta,
-                      self.key_data, self.key_deferred_active],
-                args=[event_id, "1" if reset_attempts else "0"],
+                      self.key_data, self.key_deferred_active, self.key_run_index],
+                args=[event_id, "1" if reset_attempts else "0", self._scope.get()],
             )
         )
         return code == 1
 
+    def _queue_stats(self, pipe: Any, run: str) -> None:
+        # 诊断与常规统计共享同一组读数，允许诊断在同槽事务内附加校验。
+        if run:
+            for state in EventStatus:
+                pipe.zlexcount(self.key_run_index, *self._run_range("s", state.value, run=run))
+        else:
+            pipe.zcard(self.key_ready)
+            pipe.zcard(self.key_leased)
+            pipe.zcard(self.key_succeeded)
+            pipe.zcard(self.key_dead)
+
     def stats(self) -> Dict[str, int]:
         pipe = self._redis.pipeline()
-        pipe.zcard(self.key_ready)
-        pipe.zcard(self.key_leased)
-        pipe.zcard(self.key_succeeded)
-        pipe.zcard(self.key_dead)
-        pending, leased, succeeded, dead = pipe.execute()
-        return {
-            EventStatus.PENDING.value: int(pending or 0),
-            EventStatus.LEASED.value: int(leased or 0),
-            EventStatus.SUCCEEDED.value: int(succeeded or 0),
-            EventStatus.DEAD.value: int(dead or 0),
-        }
+        self._queue_stats(pipe, self._scope.get())
+        counts = self._verified_rows(pipe) if self._scope.get() else pipe.execute()
+        return {state.value: int(n) for state, n in zip(EventStatus, counts, strict=True)}
 
     def due_pending_count(self) -> int:
-        return int(self._script_due_count(keys=[self.key_ready], args=[]) or 0)
+        return int(self._script_due_count(keys=[self.key_ready, self.key_run_index], args=[self._scope.get()]) or 0)
 
     def next_pending_delay_seconds(self) -> Optional[float]:
-        rows = self._redis.zrange(self.key_ready, 0, 0, withscores=True)
+        rows = (self._first_rows("pending", 1) if self._scope.get()
+                else self._redis.zrange(self.key_ready, 0, 0, withscores=True))
         if not rows:
             return None
         earliest = float(rows[0][1])
@@ -2034,6 +2263,8 @@ class RedisEventOutboxStore(EventOutboxStore):
     def has_active_event_type(self, event_type: str) -> bool:
         if not event_type:
             return False
+        if self._scope.get():
+            return self._has_run_entries("t", event_type)
         res = self._script_has_active_type(
             keys=[self.key_ready, self.key_leased, self.key_data, self.key_deferred_active],
             args=[str(event_type)],
@@ -2043,6 +2274,8 @@ class RedisEventOutboxStore(EventOutboxStore):
     def has_staged_for_request(self, request_id: str) -> bool:
         if not request_id:
             return False
+        if self._scope.get():
+            return self._has_run_entries("r", request_id)
         raw = self._redis.hget(self.key_req, request_id)
         if raw is None:
             return False
@@ -2088,8 +2321,11 @@ class RedisEventOutboxStore(EventOutboxStore):
                 self.key_meta,
                 self.key_req,
                 self.key_task_terminal_receipts,
+                self.key_ready,
+                self.key_leased,
+                self.key_run_index,
             ],
-            args=[succ_arg, dead_arg, int(limit), ""],
+            args=[succ_arg, dead_arg, int(limit), "", self._scope.get()],
         )
         return {
             "succeeded": int(res[0]) if res and len(res) > 0 else 0,
@@ -2104,6 +2340,12 @@ class RedisEventOutboxStore(EventOutboxStore):
             now = float(raw_t[0]) + float(raw_t[1]) / 1_000_000.0
         except Exception:
             now = time.time()
+        if self._scope.get():
+            result: Dict[str, Any] = dict(self.stats())
+            for status in ("pending", "succeeded", "dead"):
+                rows = self._first_rows(status, 1)
+                result[f"oldest_{status}_age_seconds"] = max(0.0, now - rows[0][1]) if rows else None
+            return result
         pipe = self._redis.pipeline(transaction=False)
         pipe.zcard(self.key_ready)
         pipe.zcard(self.key_leased)
@@ -2314,7 +2556,7 @@ class EventOutboxDispatcher:
         if not alive:
             callback()
 
-    def start(self) -> None:
+    def start(self, *, daemon: bool = True) -> None:
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
                 return
@@ -2322,7 +2564,7 @@ class EventOutboxDispatcher:
             self._thread = threading.Thread(
                 target=self._loop,
                 name=self._worker_id,
-                daemon=True,
+                daemon=daemon,
             )
             self._thread.start()
 

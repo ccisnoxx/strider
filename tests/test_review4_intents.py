@@ -16,7 +16,7 @@ from test_review2_stage1_fixes import (
 )
 from strider.core.base_parser import BaseParser
 from strider.core.events import (
-    EventOutboxDispatcher, InMemoryEventOutboxStore, RedisEventOutboxStore, PostCommitEvent,
+    EventBackpressureRetryError, EventOutboxDispatcher, InMemoryEventOutboxStore, RedisEventOutboxStore, PostCommitEvent,
     TaskStateEvent, bind_runtime_event_with_task_context,
 )
 from strider.core.runtime import ParserWorker, RetryConfig, RuntimeConfig
@@ -101,6 +101,44 @@ def test_request_intent_is_adopted_in_either_handoff_order(intent_store, registe
     assert decision.explicit_updated and decision.claim_token == "token-b"
 
 
+def test_inherited_rejection_waits_for_successor_publication(intent_store):
+    now = 100.0
+    source = InMemoryTaskSource([{"id": "t"}], clock=lambda: now)
+    source.reset_for_new_batch(batch_epoch=1)
+    store = intent_store
+    runner = TaskBatchRunner(
+        RuntimeConfig(spider_name="handoff"), run_id="run", task_source=source,
+        dispatch_store=store, queue=InMemoryLeaseQueue(), pipelines=[],
+        parser_registry=ParserRegistry([BaseParser()]),
+    )
+    try:
+        first = source.claim_tasks(batch_id="batch", batch_epoch=1, lease_seconds=60)[0]
+        store.stage_dispatch(_dispatch(token=first.lease_token))
+        event = _event(store)
+        assert _mark(store, event)[1]
+        now += 61
+        assert source.reap_expired_tasks()[0] == 1
+        token = source.claim_tasks(batch_id="batch", batch_epoch=1)[0].lease_token
+        store.stage_dispatch(_dispatch("second", token))
+
+        def assert_deferred():
+            with pytest.raises(EventBackpressureRetryError):
+                runner._handle_task_state_event(event)
+            assert source.get_task_lease_state("t") == (2, token, 1)
+            assert not store.has_applied_intent(safe_dumps(event.to_dict()))
+
+        assert_deferred()
+        assert store.mark_publishing("second", claim_token=token)
+        assert_deferred()
+        store.mark_published("second", claim_token=token)
+        runner._handle_task_state_event(event)
+        assert source.get_state("t") == -1
+        assert store.get_dispatch("second").source_settled
+    finally:
+        runner._close_seed_parsers()
+        runner.context.close()
+
+
 @pytest.mark.parametrize("fault", ["token", "round", "task", "state"])
 def test_request_intent_rejects_unrelated_lease_round_and_conflicting_output(intent_store, fault):
     store = intent_store
@@ -173,6 +211,11 @@ def _replay_case(source, store, outbox, queue, expire, *, size, partial=False, l
             lease = queue.claim("w")[0]
             assert lease.request_id == "a"
             worker.process_lease(lease)
+            # Capacity now leaves the original claim alive. Simulate the
+            # publisher actually going away before testing claim takeover.
+            assert source.get_task_lease_state(task.task_id)[0] == 2
+            expire()
+            assert source.reap_expired_tasks()[0] == 1
         else:
             lease = queue.claim("w")[0]
             with ExitStack() as stack:
@@ -183,9 +226,9 @@ def _replay_case(source, store, outbox, queue, expire, *, size, partial=False, l
                         return replace(current, idempotency_key=raw.idempotency_key, event_id=raw.event_id).bind_context(
                             **{k: v for k, v in kw.items() if k != "task_ctx"}
                         )
-                    stack.enter_context(patch("strider.core.lease_processor.bind_runtime_event_with_task_context",
+                    stack.enter_context(patch("strider.core.delivery.bind_runtime_event_with_task_context",
                                               side_effect=legacy_bind))
-                    stack.enter_context(patch("strider.core.lease_processor._compute_result_digest",
+                    stack.enter_context(patch("strider.core.delivery._compute_result_digest",
                                               side_effect=lambda *a, **kw: compute_result_digest(
                                                   *a, **{**kw, "include_task_credentials": True})))
                     original = worker._result_manager._build_serialized_task_result

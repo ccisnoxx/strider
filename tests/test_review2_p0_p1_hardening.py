@@ -341,8 +341,12 @@ def test_p0_3_task_batch_runner_orphan_reconcile_preserves_deferred_child():
             run_id="run_p0_3",
             task_id=task.task_id,
             claim_token=task.lease_token,
+            batch_epoch=task.batch_epoch,
             root_request_id="p_r1",
         )
+        rec.request_events[0]["root_identity"] = "deferred-parent"
+        assert q.enqueue("p_r1", "{}", _root_identity="deferred-parent")
+        parent = q.claim("worker")[0]
         dstore.stage_dispatch(rec)
         dstore.mark_published("dsp_p0_3", claim_token=task.lease_token)
         # Simulate P1 pre-registering C1, deferring C1 to EventOutbox, then P1 ACKing
@@ -363,7 +367,8 @@ def test_p0_3_task_batch_runner_orphan_reconcile_preserves_deferred_child():
             request_id="p_r1",
         )
         runner.context.stage_deferred_children([ev])
-        runner.context.notify_task_finished("p_r1", "succeeded")
+        assert q.ack("p_r1", parent.lease_token)
+        assert runner.context.notify_task_finished("p_r1", "succeeded")
 
         # Queue is empty, P1 is SUCCEEDED, C1 not in queue progress — orphan reconcile MUST NOT prune C1!
         assert q.get_request_state("c_r1") is None
@@ -775,6 +780,29 @@ def test_p1_12_and_p1_13_cross_epoch_cleanup_and_t2_rollback():
     src = InMemoryTaskSource([{"id": "t1", "state": 0}], lease_seconds=60.0)
     dstore = InMemoryTaskDispatchStore()
     q = InMemoryLeaseQueue()
+    # P1-12: Seed stale epoch=1 active dispatch AND newer epoch=3 active dispatch
+    d_old = _make_dispatch(
+        dispatch_id="dsp_ep1",
+        run_id="run_p1_12",
+        task_id="t_old",
+        claim_token="tok_old",
+        root_request_id="r_old",
+        batch_epoch=1,
+    )
+    dstore.stage_dispatch(d_old)
+    dstore.mark_published("dsp_ep1", claim_token="tok_old")
+
+    d_new = _make_dispatch(
+        dispatch_id="dsp_ep3",
+        run_id="run_p1_12",
+        task_id="t_new",
+        claim_token="tok_new",
+        root_request_id="r_new",
+        batch_epoch=3,
+    )
+    dstore.stage_dispatch(d_new)
+    dstore.mark_published("dsp_ep3", claim_token="tok_new")
+
     runner = TaskBatchRunner(
         RuntimeConfig(spider_name="p1_1213", thread_count=1, keep_alive=False),
         run_id="run_p1_12",
@@ -785,29 +813,6 @@ def test_p1_12_and_p1_13_cross_epoch_cleanup_and_t2_rollback():
         dispatch_store=dstore,
     )
     try:
-        # P1-12: Seed stale epoch=1 active dispatch AND newer epoch=3 active dispatch
-        d_old = _make_dispatch(
-            dispatch_id="dsp_ep1",
-            run_id="run_p1_12",
-            task_id="t_old",
-            claim_token="tok_old",
-            root_request_id="r_old",
-            batch_epoch=1,
-        )
-        dstore.stage_dispatch(d_old)
-        dstore.mark_published("dsp_ep1", claim_token="tok_old")
-
-        d_new = _make_dispatch(
-            dispatch_id="dsp_ep3",
-            run_id="run_p1_12",
-            task_id="t_new",
-            claim_token="tok_new",
-            root_request_id="r_new",
-            batch_epoch=3,
-        )
-        dstore.stage_dispatch(d_new)
-        dstore.mark_published("dsp_ep3", claim_token="tok_new")
-
         # Runner is at epoch=2: recover_unfinished_dispatches MUST clean older epoch=1, preserve newer epoch=3
         runner._active_batch_epoch = 2
         assert dstore.count_active_dispatches("run_p1_12", batch_epoch=2) == 0
@@ -816,16 +821,19 @@ def test_p1_12_and_p1_13_cross_epoch_cleanup_and_t2_rollback():
         assert dstore.get_dispatch("dsp_ep3").status == TaskDispatchStatus.PUBLISHED
 
         # P1-13: stage_runtime_events fails in event_outbox.stage_events -> rolls back newly set explicit_updated!
+        src.reset_for_new_batch(batch_epoch=2)
+        src.add_task({"id": "t_t2"})
+        token = next(t.lease_token for t in src.claim_tasks(batch_epoch=2) if t.task_id == "t_t2")
         d_t2 = _make_dispatch(
             dispatch_id="dsp_t2",
             run_id="run_p1_12",
             task_id="t_t2",
-            claim_token="tok_t2",
+            claim_token=token,
             root_request_id="r_t2",
             batch_epoch=2,
         )
         dstore.stage_dispatch(d_t2)
-        dstore.mark_published("dsp_t2", claim_token="tok_t2")
+        dstore.mark_published("dsp_t2", claim_token=token)
         ev_t2 = TaskStateEvent("t_t2", state=-1, reason="fail").bind_context(
             run_id="run_p1_12",
             request_id="r_t2",

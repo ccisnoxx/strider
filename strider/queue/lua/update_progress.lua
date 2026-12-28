@@ -41,6 +41,7 @@ if max_entries > 0 and tonumber(redis.call("SCARD", progress_set_key)) >= max_en
 end
 
 redis.call("SADD", progress_set_key, entry_id)
+mark_progress(KEYS[3], request_id, ARGV[6], redis.call("SCARD", progress_set_key))
 if ttl_ms > 0 then
     redis.call("PEXPIRE", progress_set_key, ttl_ms)
 end

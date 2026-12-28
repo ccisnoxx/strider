@@ -268,6 +268,7 @@ class FakeMysqlDB:
         self.executed = []
         self.task_rows = {}
         self.batch_rows = []
+        self.linked_batches = set()
         self.last_batch_id = 0
         self.locks_acquired = []
 
@@ -401,7 +402,14 @@ class FakeMysqlCursor:
             )
             return 1
 
-        if upper.startswith("UPDATE `SHARED_BATCHES`"):
+        if upper.startswith("SELECT 1 FROM `STRIDER_BATCH_RUNS`"):
+            if tuple(params) in self.db.linked_batches:
+                self._rows = [(1,)]
+            return len(self._rows)
+
+        # 封批前的锁定读和更新使用相同的名称、代次与开批状态谓词。
+        lock_batch = upper.startswith("SELECT ID FROM `SHARED_BATCHES`")
+        if lock_batch or upper.startswith("UPDATE `SHARED_BATCHES`"):
             if "SET `opening_stage` = %s" in sql:
                 stage = params[0]
                 bid = params[1]
@@ -413,11 +421,11 @@ class FakeMysqlCursor:
                         affected += 1
                 return affected
             is_close = "`is_done` = 1" in sql
-            idx = 0
-            tot, done, fail, bid = params[0], params[1], params[2], params[3]
-            idx = 4
+            idx = 0 if lock_batch else 3
+            bid = params[idx]
+            idx += 1
             bname = None
-            if "`batch_name` = %s" in sql:
+            if "HEX(`batch_name`) = HEX(%s)" in sql or "`batch_name` = %s" in sql:
                 bname = params[idx]
                 idx += 1
             expected_epoch = None
@@ -446,9 +454,10 @@ class FakeMysqlCursor:
                     and epoch_ok
                     and stage_ok
                 ):
-                    r["total_count"] = tot
-                    r["done_count"] = done
-                    r["fail_count"] = fail
+                    if lock_batch:
+                        self._rows.append((r["id"],))
+                        return 1
+                    r["total_count"], r["done_count"], r["fail_count"] = params[:3]
                     if is_close:
                         r["is_done"] = 1
                     affected += 1
@@ -660,8 +669,18 @@ def test_mysql_batch_coordinator_batch_name_isolation_schema_gate_and_server_tim
     assert db.locks_acquired[0] != db.locks_acquired[1]
     assert all(len(lock_n) <= 64 for lock_n in db.locks_acquired)
 
+    # 锁定读必须命中同名同代批次。有关联的批次不能通过无运行身份的入口关闭。
+    assert not coord_a.close_batch(bb.batch_id)
+    assert not coord_a.close_batch(ba.batch_id, expected_batch_epoch=ba.batch_epoch + 1)
+    link = ("shared_batches", "product_a", ba.batch_id)
+    db.linked_batches.add(link)
+    with pytest.raises(ValueError, match="必须由同代运行关闭"):
+        coord_a.close_batch(ba.batch_id, expected_batch_epoch=ba.batch_epoch)
+    db.linked_batches.remove(link)
+
     # Closing product_a MUST NOT affect product_b!
     assert coord_a.close_batch(ba.batch_id, total_count=10, done_count=10, fail_count=0) is True
+    assert not coord_a.close_batch(ba.batch_id)
     assert coord_a.open_batch() is None  # product_a within 1-day interval (using MySQL server_now!)
     bb_reopened = coord_b.open_batch()
     assert bb_reopened is not None and bb_reopened.batch_id == bb.batch_id and bb_reopened.is_new is False
@@ -1062,6 +1081,14 @@ def test_fi06_task_lease_renewer_keeps_long_tree_alive_and_update_task_state_is_
     # C. MysqlTaskDispatchStore rejects stale claim_token when fenced with task_table
     class StaleTaskCheckCursor:
         def execute(self, sql, params=None):
+            # 夹具模拟已迁移的派发表和请求树，零行查询也有列元数据。
+            if "WHERE 1 = 0" in sql:
+                columns = {
+                    "strider_task_dispatches": ("event_events_json", "state_intent", "batch_epoch",
+                                                "requeue_epoch", "seed_cursor"),
+                    "strider_task_tree_nodes": ("child_identity", "child_fence", "child_reserved"),
+                }
+                self.description = tuple((name,) for name in columns[sql.split("`")[1]])
             return 1
 
         def fetchone(self):
@@ -1498,6 +1525,7 @@ def test_review_p1_window_c_unsettled_tail_recovery_and_list_pending_nodes_filte
         request_events=(
             {
                 "request_id": "req_tail_real",
+                "root_identity": "tail-origin",
                 "payload_json": "{}",
                 "priority": 0,
                 "explicit_id": False,
@@ -1527,6 +1555,9 @@ def test_review_p1_window_c_unsettled_tail_recovery_and_list_pending_nodes_filte
         run_id="run_tail_real",
     )
 
+    queue = runner.context.queue
+    assert queue.enqueue("req_tail_real", "{}", _root_identity="tail-origin")
+    assert queue.ack("req_tail_real", queue.claim("w")[0].lease_token)
     # First finish_node raises inside ack_task -> TaskSource still state=2, dispatch stays unsettled
     with pytest.raises(RuntimeError, match="Simulated DB disconnect"):
         runner._on_request_finished("req_tail_real", "succeeded")
@@ -1658,40 +1689,12 @@ def test_review_p1_p2_exception_request_context_scoped_explicit_and_bounded_keys
     # P2-6: Explicit request_id already SUCCEEDED in Queue V2 during lease takeover
     # (superseded_prior=True) converges cleanly instead of falsely raising duplicate conflict!
     q = InMemoryLeaseQueue()
-    q.enqueue("explicit_shared_1", '{"url":"https://example.com/ok"}')
-    leased = q.claim("w1", lease_seconds=10.0, count=1)[0]
-    q.ack(leased.request_id, leased.lease_token)
-
     src_takeover = InMemoryTaskSource(
         [{"id": "tk_1", "url": "https://example.com/ok"}],
         lease_seconds=0.1,
     )
     dstore_tk = InMemoryTaskDispatchStore()
     c_first = src_takeover.claim_tasks(limit=1)
-    # Seed prior dispatch D1 for the same task so D2 gets superseded_prior=True
-    d1_tk = TaskDispatchRecord(
-        dispatch_id="dsp_tk_1",
-        run_id="run_tk_p2_6",
-        batch_id="",
-        task_id=c_first[0].task_id,
-        task_stable_key=c_first[0].stable_key,
-        claim_token=c_first[0].lease_token,
-        status=TaskDispatchStatus.STAGED,
-        request_events=(
-            {
-                "request_id": "explicit_shared_1",
-                "payload_json": "{}",
-                "priority": 0,
-                "explicit_id": True,
-            },
-        ),
-        item_events=(),
-    )
-    assert dstore_tk.stage_dispatch(d1_tk)[0] == "staged"
-    # Expire attempt 1 so attempt 2 takes over
-    time.sleep(0.15)
-    assert src_takeover.reap_expired_tasks() == (1, 0)
-
     class ExplicitTakeoverParser(BaseParser):
         def start_requests(self, task):
             yield Request(task["url"], request_id="explicit_shared_1")
@@ -1710,5 +1713,11 @@ def test_review_p1_p2_exception_request_context_scoped_explicit_and_bounded_keys
         check_task_interval=0.01,
         run_id="run_tk_p2_6",
     )
+    # Complete the actual first publication but lose its tree notification.
+    runner_tk._dispatch_task_record(c_first[0])
+    leased = q.claim("w1", lease_seconds=10.0, count=1)[0]
+    assert q.ack(leased.request_id, leased.lease_token)
+    time.sleep(0.15)
+    assert src_takeover.reap_expired_tasks() == (1, 0)
     runner_tk.run_blocking()
     assert src_takeover.get_state("tk_1") == 1

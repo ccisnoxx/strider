@@ -9,6 +9,22 @@ MYSQL_IDENTITY_COLLATION = "utf8mb4_0900_bin"
 _IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
 
 
+def require_innodb(cursor, *tables):
+    # 先持有元数据锁，避免检查与实际 DML 之间换表。
+    for table in tables:
+        if not _IDENTIFIER.fullmatch(table):
+            raise ValueError("无效的 MySQL 表名")
+        cursor.execute(f"SELECT 1 FROM `{table}` LIMIT 0")
+        cursor.fetchall()
+    params = ",".join(["%s"] * len(tables))
+    cursor.execute(
+        "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() "
+        f"AND TABLE_NAME IN ({params}) AND ENGINE='InnoDB'", tables,
+    )
+    if {name for name, in cursor.fetchall()} != set(tables):
+        raise MigrationError("业务和证据必须位于当前数据库的 InnoDB 表")
+
+
 def _identity_columns(db: Any, table: str, columns: Sequence[str]) -> Dict[str, Tuple[Any, ...]]:
     for name in (table, *columns):
         if not _IDENTIFIER.fullmatch(name):

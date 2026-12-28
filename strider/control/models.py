@@ -1,13 +1,16 @@
 # -*- coding: utf-8 -*-
 """Control-plane models: RunStatus, RunRecord, RunCommand, and RunHandle."""
 
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
+from datetime import datetime
 from enum import Enum
+import re
 import threading
 import time
 from typing import Any, Dict, Optional
 import uuid
 
+from strider.control.recovery import CooperationMember, CooperationPlan, RecoveryRejectedError, RunContext
 from strider.utils.redact import redact_text, redact_value
 
 
@@ -44,6 +47,94 @@ class ActivationStage(str, Enum):
 _VALID_ACTIVATION_STAGES = frozenset(st.value for st in ActivationStage)
 
 
+def _positive_time(value: Any) -> bool:
+    return type(value) in (int, float) and 0 < value < 253402300799
+
+
+@dataclass(frozen=True)
+class _ExitProof:
+    run_id: str
+    owner_epoch: int
+    host_id: str
+    supervisor_id: str
+    execution_ref: str
+    exit_code: int
+    source: str
+    observed_at: float
+
+    def __post_init__(self) -> None:
+        if (
+            any(not isinstance(v, str) or not v for v in
+                (self.run_id, self.supervisor_id, self.host_id, self.execution_ref))
+            or type(self.owner_epoch) is not int or self.owner_epoch <= 0
+            or type(self.exit_code) is not int or not _positive_time(self.observed_at)
+        ):
+            raise ValueError("无效的退出证明身份、代次、退出码或观测时间")
+
+    def matches(self, record: "RunRecord") -> bool:
+        return (
+            self.run_id == record.run_id and self.owner_epoch == record.owner_epoch
+            and self.host_id == record.host_id and self.supervisor_id == record.supervisor_id
+            and self.execution_ref == record.execution_ref and not record.launch_pending
+            and (record.exit_code is None or (
+                type(record.exit_code) is int and self.exit_code == record.exit_code
+            ))
+        )
+
+
+@dataclass(frozen=True)
+class LocalExitProof(_ExitProof):
+    pid: int
+    process_birth_time: float
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if (
+            self.source != "local_process.poll" or type(self.pid) is not int or self.pid <= 0
+            or self.execution_ref != f"pid:{self.pid}"
+            or not _positive_time(self.process_birth_time)
+            or self.process_birth_time > self.observed_at
+        ):
+            raise ValueError("本地退出证明需要实际 PID、出生时间和 poll 结果")
+
+    def matches(self, record: "RunRecord") -> bool:
+        return (
+            super().matches(record) and record.execution_backend == "local_process"
+            and type(record.pid) is int and self.pid == record.pid
+            and _positive_time(record.process_birth_time)
+            and self.process_birth_time == record.process_birth_time
+        )
+
+
+@dataclass(frozen=True)
+class DockerExitProof(_ExitProof):
+    finished_at: str
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if (
+            self.source != "docker.inspect"
+            or not re.fullmatch(r"docker:[0-9a-f]{64}", self.execution_ref)
+            or not isinstance(self.finished_at, str)
+            or not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z", self.finished_at)
+            or datetime.strptime(self.finished_at[:19], "%Y-%m-%dT%H:%M:%S").year <= 1
+        ):
+            raise ValueError("Docker 退出证明需要完整的容器 ID 和有效的 FinishedAt")
+
+    def matches(self, record: "RunRecord") -> bool:
+        return super().matches(record) and record.execution_backend == "docker"
+
+
+def _read_exit_proof(raw: Any) -> Optional[LocalExitProof | DockerExitProof]:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("退出证明必须为对象")
+    if raw.get("source") == "local_process.poll":
+        return LocalExitProof(**raw)
+    return DockerExitProof(**raw)
+
+
 @dataclass
 class RunRecord:
     run_id: str
@@ -71,8 +162,92 @@ class RunRecord:
     activation_stage: str = ActivationStage.UNCLAIMED.value
     termination_fenced_epoch: int = 0
     launch_pending: bool = False
+    request_digest: Optional[str] = None
+    exit_proof: Optional[LocalExitProof | DockerExitProof] = None
+    run_context: Optional[RunContext] = None
+    seed_cursor: int = 0
+    seed_complete: bool = False
+    successor_run_id: Optional[str] = None
+    # 重播从零开始时，仍须保留整条链已证前缀的长度。
+    seed_verified: int = 0
+    seed_intent: Optional[str] = field(default=None, repr=False)
+    seed_generation: Optional[str] = field(default=None, repr=False)
+    seed_dataset: Optional[str] = field(default=None, repr=False)
+    _unverified_context: Optional[Dict[str, Any]] = field(default=None, repr=False)
+
+    cooperation: Optional[CooperationPlan] = None
+    cooperation_attempt: Optional[str] = field(default=None, repr=False)
+    cooperation_control_source: Optional[str] = field(default=None, repr=False)
+    _unverified_cooperation: Optional[Dict[str, Any]] = field(default=None, repr=False)
+
+    @property
+    def has_seed_plan(self) -> bool:
+        return self.has_recovery or self.has_cooperation
+
+    @property
+    def has_cooperation(self) -> bool:
+        return self.cooperation is not None or self._unverified_cooperation is not None
+
+    @property
+    def has_recovery(self) -> bool:
+        return self.run_context is not None or self._unverified_context is not None
+
+    def _seed_fields(self) -> Dict[str, Any]:
+        if not self.has_seed_plan:
+            return {}
+        if self.has_cooperation:
+            identity = {
+                "cooperation": self.cooperation.to_dict() if self.cooperation else self._unverified_cooperation,
+                "cooperation_attempt": self.cooperation_attempt,
+                "cooperation_control_source": self.cooperation_control_source,
+            }
+        else:
+            identity = {"run_context": self.run_context.to_dict() if self.run_context else self._unverified_context}
+        return {
+            **identity,
+            "seed_cursor": self.seed_cursor,
+            "seed_complete": self.seed_complete,
+            "seed_verified": self.seed_verified,
+            "seed_intent": self.seed_intent,
+            "seed_generation": self.seed_generation,
+            "seed_dataset": self.seed_dataset,
+            "successor_run_id": self.successor_run_id,
+        }
+
+    @property
+    def requires_exit_proof(self) -> bool:
+        return (
+            self.request_digest is not None
+            and self.execution_backend in ("local_process", "docker")
+            and (self.pid is not None or self.execution_ref is not None)
+        )
+
+    def can_finalize_exit(self, code: Optional[int]) -> bool:
+        if self.exit_proof is None:
+            return not self.requires_exit_proof
+        return (
+            self.exit_proof.matches(self) and not self.termination_unverified
+            and (code is None or code == self.exit_proof.exit_code)
+        )
 
     def __post_init__(self) -> None:
+        context: Optional[RunContext | CooperationMember] = self.run_context
+        if self.has_cooperation and (self.has_recovery or self.successor_run_id is not None):
+            raise ValueError("协作与原地恢复互斥")
+        if self.cooperation is not None:
+            context = CooperationMember(self.run_id, self.cooperation)
+        if context is not None:
+            if context.control_run_id != self.run_id:
+                raise RecoveryRejectedError("控制记录与恢复身份不一致")
+            context.validate_progress(self.seed_cursor, self.seed_complete)
+            if type(self.seed_verified) is not int or not 0 <= self.seed_verified <= context.plan.seed_count:
+                raise RecoveryRejectedError("恢复链已证前缀越界")
+            self.seed_verified = max(self.seed_verified, self.seed_cursor)
+            if self.seed_intent is not None and (
+                self.seed_verified >= context.plan.seed_count
+                or not isinstance(self.seed_intent, str) or not re.fullmatch("[0-9a-f]{64}", self.seed_intent)
+            ):
+                raise RecoveryRejectedError("待确认投种身份无效")
         raw_stage = (
             self.activation_stage.value
             if isinstance(self.activation_stage, ActivationStage)
@@ -93,6 +268,9 @@ class RunRecord:
     def to_internal_dict(self) -> Dict[str, Any]:
         """Full internal persistence representation (includes activation_token & raw parameters)."""
         return {
+            **self._seed_fields(),
+            **({"exit_proof": asdict(self.exit_proof)} if self.exit_proof is not None else {}),
+            **({"request_digest": self.request_digest} if self.request_digest is not None else {}),
             "run_id": self.run_id,
             "spider_name": self.spider_name,
             "status": self.status.value if isinstance(self.status, RunStatus) else str(self.status),
@@ -158,6 +336,10 @@ class RunRecord:
         still redacting secrets and never exposing `activation_token`.
         """
         data = self.to_public_dict()
+        data.update(self._seed_fields())
+        data["exit_proof"] = asdict(self.exit_proof) if self.exit_proof else None
+        if self.request_digest is not None:
+            data["request_digest"] = self.request_digest
         data.update(
             {
                 "pid": self.pid,
@@ -193,6 +375,26 @@ class RunRecord:
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "RunRecord":
         raw_receipt = data.get("terminal_receipt")
+        raw_context = data.get("run_context")
+        raw_cooperation = data.get("cooperation")
+        legacy_group = (
+            raw_cooperation if isinstance(raw_cooperation, dict) and raw_cooperation.get("seed_count") is None else None
+        )
+        context = legacy = None
+        if raw_context is not None:
+            plan = raw_context.get("recovery_plan") if isinstance(raw_context, dict) else None
+            if isinstance(raw_context, dict) and (not isinstance(plan, dict) or plan.get("seed_count") is None):
+                # 历史缺证只读，保留原值。不得把它降级为普通 START。
+                legacy = raw_context
+            else:
+                context = RunContext.from_dict(raw_context)
+                if "seed_cursor" not in data or "seed_complete" not in data:
+                    raise RecoveryRejectedError("缺失投种确认状态")
+        elif raw_cooperation is not None:
+            if legacy_group is None and ("seed_cursor" not in data or "seed_complete" not in data):
+                raise ValueError("缺失协作进度")
+        elif "seed_verified" in data or data.get("successor_run_id") is not None:
+            raise RecoveryRejectedError("缺失冻结恢复上下文")
         return cls(
             run_id=str(data["run_id"]),
             spider_name=str(data["spider_name"]),
@@ -221,7 +423,30 @@ class RunRecord:
             ),
             termination_fenced_epoch=int(data.get("termination_fenced_epoch", 0) or 0),
             launch_pending=bool(data.get("launch_pending", False)),
+            request_digest=data.get("request_digest"),
+            exit_proof=_read_exit_proof(data.get("exit_proof")),
+            run_context=context, _unverified_context=legacy,
+            cooperation=(
+                CooperationPlan.from_dict(raw_cooperation)
+                if raw_cooperation is not None and legacy_group is None else None
+            ),
+            _unverified_cooperation=legacy_group,
+            cooperation_attempt=data.get("cooperation_attempt"),
+            cooperation_control_source=data.get("cooperation_control_source"),
+            seed_cursor=data["seed_cursor"] if context else data.get("seed_cursor", 0),
+            seed_complete=data["seed_complete"] if context else data.get("seed_complete", False),
+            seed_verified=data.get("seed_verified", 0),
+            seed_intent=data.get("seed_intent"),
+            seed_generation=data.get("seed_generation"),
+            seed_dataset=data.get("seed_dataset"),
+            successor_run_id=data.get("successor_run_id"),
         )
+
+
+@dataclass(frozen=True)
+class RunCreationResult:
+    record: RunRecord
+    created: bool
 
 
 @dataclass

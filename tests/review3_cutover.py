@@ -200,8 +200,9 @@ def test_mysql8_populated_legacy_dispatch_migration(baseline):
             ddl_db.close()
         store = MysqlTaskDispatchStore(db, **tables)
         store.ensure_schema()
-        assert columns() == {**before, "state_intent": "mediumtext:YES"}
-        assert list(db.find(rows_sql)) == [(*row, None) for row in legacy]
+        assert columns() == {**before, "state_intent": "mediumtext:YES", "seed_cursor": "bigint:NO"}
+        assert list(db.find(rows_sql)) == [(*row, None, 0) for row in legacy]
+        assert db.find(f"SELECT DISTINCT child_identity, child_fence FROM `{table}_nodes`") == [("", 0)]
         active = store.get_dispatch("active")
         assert active.seed_items_committed and not active.state_intent
         assert active.item_events[0]["row"]["name"] == "历史数据"
@@ -574,6 +575,20 @@ def _redis_phase(phase, namespace, port):
                 received.append(job.request_id)
                 assert queue.ack(job.request_id, job.lease_token)
             if phase == "upgrade":
+                # 7ec3043 无代次与进度清单。先证明自动回放停止且死信保留。
+                from strider.queue.base import QueueConnectionError
+                with pytest.raises(QueueConnectionError, match="Missing progress or generation"):
+                    queue.replay_dead_letter("dead")
+                assert queue.has_dead_letter("dead") and queue.coordinator.active_count() == 0
+                # 此隔离样本由上面的 legacy 阶段直接 NACK，从未运行 Parser 或 Sink。
+                # 仅对这个已核对零副作用的样本离线补齐代次，继续验证中断、接管及回切。
+                shard = next(shard for shard in queue._all_shards if shard.has_dead_letter("dead"))
+                assert client.hget(shard.key_payload, "dead") == "{}"
+                assert not shard.get_task_result("dead") and not shard.has_task_progress("dead")
+                meta = json.loads(client.hget(shard.key_meta, "dead"))
+                assert not meta.get("generation")
+                meta.update(generation=uuid.uuid4().hex, has_result=0, child_count=0, sink_count=0)
+                client.hset(shard.key_meta, "dead", json.dumps(meta))
                 # Only the interrupted replay remains: shard stats look empty,
                 # but rollback must wait for confirmation and physical activation.
                 with (

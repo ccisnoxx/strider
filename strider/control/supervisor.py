@@ -18,6 +18,7 @@ from typing import Any, Collection, Dict, FrozenSet, Optional, Set, Tuple
 import uuid
 
 from strider.control.execution import (
+    DockerExecutionBackend,
     ExecutionBackend,
     ExecutionProbeResult,
     ExecutionState,
@@ -27,6 +28,8 @@ from strider.control.execution import (
 from strider.control.models import (
     ActivationStage,
     CommandStatus,
+    DockerExitProof,
+    LocalExitProof,
     RunCommand,
     RunRecord,
     RunStatus,
@@ -368,7 +371,21 @@ class WorkerSupervisor:
             return True
 
         target = self.spider_registry.get(record.spider_name)
-        if not target:
+        store_config = self._extract_worker_store_config()
+        missing_control = (
+            record.request_digest is not None and isinstance(self.execution_backend, DockerExecutionBackend)
+            and isinstance(self.store, RedisRunStore) and not store_config
+        )
+        invalid_recovery = record.has_seed_plan and (
+            not record.request_digest
+            or (record.has_recovery and (record.run_context is None or not record.seed_generation))
+            or (record.has_cooperation and (
+                not record.cooperation or not record.cooperation_attempt or not record.cooperation_control_source
+            ))
+            or not isinstance(self.execution_backend, (LocalProcessExecutionBackend, DockerExecutionBackend))
+            or not isinstance(self.store, RedisRunStore)
+        )
+        if not target or invalid_recovery or missing_control:
             now = self.store.server_time()
 
             def _mark_unregistered(rec: RunRecord):
@@ -382,7 +399,12 @@ class WorkerSupervisor:
                 ):
                     return False
                 rec.status = RunStatus.FAILED
-                rec.error = f"Unregistered spider: {rec.spider_name!r}"
+                if invalid_recovery:
+                    rec.error = "恢复或协作身份不完整，或执行后端不支持投种合同"
+                elif missing_control:
+                    rec.error = "Docker 激活缺少控制存储连接"
+                else:
+                    rec.error = f"Unregistered spider: {rec.spider_name!r}"
                 rec.finished_at = now
 
             self.store.transition(
@@ -427,8 +449,14 @@ class WorkerSupervisor:
             "activation_token": activation_token,
             "owner_epoch": owner_epoch,
             "heartbeat_interval": self.worker_heartbeat_interval_seconds,
-            "store_config": self._extract_worker_store_config(),
+            "store_config": store_config,
         }
+        if claimed_record.has_seed_plan and isinstance(self.execution_backend, DockerExecutionBackend):
+            bootstrap_envelope["docker_seed"] = claimed_record._seed_fields()
+        elif claimed_record.run_context is not None:
+            bootstrap_envelope["run_context"] = claimed_record.run_context.to_dict()
+        elif claimed_record.cooperation is not None:
+            bootstrap_envelope["cooperation"] = claimed_record.cooperation.to_dict()
 
         # C4: For remote backends with deterministic execution_ref (e.g. Kubernetes Jobs),
         # durably persist launch intent (`ActivationStage.SPAWNED` + `execution_ref`) BEFORE
@@ -454,6 +482,16 @@ class WorkerSupervisor:
                 run_id=claimed_record.run_id,
                 owner_epoch=owner_epoch,
             )
+        if (claimed_record.request_digest is not None
+                and isinstance(self.execution_backend, DockerExecutionBackend)):
+            bootstrap_envelope["require_container_id"] = True
+            if isinstance(self.store, RedisRunStore):
+                bootstrap_envelope.update(
+                    request_digest=claimed_record.request_digest,
+                    supervisor_id=self.supervisor_id, host_id=self.host_id,
+                )
+            if not planned_ref:
+                planned_ref = self.execution_backend.launch_ref(claimed_record.run_id, owner_epoch)
         intent_rec: Optional[RunRecord] = None
         if planned_ref:
             intent_rec, intent_ok = self.store.record_launch_intent(
@@ -480,6 +518,24 @@ class WorkerSupervisor:
                     intent_rec.status.value,
                     self._stop_event.is_set(),
                 )
+                if isinstance(self.execution_backend, DockerExecutionBackend):
+                    # 此处尚未调用 spawn，原子撤销本代计划，不能生成虚构退出。
+                    def cancel_unsent(rec: RunRecord) -> bool:
+                        if (not rec.launch_pending or rec.execution_ref != planned_ref
+                                or rec.owner_epoch != owner_epoch or rec.supervisor_id != self.supervisor_id):
+                            return False
+                        rec.execution_ref = None
+                        rec.launch_pending = False
+                        rec.status = RunStatus.STOPPED
+                        rec.finished_at = self.store.server_time()
+                        rec.owner_lease_expires_at = None
+                        return True
+
+                    self.store.transition(
+                        claimed_record.run_id, expected_statuses=(RunStatus.RUNNING, RunStatus.STOPPING),
+                        updater=cancel_unsent,
+                    )
+                    return True
                 self.store.resolve_launch_intent(
                     claimed_record.run_id, expected_owner_epoch=owner_epoch,
                     expected_execution_ref=planned_ref,
@@ -528,6 +584,11 @@ class WorkerSupervisor:
                 redacted_exc,
             )
             if planned_ref and intent_rec is not None:
+                if isinstance(self.execution_backend, DockerExecutionBackend):
+                    self._mark_launch_cleanup_pending(claimed_record.run_id, owner_epoch)
+                    intent_rec.status = RunStatus.STOPPING
+                    self._recover_docker(intent_rec, owned=True)
+                    return True
                 # C4: Because `planned_ref` may have already been created remotely before
                 # spawn() raised (e.g. HTTP timeout / 5xx), verify it is terminated/absent
                 # before releasing to terminal FAILED; otherwise mark STOPPING so
@@ -582,7 +643,7 @@ class WorkerSupervisor:
             )
             return True
 
-        if planned_ref:
+        if planned_ref and not isinstance(self.execution_backend, DockerExecutionBackend):
             # Once spawn returned a real handle, a later 404 is no longer an
             # in-flight-create ambiguity. Persist this before any abort/delete.
             self.store.resolve_launch_intent(
@@ -671,7 +732,8 @@ class WorkerSupervisor:
 
     def _mark_launch_cleanup_pending(self, run_id: str, owner_epoch: int) -> None:
         def cleanup_pending(rec: RunRecord) -> bool:
-            if rec.supervisor_id != self.supervisor_id or rec.owner_epoch != owner_epoch:
+            if (rec.exit_proof is not None or rec.supervisor_id != self.supervisor_id
+                    or rec.owner_epoch != owner_epoch):
                 return False
             rec.status = RunStatus.STOPPING
             rec.termination_unverified = True
@@ -752,9 +814,93 @@ class WorkerSupervisor:
             orphan_reason=orphan_reason,
             require_remote_grace_seconds=require_remote_grace_seconds,
             termination_unverified=termination_unverified,
-            verified_exit_code=verified_exit_code,
+            verified_exit_code=rec.exit_proof.exit_code if rec.exit_proof else verified_exit_code,
         )
         return changed
+
+    def _cleanup_docker_exit(self, rec: RunRecord) -> None:
+        if isinstance(self.execution_backend, DockerExecutionBackend) and isinstance(
+            rec.exit_proof, DockerExitProof
+        ):
+            self.execution_backend.remove_exited(rec.exit_proof.execution_ref[7:])
+
+    def _recover_docker(
+        self, rec: RunRecord, *, owned: bool = False, stop: bool = False,
+    ) -> bool:
+        """按原代重新 inspect。只有命名计划时，先核实启动标签再改为实际 ID。"""
+        backend = self.execution_backend
+        if not isinstance(backend, DockerExecutionBackend) or not rec.execution_ref:
+            return False
+        probe = backend.probe(rec)
+        if not probe.verified or not probe.container_id:
+            return False
+        if rec.launch_pending:
+            current, resolved = self.store.resolve_launch_intent(
+                rec.run_id, expected_owner_epoch=rec.owner_epoch,
+                expected_execution_ref=rec.execution_ref,
+                actual_execution_ref=f"docker:{probe.container_id}",
+            )
+            if not resolved or current is None:
+                return False
+            rec = current
+        stopping = stop or rec.status == RunStatus.STOPPING
+        if probe.alive and not stopping and rec.host_id == self.host_id:
+            return False
+        claimed, ok = self.store.claim_termination(
+            rec.run_id, expected_owner_epoch=rec.owner_epoch,
+            expected_execution_ref=rec.execution_ref, terminator_id=self.supervisor_id,
+            allow_same_owner=owned,
+            require_remote_grace_seconds=(
+                self.remote_dead_grace_seconds if probe.alive and not stopping else None
+            ),
+        )
+        if (not ok or claimed is None or claimed.host_id != rec.host_id
+                or claimed.supervisor_id != rec.supervisor_id or claimed.exit_proof is not None):
+            return False
+        if probe.alive:
+            backend.terminate(claimed, grace_period_seconds=self.grace_period_seconds)
+            probe = backend.probe(claimed)
+        if (probe.alive or not probe.verified or probe.exit_code is None
+                or not probe.finished_at or not probe.container_id):
+            return False
+        try:
+            proof = self._docker_proof(claimed, probe)
+        except ValueError:
+            return False
+        saved, ok = self.store.record_exit_proof(proof, takeover=True)
+        if not ok or saved is None:
+            return False
+        if owned:
+            # 与正常收割和异主接管一致，已核对代次及退出码的回执优先于迟到的 STOP。
+            receipt = saved.terminal_receipt
+            if receipt:
+                final_status = RunStatus(receipt["status"])
+            elif stopping:
+                final_status = RunStatus.STOPPED
+            else:
+                final_status = RunStatus.SUCCEEDED if proof.exit_code == 0 else RunStatus.FAILED
+            _, released = self.store.release_owner(
+                saved.run_id, self.supervisor_id, saved.owner_epoch,
+                final_status=final_status, exit_code=proof.exit_code,
+                error=receipt.get("error") if receipt and final_status == RunStatus.FAILED else None,
+            )
+        else:
+            released = self._apply_reconciled_terminal(
+                saved, force_stopped=stopping, orphan_reason=f"Docker exited with code {proof.exit_code}",
+            )
+        if released:
+            self._cleanup_docker_exit(saved)
+        return released
+
+    def _docker_proof(self, rec: RunRecord, probe: ExecutionProbeResult) -> DockerExitProof:
+        if not probe.verified or probe.alive or probe.exit_code is None or not probe.finished_at:
+            raise ValueError("未取得容器终止状态")
+        return DockerExitProof(
+            run_id=rec.run_id, owner_epoch=rec.owner_epoch, host_id=rec.host_id or "",
+            supervisor_id=rec.supervisor_id or "", execution_ref=f"docker:{probe.container_id}",
+            exit_code=probe.exit_code, source="docker.inspect", observed_at=self.store.server_time(),
+            finished_at=probe.finished_at,
+        )
 
     def _handle_stop(self, cmd: RunCommand) -> bool:
         current = self.store.get(cmd.run_id)
@@ -765,12 +911,15 @@ class WorkerSupervisor:
             receipt.get("owner_epoch") is None
             or int(receipt["owner_epoch"]) == current.owner_epoch
         )
+        if current is not None and (current.requires_exit_proof or current.exit_proof):
+            matching_receipt = current.exit_proof is not None
         if observed_exit is not None or matching_receipt:
             # An observed outcome precedes this stop request. Retry its final
             # write without issuing a new terminate or changing its identity.
             self.reap_finished()
             if current is not None and current.supervisor_id != self.supervisor_id:
-                self._apply_reconciled_terminal(current)
+                if self._apply_reconciled_terminal(current):
+                    self._cleanup_docker_exit(current)
             return True
         with self._lock:
             execution = self._executions.get(cmd.run_id)
@@ -790,7 +939,7 @@ class WorkerSupervisor:
 
                 def _mark_termination_pending(rec: RunRecord) -> bool:
                     if (
-                        rec.supervisor_id != self.supervisor_id
+                        rec.exit_proof is not None or rec.supervisor_id != self.supervisor_id
                         or int(rec.owner_epoch or 0) != epoch
                     ):
                         return False
@@ -850,6 +999,10 @@ class WorkerSupervisor:
             return True
 
         # Lease expired (per authoritative server time!) or same supervisor restarted:
+        if (record.execution_backend == "docker" and record.execution_ref
+                and isinstance(self.execution_backend, DockerExecutionBackend)):
+            self._recover_docker(record, owned=record.supervisor_id == self.supervisor_id, stop=True)
+            return True
         # 1. Pluggable remote-capable execution backend — MUST match record.execution_backend!
         if (
             self.execution_backend.supports_remote_termination
@@ -994,37 +1147,21 @@ class WorkerSupervisor:
             try:
                 if should_renew:
                     rec, renewed = self.store.renew_owner(
-                        run_id,
-                        self.supervisor_id,
-                        owner_epoch,
-                        self.owner_lease_seconds,
+                        run_id, self.supervisor_id, owner_epoch, self.owner_lease_seconds,
                     )
-                    if rec is None:
-                        fenced_out.append(run_id)
-                        continue
-                    if (
-                        rec.status.is_terminal
-                        or rec.supervisor_id != self.supervisor_id
-                        or int(rec.owner_epoch or 0) != owner_epoch
-                    ):
-                        fenced_out.append(run_id)
-                    elif rec.status == RunStatus.STOPPING:
-                        to_stop.append(run_id)
-                    elif not renewed:
-                        fenced_out.append(run_id)
                 else:
                     rec = self.store.get(run_id)
-                    if rec is None:
-                        fenced_out.append(run_id)
-                        continue
-                    if (
-                        rec.status.is_terminal
-                        or rec.supervisor_id != self.supervisor_id
-                        or int(rec.owner_epoch or 0) != owner_epoch
-                    ):
-                        fenced_out.append(run_id)
-                    elif rec.status == RunStatus.STOPPING:
-                        to_stop.append(run_id)
+                    renewed = True
+                if rec is not None and rec.status.is_terminal and meta.get("terminal_probe") is not None:
+                    # release 已提交但首次重读中断，交给 reap_finished 确认和清理，禁止再发停止。
+                    continue
+                if (rec is None or rec.status.is_terminal or rec.supervisor_id != self.supervisor_id
+                        or rec.owner_epoch != owner_epoch):
+                    fenced_out.append(run_id)
+                elif rec.status == RunStatus.STOPPING:
+                    to_stop.append(run_id)
+                elif not renewed:
+                    fenced_out.append(run_id)
             except Exception as exc:
                 if should_renew:
                     all_renew_ok = False
@@ -1262,13 +1399,22 @@ class WorkerSupervisor:
 
                 has_valid_receipt = isinstance(rec.terminal_receipt, dict) and (
                     rec.terminal_receipt.get("owner_epoch") is None
-                    or int(rec.terminal_receipt.get("owner_epoch", 0))
-                    == int(rec.owner_epoch or 0)
+                    or int(rec.terminal_receipt.get("owner_epoch", 0)) == rec.owner_epoch
                 )
-                if has_valid_receipt:
-                    if self._apply_reconciled_terminal(rec, termination_unverified=False):
+                if rec.exit_proof is not None or (has_valid_receipt and not rec.requires_exit_proof):
+                    if self._apply_reconciled_terminal(rec):
+                        self._cleanup_docker_exit(rec)
                         reconciled += 1
                         removed_on_page += 1
+                    continue
+                if (rec.execution_backend == "docker" and rec.execution_ref
+                        and isinstance(self.execution_backend, DockerExecutionBackend)):
+                    if self._recover_docker(rec):
+                        reconciled += 1
+                        removed_on_page += 1
+                    continue
+                if rec.requires_exit_proof:
+                    # 接管者没有本地 Popen，不能仅凭回执、PID 消失或异机失联释放。
                     continue
                 if rec.launch_pending:
                     if (rec.execution_backend != self.execution_backend.backend_name
@@ -1534,6 +1680,33 @@ class WorkerSupervisor:
                 self._expiry_scan = (cutoff, cursor, offset) if cursor or offset else None
         return reconciled
 
+    def _handle_exit_proof(
+        self, rec: RunRecord, execution: SpawnedExecution, probe: ExecutionProbeResult,
+    ) -> Optional[LocalExitProof | DockerExitProof]:
+        if (not probe.verified or probe.alive or probe.exit_code is None
+                or execution.execution_ref != rec.execution_ref
+                or execution.execution_backend != rec.execution_backend):
+            return None
+        if isinstance(self.execution_backend, DockerExecutionBackend):
+            return self._docker_proof(rec, probe)
+        proc = execution.proc
+        birth = execution.process_birth_time
+        if (not isinstance(self.execution_backend, LocalProcessExecutionBackend)
+                or proc is None or proc.pid != execution.pid or proc.poll() != probe.exit_code
+                or birth is None or rec.process_birth_time is None):
+            return None
+        # Redis Lua cjson 的数字往返保留 14 位有效数字，按写入时的精度核验句柄。
+        if birth != rec.process_birth_time and not (
+            isinstance(self.store, RedisRunStore) and float(format(birth, ".14g")) == rec.process_birth_time
+        ):
+            return None
+        return LocalExitProof(
+            run_id=rec.run_id, owner_epoch=rec.owner_epoch, host_id=self.host_id,
+            supervisor_id=self.supervisor_id, execution_ref=execution.execution_ref,
+            pid=proc.pid, process_birth_time=rec.process_birth_time, exit_code=probe.exit_code,
+            source="local_process.poll", observed_at=self.store.server_time(),
+        )
+
     def reap_finished(self) -> int:
         finished: list[
             tuple[
@@ -1597,6 +1770,16 @@ class WorkerSupervisor:
                         file_receipt = None
 
                 current = self.store.get(run_id)
+                if (current is None or current.status.is_terminal
+                        or current.supervisor_id != self.supervisor_id
+                        or current.owner_epoch != owner_epoch):
+                    finalized = True
+                    if (current is not None and current.status.is_terminal
+                            and current.owner_epoch == owner_epoch
+                            and current.supervisor_id == self.supervisor_id
+                            and fin_exec is not None and fin_exec.execution_ref == current.execution_ref):
+                        self._cleanup_docker_exit(current)
+                    continue
                 store_receipt = (
                     current.terminal_receipt
                     if (current is not None and isinstance(current.terminal_receipt, dict))
@@ -1698,11 +1881,33 @@ class WorkerSupervisor:
                     rec.termination_unverified = False
                     return True
 
-                self.store.transition(
-                    run_id,
-                    expected_statuses=(RunStatus.RUNNING, RunStatus.STOPPING),
-                    updater=_save_observation,
-                )
+                proof = current.exit_proof
+                if proof is None and fin_exec is not None:
+                    try:
+                        proof = self._handle_exit_proof(current, fin_exec, probe_res)
+                    except ValueError:
+                        # 无效的 inspect 可能是一次暂态，保留句柄重新查证。
+                        meta.pop("terminal_probe", None)
+                        continue
+                if proof is not None:
+                    if (current.host_id != self.host_id or proof.exit_code != final_rc
+                            or fin_exec is None or fin_exec.execution_ref != proof.execution_ref):
+                        continue
+                    saved, accepted = self.store.record_exit_proof(
+                        proof, receipt=valid_file_receipt,
+                    )
+                elif current.requires_exit_proof:
+                    meta.pop("terminal_probe", None)
+                    continue
+                else:
+                    saved, accepted = self.store.transition(
+                        run_id, expected_statuses=(RunStatus.RUNNING, RunStatus.STOPPING),
+                        updater=_save_observation,
+                    )
+                if not accepted or saved is None:
+                    continue
+                if proof and saved.status == RunStatus.STOPPING and not saved.terminal_receipt:
+                    final_status, final_error = RunStatus.STOPPED, None
                 _, released = self.store.release_owner(
                     run_id,
                     self.supervisor_id,
@@ -1713,6 +1918,7 @@ class WorkerSupervisor:
                 )
                 if (
                     not released
+                    and proof is None and not current.requires_exit_proof
                     and current is not None
                     and not current.status.is_terminal
                     and current.supervisor_id == self.supervisor_id
@@ -1745,6 +1951,8 @@ class WorkerSupervisor:
                         updater=_finalize,
                     )
                 fresh = self.store.get(run_id)
+                if released and fresh is not None and fresh.exit_proof == saved.exit_proof:
+                    self._cleanup_docker_exit(fresh)
                 finalized = bool(
                     released
                     or fresh is None
@@ -1762,10 +1970,11 @@ class WorkerSupervisor:
             finally:
                 if finalized:
                     with self._lock:
-                        self._executions.pop(run_id, None)
-                        self._processes.pop(run_id, None)
-                        self._stop_requested.pop(run_id, None)
-                        self._process_meta.pop(run_id, None)
+                        if self._executions.get(run_id) is fin_exec:
+                            self._executions.pop(run_id, None)
+                            self._processes.pop(run_id, None)
+                            self._stop_requested.pop(run_id, None)
+                            self._process_meta.pop(run_id, None)
                     if fin_exec is not None:
                         self.execution_backend.cleanup(fin_exec)
                     self._cleanup_temp_dir(meta.get("temp_dir"))

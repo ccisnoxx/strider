@@ -261,7 +261,7 @@ def test_p2_22_task_batch_runner_seed_and_reap_failures_recorded_in_run_result()
 
 def test_p2_23_mysql_dispatch_register_child_fresh_readview_conflict_check():
     store = MysqlTaskDispatchStore(mock.MagicMock())
-    store.ensure_schema = lambda: None  # type: ignore[method-assign]
+    store._schema_ensured = True  # 事务替身只模拟已建表后的父节点加锁和登记。
 
     tx_counter = [0]
 

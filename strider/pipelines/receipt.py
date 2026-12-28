@@ -13,14 +13,21 @@ Closes the cross-store consistency window between Queue V2 (Redis) and external 
 """
 
 from abc import ABC, abstractmethod
+from concurrent.futures import Future
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 import hashlib
+import inspect
 import re
 import threading
 import time
+import uuid
+import weakref
+
+from pymysql.connections import Connection
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
+from strider.core.exceptions import MigrationError
 from strider.core.schema_limits import (
     MAX_ITEM_KEY_LENGTH,
     MAX_PIPELINE_ID_LENGTH,
@@ -28,11 +35,18 @@ from strider.core.schema_limits import (
     MAX_RUN_ID_LENGTH,
 )
 from strider.db.identity import (
-    MYSQL_IDENTITY_COLLATION, migrate_mysql_identity_columns, validate_mysql_identity_columns,
+    MYSQL_IDENTITY_COLLATION, migrate_mysql_identity_columns, require_innodb, validate_mysql_identity_columns,
 )
 from strider.pipelines import BasePipeline
+from strider.pipelines.commit_evidence import CommitBatch, read_evidence
 from strider.queue.base import QueueBackend
-from strider.utils.item_serialization import dumps_item_payload
+from strider.pipelines.identity import (
+    default_item_key as default_item_key,
+    item_operation_key as item_operation_key,
+    _receipt_key as _receipt_key,
+    native_idempotency_key as native_idempotency_key,
+)
+from strider.utils.item_serialization import dumps_item_payload as dumps_item_payload
 from strider.utils.log import log
 
 _EXEC_CTX = threading.local()
@@ -65,6 +79,11 @@ class SinkExecutionContext:
     fencing_token: int = 0
     deadline: Optional[float] = None
     cancel_event: Optional[threading.Event] = None
+    ordered_keys: Tuple[str, ...] = ()
+    target: str = ""
+    legacy_native_keys: bool = False
+    before_write: Optional[Callable[[], None]] = None
+    seed_item_keys: Tuple[str, ...] = ()
 
     def remaining_seconds(self) -> Optional[float]:
         if self.deadline is None:
@@ -88,6 +107,11 @@ def sink_execution_context(
     fencing_token: int = 0,
     deadline: Optional[float] = None,
     cancel_event: Optional[threading.Event] = None,
+    ordered_keys: Tuple[str, ...] = (),
+    target: str = "",
+    legacy_native_keys: bool = False,
+    before_write: Optional[Callable[[], None]] = None,
+    seed_item_keys: Tuple[str, ...] = (),
 ):
     prev = getattr(_EXEC_CTX, "current", None)
     _EXEC_CTX.current = SinkExecutionContext(
@@ -96,6 +120,11 @@ def sink_execution_context(
         fencing_token=int(fencing_token or 0),
         deadline=deadline,
         cancel_event=cancel_event,
+        ordered_keys=ordered_keys,
+        target=target,
+        legacy_native_keys=legacy_native_keys,
+        before_write=before_write,
+        seed_item_keys=seed_item_keys,
     )
     try:
         yield _EXEC_CTX.current
@@ -105,52 +134,6 @@ def sink_execution_context(
 
 def get_sink_execution_context() -> Optional[SinkExecutionContext]:
     return getattr(_EXEC_CTX, "current", None)
-
-
-def default_item_key(table: str, row: Dict[str, Any], index: int = 0) -> str:
-    """Use the same typed JSON as TaskResult; ordinary JSON retains its old key.
-
-    Old receipts for bytes (or escaped envelope dictionaries) are ambiguous and
-    must be drained before switching versions, rather than treated as aliases.
-    """
-    raw = dumps_item_payload({"table": table, "row": row})
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
-
-
-def item_operation_key(raw_key: str, operation: str, update_keys: Tuple[str, ...] = ()) -> str:
-    """Retain legacy scopes unless update field delimiters lose their identity."""
-    if operation != "update":
-        return f"save:{raw_key}"
-    fields = sorted(str(key) for key in update_keys)
-    if any("," in key or ":" in key for key in fields):
-        payload = dumps_item_payload(["update", fields, raw_key])
-        return "upd2:" + hashlib.sha256(payload.encode("utf-8")).hexdigest()[:48]
-    return f"update:{','.join(fields)}:{raw_key}"
-
-
-def native_idempotency_key(run_id: str, request_id: str, item_key: str) -> str:
-    """Frame ambiguous identities; retain legacy keys for unambiguous fields.
-
-    Delimiter-containing run/item fields or request operation-tag components
-    require a drained external-key cutover: an old ambiguous key cannot prove
-    which business identity wrote it.
-    """
-    # Standard scopes are save:<key>, update:<columns>:<key>, or upd:<digest>.
-    # A scope tag inside a request could be reinterpreted as the operation's
-    # boundary (including the wrapper's compressed save/upd scopes).
-    request_has_scope_tag = any(
-        part in ("save", "update", "upd", "upd2") for part in request_id.split(":")
-    )
-    scope_separators = 2 if item_key.startswith("update:") else 1
-    ambiguous = (
-        ":" in run_id or request_has_scope_tag or item_key.startswith("upd2:")
-        or item_key.count(":") > scope_separators
-    )
-    raw = (
-        "\x00strider-sink-v2\x00" + dumps_item_payload([run_id, request_id, item_key])
-        if ambiguous else f"{run_id}:{request_id}:{item_key}"
-    )
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:48]
 
 
 class StaleFencingTokenError(RuntimeError):
@@ -171,6 +154,11 @@ def _validate_sql_identifier(name: str, field_name: str) -> str:
 
 class SinkReceiptStore(ABC):
     """Abstract store tracking committed sink receipts and task fencing tokens."""
+
+    @property
+    def receipt_scope(self) -> str:
+        """缺少持久身份的存储只在同一个实例上可核对。持久后端可覆写。"""
+        return self.__dict__.setdefault("_receipt_scope", uuid.uuid4().hex)
 
     @abstractmethod
     def check_fence(self, run_id: str, request_id: str, fencing_token: int) -> bool:
@@ -264,6 +252,20 @@ class SinkReceiptStore(ABC):
         return "recorded" if any_recorded else "duplicate"
 
 
+def _require_sync_result(result: Any) -> None:
+    """同步 Sink 不得用尚未执行的协程或生成器确认写入。"""
+    if (isinstance(result, Future) or inspect.isawaitable(result)
+            or inspect.isgenerator(result) or inspect.isasyncgen(result)):
+        if inspect.iscoroutine(result) or inspect.isgenerator(result):
+            result.close()
+        raise MigrationError("Sink must return a synchronous result")
+
+
+def _sink_success(result: Any) -> bool:
+    _require_sync_result(result)
+    return bool(result)
+
+
 class TransactionalPipeline(BasePipeline):
     """
     Formal Sink protocol for transactional databases (e.g., MySQL) that execute
@@ -275,6 +277,37 @@ class TransactionalPipeline(BasePipeline):
     def supports_receipt_store(self, receipt_store: SinkReceiptStore) -> bool:
         """Return True iff this pipeline can share a single DB transaction with `receipt_store`."""
         return False
+
+    @property
+    def _binding_lock(self) -> threading.RLock:
+        return self.__dict__.setdefault("_receipt_binding_lock", threading.RLock())
+
+    @contextmanager
+    def _writing(self):
+        # 已经核实的绑定可以继续排队。新存储的首次探测需要独占实例，
+        # 不能并发调用目标，也不能在预检阶段无限等待在途外部写入。
+        with self._binding_lock:
+            self._active_writes = getattr(self, "_active_writes", 0) + 1
+        try:
+            yield
+        finally:
+            with self._binding_lock:
+                self._active_writes -= 1
+
+    def _bound_transaction(self, store: SinkReceiptStore) -> bool:
+        # 同一实例可被多个逻辑包装器复用。能力按实际存储实例绑定，不能在写入时
+        # 再执行用户探针并临时降级到基类空操作。弱引用不延长旧存储的寿命。
+        with self._binding_lock:
+            bindings = self.__dict__.setdefault("_receipt_bindings", [])
+            for ref, supported in bindings:
+                if ref() is store:
+                    return supported
+            if getattr(self, "_active_writes", 0):
+                raise MigrationError("Cannot bind a new receipt_store while the shared Sink is writing")
+            supported = _sink_success(self.supports_receipt_store(store))
+            bindings[:] = [pair for pair in bindings if pair[0]() is not None]
+            bindings.append((weakref.ref(store), supported))
+            return supported
 
     @abstractmethod
     def commit_with_receipts(
@@ -424,12 +457,29 @@ class MysqlReceiptStore(SinkReceiptStore):
         *,
         receipt_table: str = "strider_sink_receipts",
         fence_table: str = "strider_task_fences",
+        commit_table: Optional[str] = None,
     ):
         self._db = mysqldb
         self._receipt_table = _validate_sql_identifier(receipt_table, "receipt_table")
         self._fence_table = _validate_sql_identifier(fence_table, "fence_table")
+        if commit_table is None:
+            commit_table = ("strider_sink_commits" if receipt_table == "strider_sink_receipts"
+                            else receipt_table + "_commits")
+            if len(commit_table) > 64:
+                commit_table = receipt_table[:46] + "_" + hashlib.sha256(receipt_table.encode()).hexdigest()[:16]
+        self.commit_table = _validate_sql_identifier(commit_table, "commit_table")
+        if len({receipt_table, fence_table, self.commit_table}) != 3:
+            raise ValueError("收据、围栏与提交表必须独立")
         self._seed_layout_lock = threading.Lock()
         self._seed_layout_schema_ready = False
+
+    @property
+    def receipt_scope(self) -> str:
+        endpoint = getattr(self._db, "_receipt_endpoint", None)
+        if not endpoint:
+            return super().receipt_scope
+        scope = [*endpoint, self._receipt_table, self._fence_table]
+        return "mysql:" + hashlib.sha256(dumps_item_payload(scope).encode()).hexdigest()
 
     def ensure_schema(self) -> None:
         self._db.execute(
@@ -458,11 +508,33 @@ class MysqlReceiptStore(SinkReceiptStore):
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE={MYSQL_IDENTITY_COLLATION}
             """
         )
+        self._db.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS `{self.commit_table}` (
+                commit_id CHAR(32) NOT NULL PRIMARY KEY,
+                run_id VARCHAR({self.max_run_id_length}) NOT NULL,
+                sink_id VARCHAR({self.max_pipeline_id_length}) NOT NULL,
+                request_id VARCHAR({self.max_request_id_length}) NOT NULL,
+                target_table VARCHAR(64) NOT NULL, fencing_token BIGINT NOT NULL,
+                write_policy VARCHAR(32) NOT NULL, result JSON NOT NULL,
+                KEY by_sink (run_id,sink_id,commit_id)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE={MYSQL_IDENTITY_COLLATION}
+            """
+        )
+        validate_mysql_identity_columns(self._db, self.commit_table, ("run_id", "sink_id", "request_id"))
         validate_mysql_identity_columns(
             self._db, self._receipt_table, ("run_id", "request_id", "item_key", "pipeline_name")
         )
         validate_mysql_identity_columns(self._db, self._fence_table, ("run_id", "request_id"))
         self._ensure_seed_layout_schema()
+
+    def read_commits(self, run_id: str, sink_id: str) -> List[Dict[str, Any]]:
+        """借用调用方读快照，核对收据后返回该运行、目标的完整证据。"""
+        conn, cursor = self._db.get_connection()
+        try:
+            return read_evidence(cursor, self._receipt_table, self.commit_table, run_id, sink_id)
+        finally:
+            self._db.close_connection(conn, cursor)
 
     def migrate_identity_schema(self) -> None:
         """Explicit offline migration; old receipts and fencing tokens are retained."""
@@ -792,7 +864,11 @@ class MysqlReceiptStore(SinkReceiptStore):
             conn, cursor = self._db.get_connection()
             try:
                 self._begin_explicit_transaction(conn)
-                if token > 0:
+                lock_fence = token > 0
+                if isinstance(business_fn, CommitBatch) and isinstance(getattr(cursor, "connection", None), Connection):
+                    require_innodb(cursor, business_fn.target, self._receipt_table, self._fence_table, self.commit_table)
+                    lock_fence = True
+                if lock_fence:
                     if not self._lock_and_advance_fence_on_cursor(
                         cursor,
                         run_id=run_id,
@@ -977,17 +1053,22 @@ class IdempotentPipelineWrapper(BasePipeline):
     def pipeline_id(self) -> Optional[str]:
         return getattr(self._inner, "pipeline_id", None)
 
+    @property
+    def _uses_transaction(self) -> bool:
+        return isinstance(self._inner, TransactionalPipeline) and self._inner._bound_transaction(self._store)
+
     def _scoped_item_key(
         self, table: str, row: Dict[str, Any], idx: int, operation: str,
         update_keys: Tuple[str, ...],
     ) -> str:
-        raw_key = str(self._item_key_fn(table, row, idx))
-        scoped = item_operation_key(raw_key, operation, update_keys)
-        if len(scoped) <= 64:
-            return scoped
-        digest = hashlib.sha256(scoped.encode("utf-8")).hexdigest()[:48]
-        prefix = "upd" if operation == "update" else "save"
-        return f"{prefix}:{digest}"
+        ctx = get_sink_execution_context()
+        if ctx and ctx.seed_item_keys:
+            return ctx.seed_item_keys[idx]
+        if self._item_key_fn is default_item_key and ctx and ctx.ordered_keys:
+            raw_key = ctx.ordered_keys[idx]
+        else:
+            raw_key = str(self._item_key_fn(table, row, idx))
+        return item_operation_key(raw_key, operation, update_keys)
 
     def _run_guarded(
         self,
@@ -1002,7 +1083,7 @@ class IdempotentPipelineWrapper(BasePipeline):
             return True
         ctx = get_sink_execution_context()
         if ctx is None:
-            return bool(writer(items))
+            return _sink_success(writer(items))
         if ctx.is_cancelled:
             raise TimeoutError(
                 f"Sink {self._pipeline_name} execution cancelled/deadline exceeded before write"
@@ -1012,24 +1093,40 @@ class IdempotentPipelineWrapper(BasePipeline):
         # never bypass is_committed() together and double-write on first execution.
         deduped_rows: List[Dict[str, Any]] = []
         deduped_keys: List[str] = []
+        operation_keys: List[str] = []
+        legacy_save_keys: List[str] = []
         seen_batch_keys: Set[str] = set()
         for idx, row in enumerate(items):
-            ikey = self._scoped_item_key(table, row, idx, operation, update_keys)
+            scoped = self._scoped_item_key(table, row, idx, operation, update_keys)
+            ikey = _receipt_key(scoped, operation)
             if ikey in seen_batch_keys:
                 continue
             seen_batch_keys.add(ikey)
             deduped_rows.append(row)
             deduped_keys.append(ikey)
+            operation_keys.append(scoped)
+            if ikey.startswith(("sav1:", "sav2:")):
+                legacy_save_keys.append("save:" + ikey[5:])
+
+        if legacy_save_keys:
+            legacy_save_keys = list(dict.fromkeys(legacy_save_keys))
+            pending = self._store.filter_uncommitted_batch(
+                ctx.run_id, ctx.request_id, legacy_save_keys, self._pipeline_name
+            )
+            if len(pending) != len(legacy_save_keys):
+                raise MigrationError(
+                    f"Ambiguous legacy save receipt for request_id={ctx.request_id!r}, "
+                    f"pipeline={self._pipeline_name!r}. Reconcile custom keys before replay."
+                )
 
         if not deduped_rows:
             return True
 
         # Fast-path transactional sink: fence lock + receipt reservation + business DML
         # execute atomically in ONE database transaction (zero crash window, zero N+1).
-        if (
-            isinstance(self._inner, TransactionalPipeline)
-            and self._inner.supports_receipt_store(self._store)
-        ):
+        if isinstance(self._inner, TransactionalPipeline) and self._uses_transaction:
+            if ctx.before_write:
+                ctx.before_write()
             commit_res = self._inner.commit_with_receipts(
                 table,
                 deduped_rows,
@@ -1040,6 +1137,7 @@ class IdempotentPipelineWrapper(BasePipeline):
                 pipeline_name=self._pipeline_name,
                 item_keys=deduped_keys,
             )
+            _require_sync_result(commit_res)
             if commit_res.status == "stale_fence":
                 log.warning(
                     "Blocked stale transactional pipeline write pipeline=%s request_id=%s fencing_token=%s",
@@ -1051,7 +1149,7 @@ class IdempotentPipelineWrapper(BasePipeline):
                     f"Stale fencing_token={ctx.fencing_token} for request_id={ctx.request_id} "
                     f"on pipeline={self._pipeline_name}"
                 )
-            return bool(commit_res.ok)
+            return _sink_success(commit_res.ok)
 
         # Non-transactional sink path: batched receipt lookup + optional native idempotency hook + batched receipt write
         if not self._store.advance_fence(ctx.run_id, ctx.request_id, ctx.fencing_token):
@@ -1082,15 +1180,20 @@ class IdempotentPipelineWrapper(BasePipeline):
                 f"request_id={ctx.request_id} on pipeline={self._pipeline_name}"
             )
 
+        if ctx.before_write:
+            ctx.before_write()
         native_hook = getattr(self._inner, "write_with_idempotency_keys", None)
         if callable(native_hook):
             # Scope external idempotency keys by (run_id, request_id) to match direct
             # _invoke_pipeline_chunk semantics and prevent cross-request collisions.
             native_keys = [
-                native_idempotency_key(ctx.run_id, ctx.request_id, k)
-                for k in pending_keys
+                native_idempotency_key(
+                    ctx.run_id, ctx.request_id, operation_keys[i], target=ctx.target,
+                    legacy_native_keys=ctx.legacy_native_keys,
+                )
+                for i in uncommitted_indices
             ]
-            ok = bool(
+            ok = _sink_success(
                 native_hook(
                     table,
                     pending_rows,
@@ -1101,7 +1204,7 @@ class IdempotentPipelineWrapper(BasePipeline):
                 )
             )
         else:
-            ok = bool(writer(pending_rows))
+            ok = _sink_success(writer(pending_rows))
         if not ok:
             return False
 

@@ -464,7 +464,8 @@ def test_p2_17_transient_nack_exhausted_to_terminal_records_delivery_evidence():
 
 def test_p2_18_concurrent_task_state_staging_refcount_and_rollback():
     q = InMemoryLeaseQueue()
-    source = InMemoryTaskSource([{"id": 1}, {"id": 2}, {"id": 3}, {"id": 4}])
+    source = InMemoryTaskSource([{"id": f"t{i}"} for i in range(1, 5)])
+    tokens = {task.task_id: task.lease_token for task in source.claim_tasks()}
     dstore = InMemoryTaskDispatchStore()
     registry = ParserRegistry()
 
@@ -491,11 +492,11 @@ def test_p2_18_concurrent_task_state_staging_refcount_and_rollback():
             batch_id="",
             task_id=tid,
             task_stable_key=tid,
-            claim_token=f"tok_{did}",
+            claim_token=tokens[tid],
             status=TaskDispatchStatus.STAGED,
             request_events=({"request_id": f"root_{did}", "payload": "{}"},),
         )
-        dstore.stage_dispatch(rec)
+        assert dstore.stage_dispatch(rec)[0] == "staged"
         dstore.mark_published(did, claim_token=rec.claim_token)
 
     # Case 1: Worker A stages, Worker B stages & commits, Worker A rolls back -> stays explicit
@@ -1137,7 +1138,8 @@ def test_followup_p2_drain_once_resets_batch_state_on_error_no_busy_spin():
 
 def test_followup_p2_task_state_rollback_serialized_against_concurrent_stage():
     q = InMemoryLeaseQueue()
-    source = InMemoryTaskSource([{"id": 1}])
+    source = InMemoryTaskSource([{"id": "t1"}])
+    token = source.claim_tasks()[0].lease_token
     dstore = InMemoryTaskDispatchStore()
     registry = ParserRegistry()
 
@@ -1162,12 +1164,12 @@ def test_followup_p2_task_state_rollback_serialized_against_concurrent_stage():
         batch_id="",
         task_id="t1",
         task_stable_key="t1",
-        claim_token="tok_1",
+        claim_token=token,
         status=TaskDispatchStatus.STAGED,
         request_events=({"request_id": "root_1", "payload": "{}"},),
     )
-    dstore.stage_dispatch(rec)
-    dstore.mark_published("dsp_toctou", claim_token="tok_1")
+    assert dstore.stage_dispatch(rec)[0] == "staged"
+    dstore.mark_published("dsp_toctou", claim_token=token)
 
     # Worker A stages successfully
     assert runner._on_task_state_event_staged("t1", "dsp_toctou", -1) is True
@@ -1429,7 +1431,8 @@ def test_followup_p3_spider_keyboard_interrupt_maps_to_stopped():
 
 def test_followup2_p2_refcounted_dispatch_lock_cleanup_and_requeue_rollback_preserves_exc():
     q = InMemoryLeaseQueue()
-    source = InMemoryTaskSource([{"id": 1}, {"id": 2}])
+    source = InMemoryTaskSource([{"id": f"t{i}"} for i in range(1, 3)])
+    tokens = {task.task_id: task.lease_token for task in source.claim_tasks()}
     dstore = InMemoryTaskDispatchStore()
     registry = ParserRegistry()
 
@@ -1455,11 +1458,11 @@ def test_followup2_p2_refcounted_dispatch_lock_cleanup_and_requeue_rollback_pres
             batch_id="",
             task_id=tid,
             task_stable_key=tid,
-            claim_token=f"tok_{did}",
+            claim_token=tokens[tid],
             status=TaskDispatchStatus.STAGED,
             request_events=({"request_id": f"root_{did}", "payload": "{}"},),
         )
-        dstore.stage_dispatch(rec)
+        assert dstore.stage_dispatch(rec)[0] == "staged"
         dstore.mark_published(did, claim_token=rec.claim_token)
 
     # 1) Refcounted per-dispatch lock keeps active waiter pinned and pops cleanly at 0

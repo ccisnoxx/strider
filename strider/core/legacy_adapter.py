@@ -7,8 +7,11 @@ mutating global `strider.setting`.
 
 import inspect
 import threading
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Mapping, Optional
 import warnings
+
+if TYPE_CHECKING:
+    from strider.control.recovery import RunContext
 
 import strider.setting as setting
 from strider.core.events import EventHandlerRegistry, EventOutboxStore, RuntimeEvent
@@ -370,6 +373,7 @@ class LegacySpiderAdapter:
         allowed_midwares: Optional[Any] = None,
         queue_governance: Optional[QueueGovernanceConfig] = None,
         run_id: Optional[str] = None,
+        run_context: Optional["RunContext"] = None,
         worker_group_id: Optional[str] = None,
         strict_run_id: bool = True,
         result_conflict_policy: str = "dead_letter",
@@ -577,7 +581,8 @@ class LegacySpiderAdapter:
             event_handlers=event_handlers,
             event_handler_registry=event_handler_registry,
         )
-        self.executor = RuntimeExecutor(self.context)
+        self.run_context = run_context
+        self.executor = RuntimeExecutor(self.context, run_context=run_context)
         self._handle = None
 
     @property
@@ -601,3 +606,7 @@ class LegacySpiderAdapter:
 
     def stop(self, *, graceful: bool = True) -> None:
         self.executor.stop(graceful=graceful)
+
+    def close(self) -> None:
+        """预检或绑定拒绝时释放未启动的资源。执行中仍由 RuntimeExecutor 负责关闭。"""
+        self.context.close()

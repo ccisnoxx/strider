@@ -454,6 +454,11 @@ class BatchSpider(BatchParser, Scheduler):
         )  # parser 实例化
         self._parsers.append(parser)
 
+    @property
+    def batch_runs_table(self):
+        """单批 Worker 的实际决定表。预检不得借此创建运行器。"""
+        return self._task_runner.batch_runs_table if self._task_runner is not None else None
+
     def _ensure_task_runner(self):
         if self._task_runner is not None:
             return self._task_runner

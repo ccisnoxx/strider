@@ -106,7 +106,7 @@ def test_early_leases_do_not_hide_a_late_dead_event_and_read_error_keeps_evidenc
 
 def test_backoff_after_idle_passes_does_not_drop_or_starve_new_dependencies():
     box = InMemoryEventOutboxStore()
-    with producer(box, 1) as ctx, patch("strider.core.runtime.time", wraps=time) as clock:
+    with producer(box, 1) as ctx, patch("strider.core.runtime_context.time", wraps=time) as clock:
         clock.monotonic.return_value = 10.0
         with patch.object(box, "get_event_statuses", wraps=box.get_event_statuses) as read:
             for _ in range(10):

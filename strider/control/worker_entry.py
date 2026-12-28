@@ -26,8 +26,13 @@ from typing import Any, Callable, Dict, Optional, Tuple
 
 from strider.control.models import RunStatus
 from strider.control.process_identity import get_process_birth_time
+from strider.control.recovery import (
+    CooperationMember, CooperationPlan, RecoveryPlan, RecoveryRejectedError, RunContext,
+)
+from strider.control.seed_stream import RecoverySeedStream
 from strider.core.exceptions import SpiderRuntimeError
 from strider.core.runtime import RunResult, RuntimeExecutor
+from strider.core.serialization import safe_dumps
 from strider.utils.log import log
 from strider.utils.redact import redact_exception
 
@@ -204,6 +209,7 @@ def _execute_worker_detailed(
     target_spec: str,
     run_id: str,
     parameters: Dict[str, Any],
+    *, recovery: Optional[RecoverySeedStream] = None,
 ) -> Tuple[int, RunStatus, Optional[str], Optional[Dict[str, Any]]]:
     stop_event = threading.Event()
     signal_received = [False]
@@ -258,7 +264,37 @@ def _execute_worker_detailed(
             stop_event.set()
             return 0, RunStatus.STOPPED, None, None
         target = _load_target(target_spec)
-        obj = target(run_id=run_id, parameters=parameters, stop_event=stop_event)
+        if recovery is None:
+            obj = target(run_id=run_id, parameters=parameters, stop_event=stop_event)
+        elif isinstance(recovery.context, CooperationMember):
+            member = recovery.context
+            plan = member.plan
+            binding = getattr(target, "__strider_cooperation_binding__", None)
+            if isinstance(binding, str):
+                meta = getattr(target, "__strider_cooperation_plan__", None)
+                if isinstance(meta, dict) and "binding_id" not in meta:
+                    binding = {"binding_id": binding, **meta}
+            if (
+                member.control_run_id != run_id or not isinstance(binding, dict)
+                or type(binding.get("seed_count")) is not int
+                or binding != dict(binding_id=plan.binding_id, snapshot_id=plan.snapshot_id, seed_count=plan.seed_count)
+            ):
+                raise ValueError("工厂未声明该冻结协作计划")
+            obj = target(
+                run_id=plan.runtime_run_id, control_run_id=run_id, parameters=parameters, stop_event=stop_event,
+            )
+            recovery.bind(obj)
+        else:
+            context = recovery.context
+            plans = getattr(target, "__strider_recovery_plans__", ())
+            declared = [p for p in plans if isinstance(p, RecoveryPlan) and p.mode == context.plan.mode]
+            if context.control_run_id != run_id or declared != [context.plan]:
+                raise RecoveryRejectedError("工厂未声明该冻结恢复计划")
+            obj = target(
+                run_id=context.runtime_run_id, parameters=parameters,
+                stop_event=stop_event, run_context=context,
+            )
+            recovery.bind(obj)
         active_executor["obj"] = obj
 
         if stop_event.is_set() or signal_received[0]:
@@ -267,7 +303,11 @@ def _execute_worker_detailed(
                 obj.stop()
             return 0, RunStatus.STOPPED, None, None
 
-        if isinstance(obj, RuntimeExecutor):
+        if recovery is not None:
+            obj.run_blocking(seed=recovery.context.should_seed)
+            if not recovery.complete and not signal_received[0]:
+                raise RecoveryRejectedError("Worker 未确认投种完成")
+        elif isinstance(obj, RuntimeExecutor):
             obj.run_blocking()
         elif obj is not None and hasattr(obj, "run_blocking"):
             obj.run_blocking()
@@ -309,9 +349,16 @@ def _execute_worker_detailed(
     if signal_received[0]:
         return exit_code, RunStatus.STOPPED, error_msg, run_result_dict
     if exit_code == 0:
+        if recovery is not None and run_result_dict is None:
+            return 1, RunStatus.FAILED, "恢复执行缺少运行结果", None
         if run_result_dict is not None:
             delivery_status = str(run_result_dict.get("delivery_status") or "complete")
             if delivery_status == "complete" and not run_result_dict.get("pending_events"):
+                if recovery is not None and recovery.group:
+                    try:
+                        run_result_dict["cooperation_seal"] = recovery.seal_acks()
+                    except Exception as exc:
+                        return 1, RunStatus.FAILED, redact_exception(exc), run_result_dict
                 return 0, RunStatus.SUCCEEDED, None, run_result_dict
             allow_partial = bool(
                 getattr(
@@ -437,6 +484,7 @@ def main(argv=None) -> None:
         action="store_true",
         help="Require two-phase supervisor activation handshake before running target",
     )
+    parser.add_argument("--docker-activation", help="等待本次 Docker 启动的控制信封")
     parser.add_argument("--ready-file", default=None, help="Private handshake ready file path")
     parser.add_argument("--receipt-file", default=None, help="Private terminal receipt file path")
     parser.add_argument(
@@ -452,7 +500,20 @@ def main(argv=None) -> None:
     store_config: Optional[Dict[str, Any]] = None
     heartbeat_interval = 5.0
 
-    if args.activation_handshake:
+    envelope: Optional[Dict[str, Any]] = None
+    docker_ref = None
+    if args.docker_activation is not None:
+        from strider.control.docker_activation import receive
+
+        try:
+            envelope = receive(args.docker_activation, args.activation_timeout)
+        except (OSError, ValueError) as exc:
+            log.warning("Docker Worker 未收到有效激活信封: %s", type(exc).__name__)
+            sys.exit(2)
+        if envelope.get("run_id") != args.run_id or ("run_context" in envelope and "cooperation" in envelope):
+            sys.exit(2)
+        docker_ref = envelope["execution_ref"]
+    elif args.activation_handshake:
         if not args.ready_file:
             sys.exit(2)
         envelope = _perform_activation_handshake(
@@ -463,13 +524,14 @@ def main(argv=None) -> None:
         if envelope is None:
             # Supervisor crashed, cancelled, or timed out before ACTIVATE -> exit cleanly without running Spider
             sys.exit(2)
+    if envelope is not None:
         parameters = envelope.get("parameters")
         if parameters is None:
             parameters = {}
         if not isinstance(parameters, dict):
             raise ValueError("Worker parameters must be a JSON object")
         activation_token = str(envelope["activation_token"])
-        owner_epoch = int(envelope.get("owner_epoch", 0) or 0)
+        owner_epoch = envelope["owner_epoch"] if docker_ref else int(envelope["owner_epoch"])
         store_config = envelope.get("store_config")
         heartbeat_interval = max(0.2, float(envelope.get("heartbeat_interval", 5.0) or 5.0))
     else:
@@ -479,6 +541,28 @@ def main(argv=None) -> None:
             raise ValueError("Worker parameters must be a JSON object")
 
     worker_store, redis_client = _connect_worker_store(store_config)
+    if args.docker_activation is not None:
+        if worker_store is None or not activation_token or not docker_ref:
+            sys.exit(2)
+        try:
+            plan_kind = next((name for name in ("run_context", "cooperation") if name in envelope), "")
+            record = worker_store._begin_docker_worker(
+                args.run_id, activation_token=activation_token, owner_epoch=owner_epoch,
+                execution_ref=docker_ref, request_digest=envelope["request_digest"],
+                host_id=envelope["host_id"], supervisor_id=envelope["supervisor_id"], plan_kind=plan_kind,
+            )
+            if record is None:
+                sys.exit(2)
+            # 激活前不允许投种，故此时进度也必须与领取原代时的冻结值完全相同。
+            frozen = record._seed_fields()
+            if not frozen.keys() <= envelope.keys() or safe_dumps(frozen) != safe_dumps(
+                {k: envelope[k] for k in frozen}
+            ):
+                sys.exit(2)
+            parameters = record.parameters
+        except BaseException:
+            redis_client.close()
+            raise
     hb_stop = threading.Event()
     hb_thread: Optional[threading.Thread] = None
 
@@ -489,19 +573,20 @@ def main(argv=None) -> None:
                     worker_store.record_worker_heartbeat(
                         args.run_id,
                         activation_token=activation_token,
-                        owner_epoch=owner_epoch,
+                        owner_epoch=owner_epoch, execution_ref=docker_ref,
                     )
                 except Exception:
                     pass
 
-        try:
-            worker_store.record_worker_heartbeat(
-                args.run_id,
-                activation_token=activation_token,
-                owner_epoch=owner_epoch,
-            )
-        except Exception:
-            pass
+        if docker_ref is None:
+            try:
+                worker_store.record_worker_heartbeat(
+                    args.run_id,
+                    activation_token=activation_token,
+                    owner_epoch=owner_epoch,
+                )
+            except Exception:
+                pass
         hb_thread = threading.Thread(
             target=_heartbeat_loop,
             name=f"strider-worker-hb-{args.run_id}",
@@ -510,23 +595,43 @@ def main(argv=None) -> None:
         hb_thread.start()
 
     exit_code = 1
-    terminal_status = RunStatus.FAILED
+    # SystemExit 等可能以其它退出码离开。Docker 未取得实际结果时只保留 inspect 证据。
+    terminal_status = None if docker_ref else RunStatus.FAILED
     terminal_error: Optional[str] = None
     run_result_dict: Optional[Dict[str, Any]] = None
     try:
+        recovery = None
+        if envelope is not None and ("run_context" in envelope or "cooperation" in envelope):
+            context: RunContext | CooperationMember
+            if "cooperation" in envelope:
+                if "run_context" in envelope:
+                    raise ValueError("协作与原地恢复不能同时激活")
+                context = CooperationMember(args.run_id, CooperationPlan.from_dict(envelope["cooperation"]))
+            else:
+                context = RunContext.from_dict(envelope["run_context"])
+            if worker_store is None or not activation_token or context.control_run_id != args.run_id:
+                raise RecoveryRejectedError("恢复 Worker 缺少控制存储或激活身份")
+            recovery = RecoverySeedStream(
+                worker_store, context, owner_epoch, activation_token, parameters, execution_ref=docker_ref,
+            )
         exit_code, terminal_status, terminal_error, run_result_dict = (
-            _execute_worker_detailed(args.target, args.run_id, parameters)
+            _execute_worker_detailed(args.target, args.run_id, parameters, recovery=recovery)
         )
     finally:
+        if recovery is not None and terminal_status != RunStatus.SUCCEEDED:
+            try:
+                recovery.abort()
+            except Exception as exc:
+                log.warning("协作中断未确认，需按成员和代次核对: %s", redact_exception(exc))
         hb_stop.set()
         if hb_thread is not None and hb_thread.is_alive():
             hb_thread.join(timeout=1.0)
 
         # Persist worker terminal receipt BEFORE exiting so post-crash reconciliation
         # recovers true exit_code, SUCCEEDED/STOPPED/FAILED status, and delivery RunResult.
-        if worker_store is not None and activation_token:
+        if worker_store is not None and activation_token and terminal_status is not None:
             try:
-                worker_store.record_worker_terminal(
+                _, accepted = worker_store.record_worker_terminal(
                     args.run_id,
                     activation_token=activation_token,
                     owner_epoch=owner_epoch,
@@ -534,7 +639,10 @@ def main(argv=None) -> None:
                     exit_code=exit_code,
                     error=terminal_error,
                     run_result=run_result_dict,
+                    execution_ref=docker_ref,
                 )
+                if not accepted:
+                    log.warning("Worker 终态回执未获确认 run_id=%s", args.run_id)
             except Exception as exc:
                 log.warning(
                     "Worker failed to persist terminal receipt to RunStore for run_id=%s: %s",
@@ -542,7 +650,7 @@ def main(argv=None) -> None:
                     redact_exception(exc),
                 )
 
-        if args.receipt_file:
+        if args.receipt_file and terminal_status is not None:
             try:
                 receipt_payload: Dict[str, Any] = {
                     "run_id": args.run_id,

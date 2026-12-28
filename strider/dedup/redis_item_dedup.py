@@ -230,13 +230,24 @@ class RedisItemDedup:
                     keys=[self.redis_key],
                     args=[ttl_arg, now_arg, *chunk],
                 )
-                out.extend(1 if int(v) > 0 else 0 for v in (res or ()))
+                if not isinstance(res, (list, tuple)) or len(res) != len(chunk):
+                    raise ValueError("Incomplete Redis item dedup response")
+                if any(v not in (0, 1, b"0", b"1", "0", "1") for v in res):
+                    raise ValueError("Invalid Redis item dedup response")
+                out.extend(int(v) for v in res)
             return out
         res = self._script_get(
             keys=[self.redis_key],
             args=[self._ttl_arg(), self._now_arg(), str(datas)],
         )
         return 1 if (res and int(res[0]) > 0) else 0
+
+    def get_many(self, fingerprints: List[str]) -> List[int]:
+        """显式声明批查能力，保留 get(str) 与 get(list) 的既有入口。"""
+        result = self.get(fingerprints)
+        if not isinstance(result, list):
+            raise ValueError("Expected Redis item dedup results in input order")
+        return result
 
     def add(
         self,

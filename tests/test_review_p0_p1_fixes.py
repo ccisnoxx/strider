@@ -565,6 +565,8 @@ def test_p1_custom_sink_affinity_parser_open_nack_fp_policy_and_playwright_pool(
 
     shared_custom = _SingleThreadCustomPipe()
     other_custom = _SingleThreadCustomPipe()
+    shared_custom.pipeline_id = "shared"
+    other_custom.pipeline_id = "other"
 
     class _RoutedItem(Item):
         __table_name__ = "t_aff"

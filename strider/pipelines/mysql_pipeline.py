@@ -12,7 +12,10 @@ from itertools import groupby
 import threading
 from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
+from pymysql.connections import Connection
+
 import strider.utils.tools as tools
+from strider.pipelines.commit_evidence import CommitBatch, DmlCursor, record_commit
 from strider.db.mysqldb import MysqlDB
 from strider.pipelines import InsertPolicy
 from strider.pipelines.receipt import (
@@ -22,6 +25,7 @@ from strider.pipelines.receipt import (
     SinkReceiptStore,
     TransactionalPipeline,
     get_sink_execution_context,
+    _validate_sql_identifier,
 )
 from strider.utils.log import log
 
@@ -210,8 +214,11 @@ class MysqlPipeline(TransactionalPipeline):
         *,
         db: Optional[MysqlDB] = None,
         pipeline_id: Optional[str] = None,
+        target_table: Optional[str] = None,
         insert_policy: Union[InsertPolicy, str] = InsertPolicy.IGNORE_DUPLICATE,
     ):
+        if target_table is not None:
+            self.target_table = _validate_sql_identifier(target_table, "target_table")
         self._mysql_config = mysql_config
         self._to_db = db
         self._owns_db = db is None
@@ -262,6 +269,28 @@ class MysqlPipeline(TransactionalPipeline):
             yield self._build_batch_sql(
                 table, list(group), operation=operation, update_keys=update_keys
             )
+
+    def _native_sql(self):
+        return all(getattr(getattr(self, name), "__func__", None) is getattr(MysqlPipeline, name)
+                   for name in ("_iter_batch_sql", "_build_batch_sql"))
+
+    def _evidence_binding(self, store):
+        if self._to_db is store._db:
+            return True
+        endpoint = getattr(store._db, "_receipt_endpoint", None)
+        if not endpoint:
+            return False
+        if self._to_db is not None:
+            return (self.supports_receipt_store(store)
+                    and endpoint == getattr(self._to_db, "_receipt_endpoint", None))
+        # 延迟连接与 MysqlDB 构造器使用同一份默认 socket 配置。
+        import strider.setting as setting
+        return (self.supports_receipt_store(store)
+                and endpoint[3] == (getattr(setting, "MYSQL_KWARGS", {}) or {}).get("unix_socket"))
+
+    def _declared_targets(self):
+        return {t for t in (getattr(self, attr, None) for attr in ("table", "table_name", "target_table"))
+                if isinstance(t, str) and t}
 
     def supports_receipt_store(self, receipt_store: SinkReceiptStore) -> bool:
         if not isinstance(receipt_store, MysqlReceiptStore):
@@ -335,6 +364,10 @@ class MysqlPipeline(TransactionalPipeline):
             execution_context, label="MysqlPipeline.commit_with_receipts"
         )
 
+        if len(item_keys) != len(items):
+            raise ValueError("收据键与业务行必须一一对应")
+        native_sql = MysqlPipeline._native_sql(self)
+        native_result = None
         dml_metrics: Dict[str, Optional[int]] = {
             "affected_rows": None,
             "warning_count": 0,
@@ -342,9 +375,34 @@ class MysqlPipeline(TransactionalPipeline):
         }
 
         def _business_fn(conn: Any, cursor: Any, reserved_indices: List[int]) -> None:
+            nonlocal native_result
             rows_to_write = [items[i] for i in reserved_indices]
             if not rows_to_write:
                 return
+            raw = getattr(cursor, "connection", None)
+            if native_sql and isinstance(raw, Connection):
+                if not MysqlPipeline._evidence_binding(self, receipt_store):
+                    raise ValueError("无法证明业务库与收据库绑定一致")
+                _validate_sql_identifier(table, "table")
+                if any(t != table for t in self._declared_targets()):
+                    raise ValueError("实际写入表与冻结目标不符")
+                policy = InsertPolicy.UPSERT if operation == "update" else self.insert_policy
+                with DmlCursor(raw, policy) as dml:
+                    for sql, datas in self._iter_batch_sql(
+                        table, rows_to_write, operation=operation, update_keys=update_keys,
+                    ):
+                        rem = _check_sink_context_deadline(execution_context)
+                        with _bounded_mysql_socket_timeout(conn, rem):
+                            dml.executemany(sql, datas)
+                    n = len(reserved_indices)
+                    native_result = dml.outcome(n, len(items) - n)
+                    rem = _check_sink_context_deadline(execution_context)
+                    with _bounded_mysql_socket_timeout(conn, rem):
+                        record_commit(cursor, receipt_store, execution_context, pipeline_name, table,
+                                      policy, native_result, dml.statement_sizes, item_keys[reserved_indices[0]])
+                return
+
+            # 非 PyMySQL 的既有 DB-API 适配器仅返回兼容计数，不宣告具备原生证据。
             affected_total: Optional[int] = 0
             warning_total = 0
             for sql, datas in self._iter_batch_sql(
@@ -380,7 +438,7 @@ class MysqlPipeline(TransactionalPipeline):
                 item_keys=item_keys,
                 pipeline_name=pipeline_name,
                 fencing_token=execution_context.fencing_token,
-                business_fn=_business_fn,
+                business_fn=CommitBatch(table, _business_fn) if native_sql else _business_fn,
             )
         except TimeoutError:
             raise
@@ -406,6 +464,8 @@ class MysqlPipeline(TransactionalPipeline):
                 receipt_reserved_count=0,
             )
 
+        if native_result is not None:
+            return native_result
         n_reserved = len(reserved)
         receipt_dups = max(0, len(items) - n_reserved)
         affected = dml_metrics["affected_rows"]
@@ -419,15 +479,8 @@ class MysqlPipeline(TransactionalPipeline):
         ignored_count: Optional[int]
 
         if affected is None:
-            if is_upsert:
-                inserted_count = None
-                updated_count = None
-                ignored_count = None
-                breakdown_ambiguous = n_reserved > 0
-            else:
-                inserted_count = n_reserved
-                updated_count = 0
-                ignored_count = 0
+            inserted_count = updated_count = ignored_count = None
+            breakdown_ambiguous = n_reserved > 0
             committed_count = n_reserved
         elif is_upsert:
             # MySQL ON DUPLICATE KEY UPDATE returns 1 per insert, 2 per changed update,

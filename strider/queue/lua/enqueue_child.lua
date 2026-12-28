@@ -7,10 +7,11 @@
 --  -1  = queue full (max_queue_size reached)
 --  -2  = max_children_per_task exceeded
 -- KEYS: [1] ready, [2] delayed, [3] payload, [4] meta, [5] processing, [6] completed, [7] dead,
---       [8] lease, [9] parent_children_set
+--       [8] lease, [9] parent_children_set, [10..11] staged + timestamp,
+--       [12..14] failure, ACK epoch, prior failures, [15..17] child progress, [18] pending root ACKs
 -- ARGV: [1] parent_request_id, [2] parent_lease_token, [3] child_request_id, [4] child_payload_json,
 --       [5] priority, [6] delay_seconds, [7] max_retries, [8] max_queue_size,
---       [9] max_children_per_task, [10] tombstone_ttl_seconds, [11] progress_ttl_seconds
+--       [9] max_children_per_task, [10] tombstone_ttl_seconds, [11] progress_ttl_seconds, [12] generation
 
 if redis.replicate_commands then
     pcall(redis.replicate_commands)
@@ -74,6 +75,7 @@ local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
 
 -- Step 3: If child already exists (active/dead) or completed (tombstone), record progress & skip
 local already_exists = redis.call("HEXISTS", payload_key, child_request_id) == 1
+    or redis.call("HEXISTS", KEYS[18], child_request_id) == 1
 if not already_exists and tombstone_ttl > 0 and completed_key and completed_key ~= "" then
     local completed_at = redis.call("ZSCORE", completed_key, child_request_id)
     if completed_at then
@@ -86,7 +88,7 @@ if not already_exists and tombstone_ttl > 0 and completed_key and completed_key 
 end
 
 if already_exists then
-    redis.call("SADD", parent_children_key, child_request_id)
+    record_child(meta_key, parent_request_id, parent_children_key, child_request_id)
     if progress_ttl_ms > 0 then
         redis.call("PEXPIRE", parent_children_key, progress_ttl_ms)
     end
@@ -118,7 +120,7 @@ if staged_ts_key ~= "" then
 end
 
 redis.call("PERSIST", payload_key)
-redis.call('HDEL', KEYS[12], child_request_id)
+begin_generation(child_request_id, KEYS[12], KEYS[14], KEYS[15], KEYS[16], KEYS[17], KEYS[19])
 redis.call('HDEL', KEYS[13], child_request_id)
 redis.call("PERSIST", meta_key)
 if dead_key and dead_key ~= "" then
@@ -126,6 +128,9 @@ if dead_key and dead_key ~= "" then
 end
 
 local meta_obj = {
+    child_count = 0, sink_count = 0, has_result = 0,
+    generation = ARGV[12],
+    root_identity = ARGV[13],
     priority = priority,
     attempts = 0,
     max_retries = max_retries,
@@ -140,7 +145,7 @@ else
     redis.call("ZADD", ready_key, priority, child_request_id)
 end
 
-redis.call("SADD", parent_children_key, child_request_id)
+record_child(meta_key, parent_request_id, parent_children_key, child_request_id)
 if progress_ttl_ms > 0 then
     redis.call("PEXPIRE", parent_children_key, progress_ttl_ms)
 end

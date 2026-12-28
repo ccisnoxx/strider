@@ -234,11 +234,12 @@ def test_reaping_another_runs_failure_does_not_fail_this_worker():
 @pytest.mark.parametrize("leased", [False, True])
 def test_r2_unfinished_outbox_overrides_otherwise_permitted_partial_success(leased):
     box = InMemoryEventOutboxStore()
-    box.stage_events([PostCommitEvent("publish", event_id="pending")])
+    box.for_run("pending").stage_events([PostCommitEvent("publish", event_id="pending")])
     if leased:
         assert len(box.claim_events(worker_id="other")) == 1
     ctx = RuntimeContext(
         RuntimeConfig(spider_name="pending", allow_partial_success=True),
+        run_id="pending",
         queue=InMemoryLeaseQueue(),
         parser_registry=ParserRegistry([]),
         pipelines=[],

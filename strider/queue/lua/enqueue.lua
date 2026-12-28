@@ -1,8 +1,11 @@
 -- Atomically enqueue a task into payload/meta and either ready or delayed ZSET.
 -- Uses Redis server TIME, honors completed tombstones, and enforces max_queue_size atomically.
 -- Returns: 1 = inserted, 0 = duplicate active/dead/completed request_id, -1 = queue full
--- KEYS: [1] ready, [2] delayed, [3] payload, [4] meta, [5] processing, [6] completed, [7] dead
--- ARGV: [1] request_id, [2] payload_json, [3] priority, [4] delay_seconds, [5] max_retries, [6] max_queue_size, [7] tombstone_ttl_seconds
+-- KEYS: [1] ready, [2] delayed, [3] payload, [4] meta, [5] processing, [6] completed, [7] dead,
+--       [8..9] staged + timestamp, [10..12] failure, ACK epoch, prior failures,
+--       [13..15] children, sinks, result, [16] pending root ACKs, [17] receipt version
+-- ARGV: [1] request_id, [2] payload_json, [3] priority, [4] delay_seconds, [5] max_retries, [6] max_queue_size, [7] tombstone_ttl_seconds,
+--       [8] generation, [9] root identity, [10] expected version or empty
 
 if redis.replicate_commands then
     pcall(redis.replicate_commands)
@@ -29,8 +32,49 @@ local tombstone_ttl = tonumber(ARGV[7]) or 0
 local t = redis.call("TIME")
 local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
 
+-- 恢复种子与真实入队共用脚本。一个位置和一个 ID 只能绑定一次。
+-- 已有位置交给调用方核实正文与队列现状，普通重复不能冒充成功。
+local seeds = KEYS[18]
+if seeds then
+    if now >= tonumber(ARGV[13]) or redis.call('HGET', seeds, 'dataset') ~= ARGV[15] then
+        return -3
+    end
+    -- 同一 Redis 库内在可见性边界再次检查所有权。异库只兑现未超期的冻结意图。
+    if KEYS[20] and not cooperation_ready(KEYS[20], seeds, cjson.decode(ARGV[16]), 21) then
+        return -3
+    end
+    if KEYS[19] and KEYS[19] ~= seeds then
+        local owner = redis.call('GET', KEYS[19])
+        if not owner then return -3 end
+        local rec = cjson.decode(owner)
+        if rec.status ~= 'running' or rec.owner_epoch ~= tonumber(ARGV[14])
+            or rec.termination_fenced_epoch >= rec.owner_epoch or rec.exit_proof_json
+            or (tonumber(rec.owner_lease_expires_at) or 0) <= now
+            or rec.seed_dataset ~= ARGV[15] or rec.seed_verified ~= tonumber(ARGV[11])
+            or rec.seed_intent ~= cjson.decode(ARGV[12])[2] then return -3 end
+    end
+    if redis.call('HEXISTS', seeds, ARGV[11]) == 1 then return 0 end
+    if redis.call('HEXISTS', seeds, 'id:' .. request_id) == 1
+        or redis.call('HLEN', seeds) ~= 3 + tonumber(ARGV[11]) * 2
+        or redis.call('HGET', seeds, 'count') ~= ARGV[11]
+        or redis.call('ZSCORE', completed_key, request_id)
+        or redis.call('HEXISTS', staged_key, request_id) == 1 then return 0 end
+end
+
+if ARGV[10] ~= '' then
+    if (redis.call('GET', KEYS[17]) or '0') ~= ARGV[10] then return -2 end
+    local failure = redis.call('HGET', KEYS[10], request_id)
+    if failure and ARGV[9] ~= '' then
+        local receipt = cjson.decode(failure)
+        if receipt.tree_pending and receipt.root_identity == ARGV[9] then return 0 end
+    end
+    if ARGV[9] ~= '' and redis.call('HEXISTS', KEYS[12], string.len(request_id) .. ':' .. request_id .. ARGV[9]) == 1 then
+        return 0
+    end
+end
+
 -- Reject duplicate active/dead request_id so payloads are never silently overwritten
-if redis.call("HEXISTS", payload_key, request_id) == 1 then
+if redis.call("HEXISTS", payload_key, request_id) == 1 or redis.call("HEXISTS", KEYS[16], request_id) == 1 then
     return 0
 end
 
@@ -72,7 +116,7 @@ if staged_ts_key ~= "" then
 end
 
 -- Clear any idle dead-letter TTL on shared storage keys now that active work is enqueued
-redis.call('HDEL', KEYS[10], request_id)
+begin_generation(request_id, KEYS[10], KEYS[12], KEYS[13], KEYS[14], KEYS[15], KEYS[17])
 redis.call('HDEL', KEYS[11], request_id)
 redis.call("PERSIST", payload_key)
 redis.call("PERSIST", meta_key)
@@ -81,6 +125,13 @@ if dead_key and dead_key ~= "" then
 end
 
 local meta_obj = {
+    child_count = 0, sink_count = 0, has_result = 0,
+    generation = ARGV[8],
+    cooperation_seed = KEYS[20] and ARGV[11] or nil,
+    cooperation_input = KEYS[20] and redis.sha1hex(cjson.encode({
+        ARGV[8], ARGV[11], ARGV[12], payload_json, ARGV[15]
+    })) or nil,
+    root_identity = ARGV[9],
     priority = priority,
     attempts = 0,
     max_retries = max_retries,
@@ -96,4 +147,8 @@ else
     redis.call("ZADD", ready_key, priority, request_id)
 end
 
+if seeds then
+    redis.call('HSET', seeds, ARGV[11], ARGV[12], 'id:' .. request_id, ARGV[11],
+        'count', tonumber(ARGV[11]) + 1)
+end
 return 1
