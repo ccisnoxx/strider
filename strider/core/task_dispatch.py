@@ -1807,22 +1807,20 @@ class MysqlTaskDispatchStore(TaskDispatchStore):
             tree_fields = (("child_identity", "VARCHAR(72) NOT NULL DEFAULT ''"),
                            ("child_fence", "BIGINT NOT NULL DEFAULT 0"),
                            ("child_reserved", "TINYINT NOT NULL DEFAULT 0"))
-            for col_name, col_def in (*migrations, *tree_fields):
-                table = self._tree_table if col_name.startswith("child_") else self._dispatch_table
-                try:
-                    cursor.execute(
-                        f"SELECT `{col_name}` FROM `{table}` WHERE 1 = 0"
-                    )
-                    cursor.fetchall()
-                except Exception as exc:
-                    errno = exc.args[0] if getattr(exc, "args", None) else None
-                    msg = str(exc).lower()
-                    if errno != 1054 and "no such column" not in msg:
-                        raise
+            for table, fields in ((self._dispatch_table, migrations), (self._tree_table, tree_fields)):
+                # 逐列试读缺列会触发连接池换连接重试，原读锁和并发 ALTER 可能互相等待。
+                # 一次读取列名，先结束只读事务，再竞争补列所需的元数据锁。
+                cursor.execute(f"SELECT * FROM `{table}` WHERE 1 = 0")
+                columns = {column[0].lower() for column in cursor.description}
+                cursor.fetchall()
+                conn.rollback()
+                for col_name, col_def in fields:
+                    if col_name in columns:
+                        continue
                     if not migrate_publication and (col_name == "seed_cursor" or col_name.startswith("child_")):
                         raise MigrationError(
                             f"Missing {table}.{col_name}. Run ensure_schema() offline"
-                        ) from exc
+                        )
                     try:
                         cursor.execute(
                             f"ALTER TABLE `{table}` "

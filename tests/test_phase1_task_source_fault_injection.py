@@ -1081,6 +1081,14 @@ def test_fi06_task_lease_renewer_keeps_long_tree_alive_and_update_task_state_is_
     # C. MysqlTaskDispatchStore rejects stale claim_token when fenced with task_table
     class StaleTaskCheckCursor:
         def execute(self, sql, params=None):
+            # 夹具模拟已迁移的派发表和请求树，零行查询也有列元数据。
+            if "WHERE 1 = 0" in sql:
+                columns = {
+                    "strider_task_dispatches": ("event_events_json", "state_intent", "batch_epoch",
+                                                "requeue_epoch", "seed_cursor"),
+                    "strider_task_tree_nodes": ("child_identity", "child_fence", "child_reserved"),
+                }
+                self.description = tuple((name,) for name in columns[sql.split("`")[1]])
             return 1
 
         def fetchone(self):
