@@ -518,3 +518,34 @@ def test_pre_f02_records_remain_read_only(queue_redis):
         group.prepare()
     assert "cooperative_acks" not in queue_inventory(q)
     assert not c.exists(q.key_cooperative_ack_header)
+
+
+@pytest.mark.parametrize("count", [0, 1, 128, 129])
+def test_settlement_view_checks_one_scan_and_invalidates_changed_keys(queue_redis, monkeypatch, count):
+    from strider import diagnostics
+
+    with group_members(queue_redis, count) as (group, a, b):
+        drain(a.queue, count)
+        rows = sealed_records(a, b)
+        seal = rows[0].terminal_receipt["run_result"]["cooperation_seal"]
+        scans = []
+        original = diagnostics.queue_inventory
+
+        def observe(*args, **kwargs):
+            scans.append(1)
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(diagnostics, "queue_inventory", observe)
+        with group.settlement_view(rows, expected_cooperation_seal=seal) as decision:
+            assert decision.inventory.counts["cooperative_acks"] == decision.succeeded == count
+            assert decision.dataset == rows[0].seed_dataset
+            with pytest.raises(TypeError):
+                decision.inventory.counts["processing"] = 1
+            with pytest.raises(TypeError):
+                decision.inventory.missing["cooperative_acks"] = "lost"
+            with pytest.raises(AttributeError):
+                decision.inventory.scope = None
+        assert scans == [1]
+        with pytest.raises(redis.WatchError):
+            with group.settlement_view(rows, expected_cooperation_seal=seal):
+                queue_redis.hset(a.queue.key_prior_failures, "changed", "1")

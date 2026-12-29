@@ -180,7 +180,8 @@ def test_lost_close_without_receipt_is_not_success():
     assert not runner.completed_batches
 
 
-def test_shared_source_attributes_terminal_tasks_to_original_run(stores):
+@pytest.mark.parametrize("loader", ["_load_target", "load_target"])
+def test_shared_source_attributes_terminal_tasks_to_original_run(stores, loader):
     pair, add, _ = stores
     source, _ = pair()
     other, _ = pair()
@@ -209,7 +210,7 @@ def test_shared_source_attributes_terminal_tasks_to_original_run(stores):
             check_task_interval=0.01,
         )
 
-    with patch("strider.control.worker_entry._load_target", return_value=target):
+    with patch(f"strider.control.worker_entry.{loader}", return_value=target):
         rc, _, _, result = _execute_worker_detailed("test:job", "run", {})
     assert rounds == [0, 1]
     assert (rc, result["delivery_status"]) == (1, "failed")

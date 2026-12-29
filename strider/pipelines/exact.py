@@ -81,7 +81,7 @@ class _EvidenceRange:
 
 
 @contextmanager
-def mysql_snapshot(store, run, sinks):
+def mysql_snapshot(store, run, sinks, *, for_send=False):
     if (not isinstance(store, MysqlReceiptStore) or not isinstance(store._db, MysqlDB)
             or not store._db._receipt_endpoint or not sinks or len(sinks) != len(set(sinks))):
         raise ValueError("专项读取要求独占 MySQL 连接和唯一的目标清单")
@@ -90,10 +90,21 @@ def mysql_snapshot(store, run, sinks):
     db = store._db
     conn, cursor = db.get_connection()
     try:
-        cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        mode = "READ WRITE" if for_send else "READ ONLY"
+        cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, " + mode)
         # 与写端相同，显式 begin 使 DBUtils 不会在事务内部重连并重放某次查询。
         conn.begin()
         require_innodb(cursor, store._receipt_table, store.commit_table)
+        if for_send:
+            # 先锁本运行的两个索引范围，再建立一致性读。缺行也必须保护间隙。
+            # 读非索引列以锁住聚簇记录，COUNT(*) 只锁二级索引，不能阻止按主键改业务字段。
+            # NOWAIT 避免与仍在写的事务互等。普通 F11 不增加锁或更改事务属性。
+            for table, index in ((store._receipt_table, "uniq_sink_receipt"), (store.commit_table, "by_sink")):
+                cursor.execute(
+                    f"SELECT MAX(fencing_token) FROM `{table}` FORCE INDEX (`{index}`) WHERE run_id=%s FOR SHARE NOWAIT",
+                    (run,),
+                )
+                cursor.fetchall()
         identity = "SELECT DATABASE(),@@server_uuid,CONNECTION_ID()"
         cursor.execute(identity)
         (database, server, thread), = cursor.fetchall()
@@ -108,6 +119,8 @@ def mysql_snapshot(store, run, sinks):
         def verify(expired):
             cursor.execute(identity)
             (current,) = cursor.fetchall()
+            if for_send and not cursor.connection.server_status & 1:  # SERVER_STATUS_IN_TRANS
+                raise InventoryUnavailable("commit", "lost_read_transaction")
             if tuple(current) != (database, server, thread):
                 raise CommitEvidenceError("只读事务连接变化")
 

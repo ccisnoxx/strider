@@ -15,7 +15,7 @@ Closes the cross-store consistency window between Queue V2 (Redis) and external 
 from abc import ABC, abstractmethod
 from concurrent.futures import Future
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import hashlib
 import inspect
 import re
@@ -25,7 +25,7 @@ import uuid
 import weakref
 
 from pymysql.connections import Connection
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
 
 from strider.core.exceptions import MigrationError
 from strider.core.schema_limits import (
@@ -73,6 +73,29 @@ class CommitResult:
 
 
 @dataclass(frozen=True)
+class MysqlWriteConstraint:
+    table: str
+    write_policy: Optional[str] = None
+    partition_column: Optional[str] = None
+    partition_value: Optional[Union[str, int]] = None
+    surrogate_key: Optional[str] = None
+
+    def validate(self, table, policy, rows):
+        if table != self.table or (self.write_policy and policy.value != self.write_policy):
+            raise ValueError("实际写入表或生效策略与冻结约束不匹配")
+        column = self.partition_column
+        if column:
+            for row in rows:
+                if (column not in row or type(row[column]) is not type(self.partition_value)
+                        or row[column] != self.partition_value):
+                    raise ValueError("业务行缺少冻结分区值或超出分区")
+                if self.surrogate_key and policy.value == "upsert" and any(
+                    key.casefold() == self.surrogate_key.casefold() for key in row
+                ):
+                    raise ValueError("分区 UPSERT 不允许显式传入跨分区自增主键")
+
+
+@dataclass(frozen=True)
 class SinkExecutionContext:
     run_id: str
     request_id: str
@@ -84,6 +107,7 @@ class SinkExecutionContext:
     legacy_native_keys: bool = False
     before_write: Optional[Callable[[], None]] = None
     seed_item_keys: Tuple[str, ...] = ()
+    write_constraint: Optional[MysqlWriteConstraint] = None
 
     def remaining_seconds(self) -> Optional[float]:
         if self.deadline is None:
@@ -1047,6 +1071,7 @@ class IdempotentPipelineWrapper(BasePipeline):
             or f"{inner.__class__.__module__}.{inner.__class__.__qualname__}"
         )
         self._item_key_fn = item_key_fn
+        self._write_constraint: Optional[MysqlWriteConstraint] = None
         self.thread_safe = bool(getattr(inner, "thread_safe", False))
 
     @property
@@ -1083,7 +1108,13 @@ class IdempotentPipelineWrapper(BasePipeline):
             return True
         ctx = get_sink_execution_context()
         if ctx is None:
+            if self._write_constraint is not None:
+                raise ValueError("受控写入缺少事务上下文")
             return _sink_success(writer(items))
+        if self._write_constraint is not None:
+            if not self._uses_transaction:
+                raise ValueError("受控写入缺少事务收据")
+            ctx = replace(ctx, write_constraint=self._write_constraint)
         if ctx.is_cancelled:
             raise TimeoutError(
                 f"Sink {self._pipeline_name} execution cancelled/deadline exceeded before write"

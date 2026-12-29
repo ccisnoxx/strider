@@ -54,6 +54,7 @@ def test_concurrent_creation_precedes_quota(runs, conflicting):
     assert len(accepted) == (4 if conflicting else 8)
     assert sum(r.created for r in accepted) == 1
     stored = runs.get_run("same")
+    assert runs.store.lookup_creation("same") == stored
     assert all(r.record == stored for r in accepted)
     assert stored.parameters == params and stored.created_at > 0
     assert control.AdminRunView(stored)["request_digest"] == stored.request_digest
@@ -108,22 +109,29 @@ def test_lost_response_and_restarted_client(runs, monkeypatch):
 
 @pytest.mark.parametrize("run_id", ["job", "-job"])
 def test_creator_exit_and_start_redelivery_activate_one_worker(runs, tmp_path, run_id):
+    _execute_with_redelivery(runs, tmp_path, run_id)
+
+
+def _execute_with_redelivery(runs, tmp_path, run_id):
     store, queue = runs.store, runs.command_queue
     output = tmp_path / "worker.json"
     params = {"output_file": str(output)}
-    port = store.redis_client.connection_pool.connection_kwargs["port"]
+    options = store.redis_client.connection_pool.connection_kwargs
+    endpoint = {"unix_socket_path": options["path"]} if "path" in options else {
+        "host": "127.0.0.1", "port": options["port"],
+    }
     # 创建方在服务端完成后退出，不保留进程内对象或执行结果。
     code = """
 import json, os, sys, redis
 from strider.control import RedisCommandQueue, RedisRunStore, RunService
-port, namespace, params, digest, run_id = sys.argv[1:]
-client = redis.Redis(host='127.0.0.1', port=int(port))
+endpoint, namespace, params, digest, run_id = sys.argv[1:]
+client = redis.Redis(**json.loads(endpoint))
 service = RunService(RedisRunStore(client, namespace), RedisCommandQueue(client, namespace))
 result = service.create_run_once(run_id, "demo", json.loads(params), digest)
 os._exit(29 if result.created else 30)
 """
     proc = subprocess.run(
-        [sys.executable, "-B", "-c", code, str(port), store.namespace, json.dumps(params), DIGEST, run_id],
+        [sys.executable, "-B", "-c", code, json.dumps(endpoint), store.namespace, json.dumps(params), DIGEST, run_id],
         cwd=ROOT, timeout=15,
     )
     assert proc.returncode == 29
@@ -177,6 +185,8 @@ def test_expired_record_cannot_be_recreated_after_index_and_ack_cleanup(queue_re
         assert time.monotonic() < deadline
         time.sleep(0.01)
     assert runs.list_runs() == []
+    with pytest.raises(control.RunCreationUnconfirmedError):
+        runs.store.lookup_creation("old")
     queue_redis.zrem(runs.command_queue._acked_key, cmd.command_id)
     with pytest.raises(control.RunCreationUnconfirmedError):
         service(queue_redis, namespace).create_run_once("old", "demo", {}, DIGEST)
@@ -282,3 +292,26 @@ def test_no_nonatomic_fallback(runs):
         with pytest.raises(ValueError):
             control.RunService(store, queue).create_run_once("id", "demo", {}, DIGEST)
         assert store.get("id") is None and queue.stats() == control.CommandQueueStats()
+
+
+def test_empty_lookup_cannot_prove_unpublished_after_control_rollback(tmp_path):
+    """执行后回档与调用前中断可见同一个空控制视图，外部输出已经发生。"""
+    import shutil
+
+    from test_diagnostics_inventory import local_redis
+
+    before = tmp_path / "before"
+    before.mkdir()
+    namespace = "rollback_" + uuid4().hex
+    with local_redis(tmp_path) as client:
+        runs = service(client, namespace)
+        assert client.save()
+        shutil.copyfile(tmp_path / "dump.rdb", before / "dump.rdb")
+        assert runs.get_run("job") is None and runs.command_queue.stats() == control.CommandQueueStats()
+        _execute_with_redelivery(runs, tmp_path, "job")
+        assert runs.get_run("job").status == control.RunStatus.SUCCEEDED
+    with local_redis(before) as client:
+        restored = service(client, namespace)
+        assert restored.store.lookup_creation("job") is None
+        assert restored.get_run("job") is None and restored.command_queue.stats() == control.CommandQueueStats()
+        assert len((tmp_path / "worker.json").read_text().splitlines()) == 1

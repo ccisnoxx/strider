@@ -52,7 +52,7 @@ _LUA_DIR = Path(__file__).resolve().parent / "lua"
 _RUN_OUTCOME_LUA = """
 -- The field boundary is a byte count, not a delimiter restriction on caller IDs.
 -- Only success resolves an uncertain write. Inventory and receipts track physical failures.
-local function record_outcome(key, payloads, id, meta, state, token, cooperation)
+local function record_outcome(key, payloads, id, meta, state, token, cooperation, output)
     local raw = redis.call('HGET', payloads, id)
     local ok, body = pcall(cjson.decode, raw or '')
     local run = ok and type(body) == 'table' and body.run_id
@@ -73,9 +73,29 @@ local function record_outcome(key, payloads, id, meta, state, token, cooperation
     end
     -- A parked legacy generation can outlive its ledger. Preserve its original
     -- evidence when present, even after the delivery receipt was consumed.
-    redis.call(token and 'HSET' or 'HSETNX', key, ref, cjson.encode({state=state, lease_token=token, cooperation=cooperation}))
+    redis.call(token and 'HSET' or 'HSETNX', key, ref, cjson.encode({state=state, lease_token=token, cooperation=cooperation, output=output}))
     return ref
 end
+"""
+
+_FREEZE_OUTPUT = """
+local rid = ARGV[1]
+local raw = redis.call('HGET', KEYS[1], rid)
+if not raw then return 0 end
+local lease = cjson.decode(raw)
+if lease.lease_token ~= ARGV[2] or lease.cooperation then return 0 end
+local meta = cjson.decode(redis.call('HGET', KEYS[2], rid))
+local body = cjson.decode(redis.call('HGET', KEYS[3], rid))
+if body.request_id ~= rid or body.run_id ~= ARGV[3] or not meta.generation
+    or meta.generation ~= lease.generation then return -1 end
+local output = meta.output or {plan=ARGV[4], generation=meta.generation, request_id=rid, fences={}}
+if output.plan ~= ARGV[4] or output.generation ~= meta.generation or output.request_id ~= rid then return -1 end
+if output.fences[#output.fences] ~= lease.fencing_token then
+    table.insert(output.fences, lease.fencing_token)
+end
+meta.output = output
+redis.call('HSET', KEYS[2], rid, cjson.encode(meta))
+return 1
 """
 
 # 进度键独立过期，不能以暂存当时仍存在的键反推从未发生过的交付。
@@ -1097,6 +1117,8 @@ class RedisLeaseQueue(QueueBackend):
         self.key_cooperation = f"{prefix}:cooperation"
         self.key_cooperative_acks = f"{prefix}:cooperative_acks"
         self.key_cooperative_ack_header = f"{prefix}:cooperative_ack_header"
+        self.output_scope = None
+        self.retain_output_proof = True
         self._member_grant: Optional[Callable[[], str]] = None
         self._member_owner: Optional[str] = None
         self.key_lease = f"{prefix}:lease"
@@ -2117,6 +2139,22 @@ return {st, raw and cjson.decode(raw).root_identity or ''}
         )
         return int(res) == 1
 
+    @property
+    def tracks_output(self):
+        return self.output_scope is not None and self._member_grant is None
+
+    def freeze_output(self, lease, run, kind, digest, counts):
+        """副作用前绑定本代义务。复用租约重试不会重复登记 fence。"""
+        plan = json.dumps([1, self.output_scope, run, kind, digest, counts],
+                          ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        status = self._call_redis(
+            self._redis.eval, _FREEZE_OUTPUT, 3, self.key_lease, self.key_meta, self.key_payload,
+            lease.request_id, lease.lease_token, run, plan,
+        )
+        if status == -1:
+            raise TaskResultConflictError("重试改变了本代已冻结的输出义务")
+        return status == 1
+
     def ack(self, request_id: str, lease_token: str) -> bool:
         self._validate_identifier(request_id, "request_id")
         res = self._call_redis(
@@ -2149,6 +2187,8 @@ return {st, raw and cjson.decode(raw).root_identity or ''}
                 int(self.governance.max_completed_tombstones or 0),
                 self._dead_letter_ttl_arg(),
                 self._member_grant() if self._member_grant else "",
+                int(self.tracks_output),
+                int(self.retain_output_proof),
             ],
         )
         return int(res) == 1

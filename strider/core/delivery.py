@@ -504,6 +504,11 @@ class TaskResultManager:
                         has_staged_events=has_staged_events,
                     ):
                         return PreparedLeaseOutput(status="stale")
+                if (getattr(queue, "tracks_output", False)
+                        and not queue.freeze_output(lease, self.context.run_id, "validation_skipped", "", {})):
+                    lease.is_stale = True
+                    self.context.record_stale()
+                    return PreparedLeaseOutput(status="stale")
                 if queue.ack(lease.request_id, lease.lease_token):
                     self.context.record_success()
                     self.context.notify_task_finished(lease.request_id, "succeeded", lease_token=lease.lease_token)

@@ -854,7 +854,7 @@ Docker 的 `strider.run_id`、`strider.owner_epoch` 和 `strider.launch` 三个�
 - `page = view.read(cursor, budget=budget)`。首个 cursor 为 None，后续严格使用上页返回的 cursor。每页给出 rows、cursor、complete、reason、response_bytes 和最终 seal。view.total 是本次冻结的行数。会话以随机 ID 及位置限定游标，单消费方顺序使用。只在同一仍打开的会话中续读。监视和事务仍有效时，超时或额度用尽返回未完成和断点，补新预算继续。若终检 EXEC 已解除监视后才超时，抛出 `InventoryUnavailable`，必须重读。关闭、断连、重启、错页、跨视图及任何校验失败须废弃全部暂存并从头重读，不能拼接另一份快照。
 - `ReadBudget(max_rows=50000, max_bytes=67108864, seconds=2.5)` 可跨多页共用。首读开始计时，限制交付行数和紧凑 UTF-8 JSON 行（含换行）字节。每页 1～5000 行且至多 4 MiB。给定额度放不下下一行时不越过该行。在取数操作之间、转换前、逐行交付及独立的本地集合核对查询之间检查时间。预算续读保留已完成的检查，不能打断在途 I/O、单条查询或已启动的有界单页转换。底层仍须配置超时。建立视图含查表及边界读取，另计入端到端测量。只在下一次读确认已消费末批并通过终检时返回空终页、complete=True 及 seal。此前各页全是暂存证据。
 - Redis 需要 6.0.9 及以上的 [WATCH 到期语义](https://redis.io/docs/latest/develop/using-commands/transactions/)。先 WATCH 全部相关槽，沿 F05 拓扑读取各物理 ready、delayed 和唯一 completed。固定分片、带、状态和 ZSET 分值/成员顺序，使用被监视的排名窗口。核实索引、路由和互斥。pending 逐条按 V2 解码并验证运行和请求 ID，返回实际正文 SHA-256，不回传敏感正文。completed 仅证当前保留 ID，历史正文不可推断。可传 `SeedPrefix(generation, dataset, count)` 核验 F04 已证投种前缀、反向映射、实际请求集合和仍存在的正文。收尾逐槽 EXEC，监视期覆盖共同读取区间，任意页间写入、同量替换、过期、淘汰或进程变化均不能拼出成功。
-- MySQL 在一个独占、显式 [REPEATABLE READ 只读事务](https://dev.mysql.com/doc/refman/8.0/en/innodb-consistent-read.html)内按 sink 依次以 commit_id 和收据 id 严格续查，核验 InnoDB、真实 DML 指标、首收据、合法拆批及每个请求/围栏的精确预留。事务后发生的写入只在新视图可见。组合读取在 Redis 监视区间中建立 SQL 快照，验证各 sink 请求集合一致、completed 包含于已提交、已提交包含于 pending 与 completed 并集。只读事实不替代 Console 的业务裁决。中间比对使用会话私有的临时磁盘索引，退出释放，不新增持久表、队列键或写端。
+- MySQL 在一个独占、显式 [REPEATABLE READ 只读事务](https://dev.mysql.com/doc/refman/8.0/en/innodb-consistent-read.html)内按 sink 依次以 commit_id 和收据 id 严格续查，核验 InnoDB、真实 DML 指标、首收据、合法拆批及每个请求/围栏的精确预留。事务后发生的写入只在新视图可见。组合读取在 Redis 监视区间中建立 SQL 快照，验证已提交包含于 pending 与 completed 并集。旧记录要求各 sink 请求集合一致、completed 包含于已提交。新记录按下述逐请求证明核实。只读事实不替代 Console 的业务裁决。中间比对使用会话私有的临时磁盘索引，退出释放，不新增持久表、队列键或写端。
 - 终页封存绑定来源、运行、范围、各段行数和全部规范明细的顺序摘要。传入事先库外冻结的 expected_seal 时要求完全一致。任何缺口抛 InventoryUnavailable，禁止补零。完整性限本次可验证的物理视图，不能证明在读前被同时删除的全部历史。无领取历史的空库或仅有待领取请求可报告当前集合，缺失淘汰基线仍原样标为未知。历史准入仍须外部冻结身份、代次、数据集连续性及所需证据。库外对照、目标表和业务预期、归档与最终放行由 Console 负责。
 
 专项读取示例中，调用方按页暂存，退出上下文成功且已取得终页证明后才采纳。不要让事务或 WATCH 跨长期等待。单次会话需要每个被观察的物理队列及协调器各一条连接，另留库存查询连接。关闭上下文释放资源，部署或回退前关掉在途会话，无持久化迁移。
@@ -921,3 +921,34 @@ def build_catalog_executor(*, run_id: str, parameters: dict, stop_event):
 | `STRIDER_USER` | 指定代码生成模板的默认作者名 |
 | `STRIDER_PYPI_SIMPLE_URL` | 可选私有 PyPI Simple 索引地址，用于 CLI 新版本检查 |
 | `STRIDER_MYSQL_TEST_*` | MySQL 8 集成测试环境变量前缀（`HOST` / `PORT` / `DB` / `USER` / `PASS`） |
+
+## Console 配对候选的补充接口（未发布）
+
+这些接口随工作树候选提供。既有 1.0.0a5 制品不含全部入口。版本号相同也须同时核验包内容、原生方法和调用签名。旧接口的缺证结果保持有效，不能据此补造新事实。
+
+| 入口 | 输入与保证 | 读取成本和使用范围 |
+| --- | --- | --- |
+| `strider.exact_view.verify_receipt_batches(runtime_run_id, sink_id, commits, receipts)` | 接受单目标完整提交和按正主键严格递增的收据，核对请求、围栏、批首、数量和重复项。成功返回 None，缺证抛 InventoryUnavailable | 调用方负责冻结范围、提交解码和同一只读快照。两组输入各消费一次，临时 SQLite 索引随调用关闭，不提供跨轮封存 |
+| `strider.runtime_bindings` | `describe_mysql_sinks` 返回静态目标、策略、证据表和借用的池。`verify_task_runner`、`describe_task_source`、`describe_batch`、`standard_not_due_path` 核对已装配的任务执行器、派发、批次和回调。`describe_redis` 返回与队列同命名空间且绑定本次运行的事件库存 | 不创建表或领取任务。调用方核实物理库、数据集、进程和冻结值，不关闭借用的池。事件读取有 Redis 开销 |
+| `strider.runtime_bindings.close_unstarted_worker(worker)` | 仅供工厂创建后、启跑前预检结束或拒绝时调用一次。默认 TaskSpider / BatchSpider 释放运行上下文和自建派发、任务源及批次资源 | 借用对象由原持有者释放。自定义 close 保留其清理责任。不得用在 run_blocking 开始后或替代正常退出清理 |
+| `strider.runtime_bindings.bind_mysql_writes(context, constraints)` | 在首次执行前按全部静态 sink ID 绑定 `strider.pipelines.receipt.MysqlWriteConstraint`。写端在事务中检查实际预留行和生效策略，含 UpdateItem、分区列、显式自增主键 | 约束仅作用于本次执行包装器，重复绑定会拒绝。不能替代库表和唯一索引预检 |
+| `strider.control.worker_entry.load_target(spec)`、`connect_worker_store(config)` | 前者解析 Worker 的 module:callable，后者按启动配置返回控制存储和客户端，失败返回两个 None | 仅在受信 Worker 启动路径使用，导入工厂会执行模块顶层代码。调用方负责关闭客户端 |
+| `RedisRunStore.lookup_creation(run_id)` | 同次读取原记录、永久预留及创建索引。记录和预留不完整抛 RunCreationUnconfirmedError，三者均空返回 None | 空读不能证明未调用。仍由 create_run_once 原子核对历史、身份和配额，平台另证发送权 |
+| `RedisCooperation.verify_prepared(source=...)` | 核实指定进程中组身份、开放屏障、投种和 ACK 头均为发送前状态。失败抛 ValueError 或存储异常 | 单次事务批读，只能在受监视的精确视图内用于跨读判断，不能证明组成功 |
+| `RedisCooperation.settlement_view(records, expected_cooperation_seal=...)` | 复用 settle 本轮唯一 ACK 核验，返回带只读 inventory 和 dataset 的判定或 None。取消组只用 `strider.diagnostics.queue_inventory_guard(queue)` 核对在途库存 | 单物理队列，稳定轮一次全量扫描。调用方同时监视身份及 Outbox。仅上下文正常退出后采纳，键或连接变化即丢弃，不跨轮缓存 |
+
+旧队列的精确恢复仍要求各目标请求集合相同、已完成请求有提交、提交有对应收据。多目标优先报告 `different_sink_requests`，另有 `completed_without_commit` 与 `missing_receipts`。完成记录无法证明某个请求本应无输出、仅投递部分目标或校验跳过。没有逐请求证明时保持拒绝。
+
+
+#### 普通 Redis Spider 的恢复发送边界
+
+- `exact_view(..., send_keys=())` 启用发送检查。默认 `None` 保留普通快照语义。仅支持单 RedisLeaseQueue 和 Redis 6.0.9 以上，调用方传入同库的数据集身份及相关事件键。两条独立 WATCH 都在取证前建立。完整读取取得 seal 后，在同一上下文内于消费许可前和发出控制请求前分别调用一次 `view.verify_send()`。每次核对连接、实例和 Redis 时间，最早完成时间加冻结 TTL 到点即失效，不能以没有新写入推定仍有效。关闭、未完整读取、次数耗尽或异常后均不得沿用旧结论。
+- 配套 MySQL 8 InnoDB 使用 REPEATABLE READ 专用事务，在一致性读取前对两张标准账本的运行范围做共享锁定读，覆盖聚簇记录和间隙。NOWAIT 遇到竞争拒绝本轮。调用方保留原截止，控制创建调用返回或抛错后即退出上下文，不能跨请求缓存。后台普通读取保持只读。
+- `create_run_once(..., before_publish=..., attachments=...)` 的可选回调在前序查询与入参编码后、EVAL 前执行。仅受监视的恢复后继可附带本命名空间和本运行的扩展键、字节内容与正整数 TTL（秒）。同一脚本创建，幂等命中不改旧附件。回调失败无创建，发送后丢回包仍需按原 ID 查证。最后一次 EXEC 与控制请求到达之间不提供跨存储原子性。
+- 逐请求封存包含成功尝试身份摘要，旧版 seal 不能复用。先用原配对排空在途和旧工单，再同时升级读写端、Console 与 Worker。回退也须用当前配对排空并隔离新旧运行，禁止重写历史证据。旧模式继续遵守原限制。
+
+#### 逐请求输出 v1 与后台收据续读
+
+- 普通单 Redis 租约队列的两端在首次领取前和 F11 读前调用 `strider.runtime_bindings.bind_output_routes(queue, resources, *, retain_proof=True)`，传入同一组数据集代次、队列和事件资源键。仅适用于已验证的静态事务路由。绑定分段之后、子请求和业务写入之前冻结每目标预期行数、请求代次、结果摘要和允许的围栏。重试改变义务即拒绝。默认 ACK 在运行结果中按请求索引保存终态证明，独立基线 `1:output:v1` 防止丢证后降级。索引和证明随运行结果保留。首次读取也在同一 WATCH 视图内分段反查终态、输出索引和完成墓碑，HSCAN 的 COUNT 提示为 128，开销随结果哈希大小增长，超时不得采纳未完成结果。F11 按请求校验目标、行数、围栏和真实拆批，显式空或校验跳过不得有提交。未 ACK 的冻结义务暂不接续。切换前停写排空，旧墓碑与新证明禁止混用。协作组和任务队列不启用此扩展。
+- 仅明确不做原地恢复的全新运行可以在读写两端绑定 `retain_proof=False`。交付前的冻结调用和 ACK 时的代次、围栏、成功结果校验仍执行。同一队列对象禁止更换策略，已标记 v1 的队列拒绝减写 ACK。成功后不保留输出证明及其反向索引，仍写成功尝试和墓碑。不要借此切换已有运行或复用旧命名空间。
+- [receipt_progress](../strider/pipelines/receipt_progress.py) 仅用于标准 InnoDB 收据表。停写窗口显式安装一次 `install_receipt_epoch(cursor)`，创建一个版本行和两个 [AFTER 触发器](https://dev.mysql.com/doc/refman/8.0/en/create-trigger.html)。UPDATE、DELETE 与版本变化同事务，正常 INSERT 无额外写入。只读调用方需在同一 RR 快照核实实例、库、目标、唯一键、全量行数及提交，再以 `receipt_epoch(cursor)` 和上述范围构造 `ReceiptProgress`。标记缺失时重读。只对有序、连续、数量已核实的页面调用 consume，累计数达总量且无欠账、终检通过才可使用计数。检查点由可信归档保存，摘要用于校验完整性。适用范围不含外键级联、DDL、TRUNCATE、备份恢复或异库切换，这些操作前停写排空，维护后重新初始化版本。回退先排空在途任务，保留现有证据。该机制不改变 F11 会话游标的寿命。

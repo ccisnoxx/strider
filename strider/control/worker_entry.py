@@ -37,7 +37,8 @@ from strider.utils.log import log
 from strider.utils.redact import redact_exception
 
 
-def _load_target(target_spec: str) -> Callable:
+def load_target(target_spec: str) -> Callable:
+    """按 Worker 原生规则解析 module:callable，不创建运行实例。"""
     if ":" not in target_spec:
         raise ValueError(f"Invalid target spec {target_spec!r}; expected 'module.path:callable'")
     module_name, attr_name = target_spec.split(":", 1)
@@ -48,6 +49,11 @@ def _load_target(target_spec: str) -> Callable:
     if not callable(target):
         raise TypeError(f"Target {target_spec!r} is not callable")
     return target
+
+
+# 既有 Worker 测试和嵌入方使用此替换点。
+def _load_target(target_spec: str) -> Callable:
+    return load_target(target_spec)
 
 
 def _atomic_write_json(path: str, payload: Dict[str, Any]) -> None:
@@ -76,8 +82,8 @@ def _readline_with_timeout(stream: Any, timeout: float) -> Optional[str]:
         return None
 
 
-def _connect_worker_store(store_config: Optional[Dict[str, Any]]):
-    """Connect to the authoritative RunStore (RedisRunStore) if configured via stdin."""
+def connect_worker_store(store_config: Optional[Dict[str, Any]]):
+    """从 Worker 启动配置打开控制存储和客户端。失败返回两个 None，调用方负责关闭客户端。"""
     if not isinstance(store_config, dict) or store_config.get("type") != "redis":
         return None, None
     try:
@@ -135,6 +141,10 @@ def _connect_worker_store(store_config: Optional[Dict[str, Any]]):
             redact_exception(exc),
         )
         return None, None
+
+
+def _connect_worker_store(store_config: Optional[Dict[str, Any]]):
+    return connect_worker_store(store_config)
 
 
 def _try_extract_run_result_dict(val: Any) -> Optional[Dict[str, Any]]:
