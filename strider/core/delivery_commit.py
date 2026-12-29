@@ -301,7 +301,7 @@ class CommitCoordinator:
         lease = task.lease
 
         if getattr(queue, "tracks_output", False):
-            counts = {}
+            counts: Dict[str, int] = {}
             for bucket in buckets:
                 targets = bucket["_targets"]
                 if targets.custom or (bucket["rows"] and not targets.static):

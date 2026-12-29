@@ -97,6 +97,8 @@ class _SqliteMysqlDispatchAdapter:
 
     def __init__(self):
         self._conn = sqlite3.connect(":memory:", check_same_thread=False)
+        # 不同游标仍共享同一事务，借出连接期间必须独占到提交或回滚完成。
+        self._transaction_lock = threading.Lock()
 
     @staticmethod
     def _translate(sql: str) -> str:
@@ -127,13 +129,12 @@ class _SqliteMysqlDispatchAdapter:
         return s.replace("%s", "?")
 
     def execute(self, sql: str, params=()):
-        cur = self._conn.cursor()
+        conn, cur = self.get_connection()
         try:
-            cur.execute(self._translate(sql), params)
-            self._conn.commit()
-            return cur.rowcount
+            with conn:
+                return cur.execute(sql, params)
         finally:
-            cur.close()
+            self.close_connection(conn, cur)
 
     def get_connection(self):
         adapter = self
@@ -143,10 +144,18 @@ class _SqliteMysqlDispatchAdapter:
                 super().execute(adapter._translate(sql), args)
                 return self.rowcount
 
-        return self._conn, self._conn.cursor(factory=_Cursor)
+        self._transaction_lock.acquire()
+        try:
+            return self._conn, self._conn.cursor(factory=_Cursor)
+        except BaseException:
+            self._transaction_lock.release()
+            raise
 
     def close_connection(self, conn, cursor):
-        cursor.close()
+        try:
+            cursor.close()
+        finally:
+            self._transaction_lock.release()
 
     def close(self):
         self._conn.close()
