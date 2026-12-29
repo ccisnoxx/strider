@@ -713,3 +713,40 @@ def test_switch_before_first_intent_never_initializes_two_queues(runs, tmp_path)
         assert executor.seed_start_requests() == 2
         assert_payloads(queue, key, "ab")
     assert runs.get_run("third").seed_dataset == dataset
+
+
+def test_guarded_recovery_publishes_attachments_once_on_cold_cache(runs, queue_redis, monkeypatch):
+    fail_after_activation(runs, activate(runs, create(runs, "root").record))
+    keys = [f"{runs.store.namespace}:console:{kind}:child" for kind in ("profile", "directive")]
+
+    def publish(check, data):
+        return runs.create_run_once(
+            "child", "demo", {}, "d", PLAN, "root", before_publish=check,
+            attachments=tuple((key, data, 60) for key in keys),
+        )
+
+    def reject():
+        raise RuntimeError("expired")
+
+    with pytest.raises(RuntimeError, match="expired"):
+        publish(reject, b"stale")
+    assert not queue_redis.exists(*keys) and not runs.get_run("child")
+    assert runs.command_queue.stats().pending == 0
+
+    calls = []
+    original = queue_redis.execute_command
+
+    def trace(*args, **kwargs):
+        calls.append(args[0])
+        return original(*args, **kwargs)
+
+    def cold():
+        queue_redis.script_flush()
+        monkeypatch.setattr(queue_redis, "execute_command", trace)
+
+    assert publish(cold, b"current").created
+    assert calls[0] == "EVAL"
+    assert not publish(lambda: None, b"changed").created
+    assert all(0 < queue_redis.ttl(key) <= 60 for key in keys)
+    assert all(value in (b"current", "current") for value in queue_redis.mget(keys))
+    assert runs.command_queue.stats().pending == 1

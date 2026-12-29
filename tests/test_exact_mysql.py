@@ -204,3 +204,137 @@ def test_pause_between_coverage_checks(ledger, queue_redis):
         assert consume(view, pos) == ([], seal)
         assert sum("balances WHERE remaining" in s for s in statements) == 1
         assert any("COUNT(DISTINCT sink)" in s for s in statements)
+
+
+@pytest.mark.parametrize("second, reason", [(3, None), (2, "overlapping_batch"), (1, "invalid_batch"),
+                                            (4, "orphan_receipt")])
+def test_caller_snapshot_split(ledger, second, reason):
+    from strider.exact_view import verify_receipt_batches
+    from strider.pipelines.receipt_progress import ReceiptProgress
+
+    db, _, store, _ = ledger
+    assert write(ledger, [(1, 1), (2, 1)], ["a", "b"]).ok
+    assert write(ledger, [(3, 1)], ["c"]).ok
+    with mysql_view(ledger) as view:
+        rows, _ = consume(view)
+    commits = [r for r in rows if r["kind"] == "commit"]
+    receipts = [r for r in rows if r["kind"] == "receipt"]
+    next(r for r in commits if r["receipt_reserved_count"] == 1)["first_receipt_id"] = second
+
+    def resume(commits, receipts):
+        rows = [(r["receipt_id"], r["request_id"], r["fencing_token"], r["item_key"]) for r in receipts]
+        state = ReceiptProgress(commits, scope=["Run"], total=len(rows))
+        state.consume(rows[:1])
+        state = ReceiptProgress(commits, scope=["Run"], total=len(rows), prior=state.checkpoint())
+        state.consume(rows[1:])
+        assert state.seen == 3 and not state.open
+
+    if reason:
+        with pytest.raises(InventoryUnavailable, match=reason):
+            verify_receipt_batches("Run", "default:sink", commits, receipts)
+        with pytest.raises(InventoryUnavailable, match="duplicate_start" if second == 1 else reason):
+            resume(commits, receipts)
+    else:
+        resume(commits, receipts)
+        verify_receipt_batches("Run", "default:sink", reversed(commits), iter(receipts))
+        for change in ({"request_id": "wrong"}, {"fencing_token": receipts[0]["fencing_token"] + 1}):
+            wrong = [dict(receipts[0], **change), *receipts[1:]]
+            with pytest.raises(InventoryUnavailable, match="wrong_first_receipt"):
+                resume(commits, wrong)
+            with pytest.raises(InventoryUnavailable, match="wrong_first_receipt"):
+                verify_receipt_batches("Run", "default:sink", commits, wrong)
+        # 第二个请求在第一个请求的两条收据之间完成，首批余额跨轮保留。
+        mixed = [dict(c, first_receipt_id=2, request_id="other") if c["first_receipt_id"] == 3 else c
+                 for c in commits]
+        interleaved = [receipts[0], dict(receipts[1], request_id="other"), receipts[2]]
+        resume(mixed, interleaved)
+        verify_receipt_batches("Run", "default:sink", mixed, interleaved)
+        # 跨轮入口已知收据总数，可在消费前发现总量不符。F11 在最后核对余额。
+        with pytest.raises(InventoryUnavailable, match="receipt_mismatch"):
+            resume(mixed, interleaved[:-1])
+        with pytest.raises(InventoryUnavailable, match="missing_receipts"):
+            verify_receipt_batches("Run", "default:sink", mixed, interleaved[:-1])
+        with pytest.raises(InventoryUnavailable, match="invalid_identity"):
+            verify_receipt_batches("run", "default:sink", commits, receipts)
+        with pytest.raises(InventoryUnavailable):
+            verify_receipt_batches("Run", "default:sink", commits, reversed(receipts))
+
+
+@pytest.mark.parametrize("fault", ["none", "missing", "partial", "foreign_fence", "false_empty"])
+def test_proven_sparse_routes(ledger, queue_redis, fault):
+    from strider.runtime_bindings import bind_output_routes
+    from test_console_exact_view import payload
+    from strider.queue import RedisLeaseQueue
+    from uuid import uuid4
+
+    q = RedisLeaseQueue(uuid4().hex + ":Run", redis_client=queue_redis)
+    bind_output_routes(q, ["dataset:1"])
+    for rid, kind in [("empty", "empty"), ("skipped", "validation_skipped"), ("request", "routed")]:
+        assert q.enqueue(rid, payload(rid, "Run"))
+        lease, = q.claim("w")
+        counts = {"left": 2 if fault == "partial" else 1} if kind == "routed" else {}
+        if kind == "routed" and fault == "false_empty":
+            kind, counts = "empty", {}
+        assert q.freeze_output(lease, "Run", kind, "digest", counts)
+        if rid == "request" and fault != "missing":
+            token = lease.fencing_token + int(fault == "foreign_fence")
+            assert write(ledger, [(1, 2)], ["a"], sink="left", token=token).ok
+        assert q.ack(rid, lease.lease_token)
+    with exact_view("Run", queue=q, receipt_store=ledger[2], sink_ids=("left", "right")) as view:
+        if fault == "none":
+            assert len(consume(view)[0]) == 5
+        else:
+            with pytest.raises(InventoryUnavailable, match="output_mismatch"):
+                consume(view)
+
+
+def test_receipt_checkpoint_interleaved_split_and_restart():
+    from strider.pipelines.receipt_progress import ReceiptProgress
+
+    commits = [dict(first_receipt_id=first, request_id=rid, fencing_token=1, receipt_reserved_count=n)
+               for first, rid, n in [(1, "a", 2), (2, "b", 1), (5, "a", 1)]]
+    scope = ["server", "db", "run", "sink", "v1"]
+    state = ReceiptProgress(commits, scope=scope, total=4)
+    state.consume([(1, "a", 1, "i"), (2, "b", 1, "j")])
+    saved = state.checkpoint()
+    assert saved["open"] == [["a", 1, 1]]
+    assert ReceiptProgress(commits, scope=scope + [2], total=4, prior=saved).seen == 0
+    assert ReceiptProgress(commits, scope=scope, total=4, prior=dict(saved, after=5)).seen == 0
+    resumed = ReceiptProgress(commits, scope=scope, total=4, prior=saved)
+    with pytest.raises(InventoryUnavailable):
+        resumed.consume([(2, "b", 1, "j")])
+    with pytest.raises(InventoryUnavailable):
+        resumed.consume([(5, "a", 1, "k")])
+    resumed.consume([(4, "a", 1, "k"), (5, "a", 1, "l")])
+    assert resumed.seen == 4 and not resumed.open
+
+
+def test_guarded_send_holds_ledger_only_until_exit(ledger, queue_redis):
+    from pymysql import MySQLError
+    from strider.queue import RedisLeaseQueue
+    from test_console_exact_view import payload
+    from uuid import uuid4
+
+    db, _, reader, _ = ledger
+    assert write(ledger, [(1, 1)], ["key"]).ok
+    q = RedisLeaseQueue(uuid4().hex + ":Run", redis_client=queue_redis)
+    assert q.enqueue("request", payload("request", "Run"))
+    lease, = q.claim("w")
+    assert q.ack("request", lease.lease_token)
+    with mysql_view(ledger, queue=q, send_keys=()) as view:
+        consume(view)
+        view.verify_send()
+        conn, cur = db.get_connection()
+        try:
+            conn.begin()
+            for table in (reader._receipt_table, reader.commit_table):
+                with pytest.raises(MySQLError) as blocked:
+                    cur.execute(f"SELECT * FROM `{table}` FORCE INDEX (PRIMARY) WHERE run_id='Run' FOR UPDATE NOWAIT")
+                    cur.fetchall()
+                assert blocked.value.args[0] == 3572
+        finally:
+            conn.rollback()
+            db.close_connection(conn, cur)
+        view.verify_send()
+    db.execute(f"UPDATE `{reader._receipt_table}` SET item_key='changed' WHERE item_key='key'")
+    assert reader._db.find(f"SELECT item_key FROM `{reader._receipt_table}`")[0][0] == "changed"

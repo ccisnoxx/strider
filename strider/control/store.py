@@ -1549,12 +1549,15 @@ local counts, previous = KEYS[17], KEYS[18]
 if counts then
     local frozen = redis.call('HGET', counts, ARGV[9])
     if frozen and frozen ~= ARGV[10] then return -4 end
-    if ARGV[13] then
+    if not previous and ARGV[13] then
         local group = redis.call('HGET', counts, ARGV[13])
         if group and group ~= ARGV[14] then return -5 end
     end
     if previous then
         if not frozen or ARGV[11] == '' or redis.call('GET', previous) ~= ARGV[11] then return -4 end
+        for i = 19, #KEYS do
+            if redis.call('EXISTS', KEYS[i]) == 1 then return -3 end
+        end
         -- 历史读端有默认值，原记录丢字段不能解释为已释放、无后继或无待核投种。
         local prior = cjson.decode(ARGV[11])
         if prior.successor_run_id ~= cjson.null or prior.owner_lease_expires_at ~= cjson.null
@@ -1634,12 +1637,21 @@ if once_ids then
         publish_start()
         pushed = true
         if counts then redis.call('HSETNX', counts, ARGV[9], ARGV[10]) end
-        if ARGV[13] then redis.call('HSETNX', counts, ARGV[13], ARGV[14]) end
+        if previous then
+            -- 后继附件与 START 同时可见，重入、冲突与配额拒绝均不改动它们。
+            for i = 19, #KEYS do
+                local p = 13 + 2 * (i - 19)
+                redis.call('SET', KEYS[i], ARGV[p], 'EX', ARGV[p + 1])
+            end
+        elseif ARGV[13] then
+            redis.call('HSETNX', counts, ARGV[13], ARGV[14])
+        end
         redis.call("SET", run_key, encoded)
         if previous then redis.call('SET', previous, ARGV[12], 'KEEPTTL') end
     end)
     if not ok then
         redis.call("DEL", run_key)
+        for i = 19, #KEYS do redis.call('DEL', KEYS[i]) end
         -- Preflight established that these entries were absent. Nothing can
         -- interleave with our RPUSH, so only our own list tail can be removed.
         redis.call("SREM", target_status_key, run_id)
@@ -2852,6 +2864,8 @@ class RedisRunStore(RunStore):
         recovery_plan: Optional[RecoveryPlan] = None,
         previous_control_run_id: Optional[str] = None,
         cooperation: Optional[CooperationPlan] = None,
+        before_publish: Optional[Callable[[], None]] = None,
+        attachments: Tuple[Tuple[str, bytes, int], ...] = (),
     ) -> Optional[RunCreationResult]:
         """原子创建并发布 START。有摘要时返回创建或重入的记录，旧入口仍返回 None。"""
         if (
@@ -2899,20 +2913,28 @@ class RedisRunStore(RunStore):
             record, recovery_args = self._prepare_recovery(
                 record, recovery_plan, previous_control_run_id, keys
             )
-        res = self._script_create_and_publish(
-            keys=keys,
-            args=[
-                record.run_id,
-                self._encode_record(record),
-                quota_arg,
-                self._ttl_arg(),
-                start_cmd.command_id,
-                safe_dumps(start_cmd.to_dict()),
-                max(1, int(start_cmd.max_attempts or 5)),
-                command_queue._acked_ttl,
-                *recovery_args,
-            ],
-        )
+        if attachments:
+            if not previous_control_run_id or not recovery_plan or not before_publish:
+                raise ValueError("只有受监视的恢复后继可随 START 发布附件")
+            for key, payload, ttl in attachments:
+                # 扩展键必须归属本次控制命名空间和运行，不能指向框架内部 sc:{...} 索引。
+                if (not key.startswith(self.namespace + ":") or not key.endswith(":" + record.run_id)
+                        or key.startswith("sc:{") or key in keys or type(ttl) is not int or ttl <= 0
+                        or not isinstance(payload, bytes)):
+                    raise ValueError("无效的 START 附件")
+                keys.append(key)
+                recovery_args.extend((payload, ttl))
+        args = [
+            record.run_id, self._encode_record(record), quota_arg, self._ttl_arg(),
+            start_cmd.command_id, safe_dumps(start_cmd.to_dict()),
+            max(1, int(start_cmd.max_attempts or 5)), command_queue._acked_ttl, *recovery_args,
+        ]
+        if before_publish is not None:
+            # 前序 GET 可能等待。直接 EVAL，避免冷缓存下 NOSCRIPT → LOAD → 再次发送。
+            before_publish()
+            res = self._redis.eval(_RUN_CREATE_AND_PUBLISH_LUA, len(keys), *keys, *args)
+        else:
+            res = self._script_create_and_publish(keys=keys, args=args)
         if res == -2:
             raise RunAlreadyExistsError(f"Run already exists: {record.run_id!r}")
         if res == -1:
@@ -2960,6 +2982,25 @@ class RedisRunStore(RunStore):
         ):
             raise RunIdentityConflictError("控制 ID 已绑定不同的请求身份")
         return RunCreationResult(record=stored, created=response[0] == 1)
+
+    def lookup_creation(self, run_id: str) -> Optional[RunRecord]:
+        """同一快照核对原记录与永久预留。空读不证明控制库未发生回档。"""
+        with self._redis.pipeline(transaction=True) as pipe:
+            pipe.get(self._run_key(run_id))
+            pipe.sismember(f"{self._prefix}:runs:once", run_id)
+            pipe.zscore(self._created_key, run_id)
+            raw, reserved, created = pipe.execute()
+        if raw is None and not reserved and created is None:
+            return None
+        if not raw or not reserved:
+            raise RunCreationUnconfirmedError("控制记录与创建预留不完整")
+        try:
+            record = self._decode_record(raw)
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            raise RunCreationUnconfirmedError("创建记录无法核实") from exc
+        if record.run_id != run_id or not record.request_digest:
+            raise RunCreationUnconfirmedError("创建身份无法核实")
+        return record
 
     def get(self, run_id: str) -> Optional[RunRecord]:
         raw = self._redis.get(self._run_key(run_id))

@@ -1,9 +1,14 @@
 """业务 Redis 上的协作组。控制端持有执行资格，组见证到达、投种耗尽及 ACK 封存。"""
 
-from dataclasses import dataclass
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 import time
-from typing import Any, Iterable
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, Iterable, Mapping
 from uuid import uuid4
+
+if TYPE_CHECKING:
+    from strider.diagnostics import InventoryScope
 
 from strider.control.models import RunRecord, RunStatus
 from strider.control.recovery import CooperationPlan
@@ -90,9 +95,18 @@ return 1
 
 
 @dataclass(frozen=True)
+class CooperationInventory:
+    counts: Mapping[str, int]
+    scope: "InventoryScope"
+    missing: Mapping[str, str]
+
+
+@dataclass(frozen=True)
 class CooperationSettlement:
     succeeded: int
     cooperation_seal: str
+    inventory: CooperationInventory | None = field(default=None, compare=False, repr=False)
+    dataset: str = field(default="", compare=False)
 
 
 @dataclass(frozen=True)
@@ -150,6 +164,41 @@ class RedisCooperation:
         """冻结一次组身份，重入不改变资格、进度或终态。"""
         if self._state("prepare", uuid4().hex, uuid4().hex, self.plan.runtime_run_id) is None:
             raise ValueError("协作身份冲突或原队列证据不完整")
+
+    def verify_prepared(self, *, source: str) -> None:
+        """仅核实 seeder 到达前的开放屏障。跨读复用需由调用方在 exact_view 内完成。"""
+        queue, plan, identity = self._queue, self.plan, self._identity
+        group, seeds, header = queue.key_cooperation, queue.key_seed_proofs, queue.key_cooperative_ack_header
+        size = len(plan.members)
+        with self._client.pipeline() as pipe:
+            pipe.info("server")
+            pipe.hmget(group, "generation", "dataset", "identity", "state", "arrivals", "proposal", "member:1")
+            pipe.hlen(group)
+            pipe.hmget(seeds, "generation", "dataset", "count")
+            pipe.hlen(seeds)
+            pipe.hmget(header, "generation", "dataset", "identity", "runtime", "size", "total", "source",
+                       "count", "roots", "tail", "digest", "seal")
+            pipe.hlen(header)
+            pipe.exists(queue.key_cooperative_acks, queue.key_run_results, queue.key_fence)
+            for key in (group, seeds, header):
+                pipe.pttl(key)
+            server, info, fields, seed, seed_fields, ack, ack_fields, occupied, *ttls = pipe.execute()
+        info, seed, ack = (
+            [v.decode() if isinstance(v, bytes) else v for v in row] for row in (info, seed, ack)
+        )
+        gen, dataset, frozen, state, arrivals, proposal, seeder = info
+        if (
+            server["run_id"] != source or not gen or not dataset or frozen != identity
+            or state != "open" or proposal != "" or seeder is not None
+            or not arrivals or not arrivals.isdecimal() or int(arrivals) >= size or fields != 6 + 3 * int(arrivals)
+            or seed_fields != 3 or seed != [gen, dataset, "0"]
+            or ack_fields != 12 or ack != [
+                gen, dataset, identity, plan.runtime_run_id, str(size), str(plan.seed_count), source,
+                "0", "0", "", "", "",
+            ]
+            or occupied or ttls != [-1, -1, -1]
+        ):
+            raise ValueError("协作组准备证据不完整")
 
     def _grant(self, record: RunRecord, owner_key: str | None, deadline: float) -> str:
         return safe_dumps(dict(
@@ -251,4 +300,17 @@ class RedisCooperation:
             or not inventory.scope.cooperation_seal or inventory.scope.cooperation_seal not in seals
         ):
             return None
-        return CooperationSettlement(inventory.require("cooperative_acks"), inventory.scope.cooperation_seal)
+        frozen = CooperationInventory(
+            MappingProxyType(dict(inventory)), inventory.scope, MappingProxyType(dict(inventory.missing))
+        )
+        return CooperationSettlement(
+            inventory.require("cooperative_acks"), inventory.scope.cooperation_seal, frozen, state.dataset
+        )
+
+    @contextmanager
+    def settlement_view(self, records, *, expected_cooperation_seal):
+        """只在本次读取区间复用已核验的队列库存。退出时 EXEC 成功才可消费结果。"""
+        from strider.diagnostics import queue_inventory_guard
+
+        with queue_inventory_guard(self._queue):
+            yield self.settle(records, expected_cooperation_seal=expected_cooperation_seal)

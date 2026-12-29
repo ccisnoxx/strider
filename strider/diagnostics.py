@@ -1,6 +1,7 @@
 """原生只读库存。计数对应保留的物理状态，不能用于推断已清理的历史。"""
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 import re
 from typing import Any
@@ -88,6 +89,27 @@ def _primary(client: Any, key: str) -> Any:
     return client
 
 
+@contextmanager
+def queue_inventory_guard(queue: RedisLeaseQueue):
+    """跨读取核对队列、协作索引和 Redis 进程。仅正常退出后可采用区间内的库存。"""
+    names = (
+        "cooperation", "seed_proofs", "cooperative_ack_header", "cooperative_acks", "run_results",
+        "ready", "delayed", "processing", "dead", "uncertain", "staged", "acknowledged_epochs",
+        "delivery_receipts", "prior_failures", "completed", "pending_root_acks", "payload", "meta",
+        "lease", "uncertain_meta", "staged_ts", "tombstone_evictions", "eviction_baseline",
+    )
+    client = _primary(queue.get_shared_redis_client(), queue.key_ready)
+    with client.pipeline() as guard:
+        guard.watch(*(getattr(queue, "key_" + name) for name in names))
+        source = guard.info("server")["run_id"]
+        yield
+        guard.multi()
+        guard.info("server")
+        info, = guard.execute()
+        if info["run_id"] != source:
+            raise InventoryUnavailable("scope", "process_changed")
+
+
 def _pipeline(client: Any, key: str) -> Any:
     pipe = _primary(client, key).pipeline(transaction=True)
     pipe.info("server")
@@ -118,7 +140,7 @@ def _evictions(value: Any, baseline: Any) -> int | None:
     if (not isinstance(value, str) or not value.isascii() or not value.isdecimal()
             or len(value) > 19 or str(int(value)) != value or int(value) > 2**63 - 1):
         raise InventoryUnavailable("tombstone_evictions", "invalid_counter")
-    if baseline not in ("1", b"1"):
+    if baseline not in ("1", b"1", "1:output:v1", b"1:output:v1"):
         return None
     return int(value)
 

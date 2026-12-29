@@ -5,6 +5,7 @@
 --       [13] tombstone_evictions, [14] acknowledged epochs, [15] completed root, [16] pending root ACKs,
 --       [17] run outcomes, [18] eviction baseline
 -- ARGV: [1] request_id, [2] lease_token, [3] tombstone_ttl_seconds, [4] max_completed_tombstones, [5] dead_letter_ttl_seconds
+--       [6] member grant, [7] require frozen output, [8] retain output after ACK (default yes)
 
 if redis.replicate_commands then
     pcall(redis.replicate_commands)
@@ -81,7 +82,25 @@ if binding then
     -- Lua 出错不会自动撤销已写数据，完成全部原队列变更前禁止封存残缺结果。
     redis.call('HSET', KEYS[20], 'pending', ref)
 end
-local result_ref = record_outcome(KEYS[17], payload_key, request_id, meta, 'succeeded', supplied_token, evidence)
+local output = meta and meta.output
+if ARGV[7] == '1' or output then
+    if binding or not output or meta.generation ~= lease_obj.generation
+        or output.fences[#output.fences] ~= lease_obj.fencing_token then return 0 end
+    if ARGV[7] == '1' and ARGV[8] == '0' then
+        -- 完成前仍校验原代与围栏。已使用 v1 的运行不可混入无证明结果。
+        if redis.call('GET', KEYS[18]) == '1:output:v1' then return 0 end
+        output = nil
+    else
+        output.score = string.format("%.17g", now)
+    end
+end
+local result_ref = record_outcome(KEYS[17], payload_key, request_id, meta, 'succeeded', supplied_token, evidence, output)
+if meta and meta.output and result_ref == '' then return 0 end
+if output then
+    redis.call('HSET', KEYS[17], 'output:' .. request_id, result_ref)
+    -- 完成索引不能在结果丢失后被解释为旧版。缺失的容量基线绝不可补造。
+    if redis.call('GET', KEYS[18]) == '1' then redis.call('SET', KEYS[18], '1:output:v1') end
+end
 if epoch and epoch > 0 then
     redis.call('HSET', KEYS[14], request_id, tostring(epoch))
 elseif root and root ~= '' then

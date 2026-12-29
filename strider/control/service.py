@@ -3,7 +3,7 @@
 
 from collections.abc import Mapping
 import re
-from typing import Any, Dict, Iterable, List, Optional, Set
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 import uuid
 
 from redis.exceptions import RedisError
@@ -111,6 +111,9 @@ class RunService:
         recovery_plan: Optional[RecoveryPlan] = None,
         previous_control_run_id: Optional[str] = None,
         cooperation: Optional[CooperationPlan] = None,
+        *,
+        before_publish: Optional[Callable[[], None]] = None,
+        attachments: Tuple[Tuple[str, bytes, int], ...] = (),
     ) -> RunCreationResult:
         """按冻结身份创建运行。恢复偏移与运行 ID 由存储按前序原子确定。"""
         if (recovery_plan is not None or previous_control_run_id is not None) and not isinstance(
@@ -136,6 +139,7 @@ class RunService:
             result = store.create_run_and_publish_start(
                 record, start_cmd, queue, max_active_runs=self.max_active_runs,
                 recovery_plan=recovery_plan, previous_control_run_id=previous_control_run_id, cooperation=cooperation,
+                before_publish=before_publish, attachments=attachments,
             )
         except (RedisError, ConnectionError, TimeoutError) as exc:
             raise RunCreationUnconfirmedError("创建结果未知，请按原控制 ID 查证") from exc

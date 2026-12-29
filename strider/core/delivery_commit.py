@@ -282,7 +282,10 @@ class CommitCoordinator:
     def commit(
         self, task: LoadedLeaseTask, prepared: PreparedLeaseOutput
     ) -> CommitOutcome:
-        if prepared.buckets and not task.lease.is_stale:
+        if task.lease.is_stale:
+            self.context.record_stale()
+            return CommitOutcome(status="stale")
+        if prepared.buckets:
             with self.context._sink_router.reserve_output(
                 prepared.buckets, task.lease.request_id, self.context.run_id, prepared.result_digest,
                 self.context.config.pipeline.batch_max_size, prepared.committed_pipelines,
@@ -296,6 +299,20 @@ class CommitCoordinator:
         cfg = self.context.config
         queue = self.context.queue
         lease = task.lease
+
+        if getattr(queue, "tracks_output", False):
+            counts: Dict[str, int] = {}
+            for bucket in buckets:
+                targets = bucket["_targets"]
+                if targets.custom or (bucket["rows"] and not targets.static):
+                    raise ValueError("无法冻结非静态输出目标")
+                for target in targets.static:
+                    counts[target.pid] = counts.get(target.pid, 0) + len(bucket["rows"])
+            if not queue.freeze_output(lease, self.context.run_id, "routed" if counts else "empty",
+                                       prepared.result_digest, counts):
+                lease.is_stale = True
+                self.context.record_stale()
+                return CommitOutcome(status="stale")
 
         use_non_atomic_child_fallback = (
             not queue.capabilities.atomic_child_enqueue

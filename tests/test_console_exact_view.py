@@ -359,3 +359,245 @@ def test_restart_during_live_cursor(tmp_path):
             assert restored.zcard(q.key_ready) == 2
             with pytest.raises(InventoryUnavailable):
                 consume(view, first.cursor)
+
+
+@pytest.mark.parametrize("remaining", [0, 1])
+def test_short_ttl_checked_at_redis_exec(queue_redis, monkeypatch, remaining):
+    """保留真实 WATCH / EXEC 结果，仅固定服务端时间到到期前一微秒或恰好到期。"""
+    import redis
+
+    c = queue_redis
+    q = make_queue(c, completed_tombstone_ttl_seconds=2)
+    assert q.enqueue("a", payload("a"))
+    lease, = q.claim("w")
+    assert q.ack("a", lease.lease_token)
+    c.zadd(q.key_completed, {"a": 100})
+    with exact_view("run", queue=q) as view:
+        cursor = view.read(None, budget=ReadBudget()).cursor
+        original = redis.client.Pipeline.execute
+
+        def fixed_time(pipe, *args, **kwargs):
+            result = original(pipe, *args, **kwargs)
+            result[-1] = (101, 999999) if remaining else (102, 0)
+            return result
+
+        monkeypatch.setattr(redis.client.Pipeline, "execute", fixed_time)
+        if remaining:
+            assert view.read(cursor, budget=ReadBudget()).complete
+        else:
+            with pytest.raises(InventoryUnavailable, match="expired_tombstone"):
+                view.read(cursor, budget=ReadBudget())
+    assert c.get(q.key_tombstone_evictions) in (b"0", "0")
+
+
+@pytest.mark.parametrize("retain", [True, False])
+def test_frozen_output_survives_retry_and_ack(queue_redis, retain):
+    from strider.core.exceptions import TaskResultConflictError
+    from strider.runtime_bindings import bind_output_routes
+
+    q = make_queue(queue_redis)
+    bind_output_routes(q, ["dataset:1"], retain_proof=retain)
+    with pytest.raises(ValueError):
+        bind_output_routes(q, ["dataset:1"], retain_proof=not retain)
+    assert q.enqueue("a", payload("a"))
+    first, = q.claim("w")
+    assert q.freeze_output(first, "run", "routed", "digest", {"a": 2})
+    assert q.nack("a", first.lease_token)
+    with pytest.raises(InventoryUnavailable, match="output_pending"), exact_view("run", queue=q) as view:
+        consume(view)
+    second, = q.claim("w")
+    assert not q.ack("a", second.lease_token)
+    with pytest.raises(TaskResultConflictError):
+        q.freeze_output(second, "run", "empty", "", {})
+    assert q.freeze_output(second, "run", "routed", "digest", {"a": 2})
+    assert q.ack("a", second.lease_token)
+    if not retain:
+        assert queue_redis.zscore(q.key_completed, "a") is not None
+        assert queue_redis.hlen(q.key_run_results) == 1
+        assert not queue_redis.hexists(q.key_run_results, "output:a")
+        return
+    with exact_view("run", queue=q) as view:
+        rows, _ = consume(view)
+    assert rows[0]["output"]["fences"] == [first.fencing_token, second.fencing_token]
+    assert rows[0]["generation"] == first.generation
+    queue_redis.zincrby(q.key_completed, 1, "a")
+    with pytest.raises(InventoryUnavailable, match="output_mismatch"), exact_view("run", queue=q) as view:
+        consume(view)
+
+
+def test_freeze_only_still_requires_success_record(queue_redis):
+    from strider.runtime_bindings import bind_output_routes
+
+    q = make_queue(queue_redis)
+    bind_output_routes(q, ["dataset:1"], retain_proof=False)
+    assert q.enqueue("a", payload("a"))
+    lease, = q.claim("w")
+    assert q.freeze_output(lease, "run", "empty", "", {})
+    assert queue_redis.hdel(q.key_payload, "a")
+    assert not q.ack("a", lease.lease_token)
+    assert queue_redis.hexists(q.key_lease, "a")
+    assert b'"output"' in queue_redis.hget(q.key_meta, "a")
+    assert queue_redis.zscore(q.key_completed, "a") is None
+
+
+def test_no_mixed_output_policy(queue_redis):
+    from strider.runtime_bindings import bind_output_routes
+
+    q = make_queue(queue_redis)
+    bind_output_routes(q, ["dataset:1"])
+    assert q.enqueue("first", payload("first"))
+    first, = q.claim("w")
+    assert q.freeze_output(first, "run", "empty", "", {})
+    assert q.ack("first", first.lease_token)
+    other = type(q)(q.queue_id, redis_client=queue_redis)
+    bind_output_routes(other, ["dataset:1"], retain_proof=False)
+    assert other.enqueue("next", payload("next"))
+    second, = other.claim("w")
+    assert other.freeze_output(second, "run", "empty", "", {})
+    assert not other.ack("next", second.lease_token)
+    assert queue_redis.zscore(q.key_completed, "next") is None
+
+
+@pytest.mark.parametrize("kind", ["empty", "validation_skipped"])
+@pytest.mark.parametrize("loss", ["missing", "aged", "both"])
+def test_first_seal_requires_completed_child(queue_redis, kind, loss):
+    from strider.runtime_bindings import bind_output_routes
+
+    q = make_queue(queue_redis)
+    bind_output_routes(q, ["dataset:1"])
+    for rid in ("child:1", "seed"):
+        assert q.enqueue(rid, payload(rid))
+        lease, = q.claim("w")
+        assert q.freeze_output(lease, "run", kind, "digest", {})
+        assert q.ack(rid, lease.lease_token)
+        if rid == "child:1":
+            if loss == "aged":
+                queue_redis.zadd(q.key_completed, {rid: 1})
+            else:
+                assert queue_redis.zrem(q.key_completed, rid)
+            if loss == "both":
+                assert queue_redis.hdel(q.key_run_results, "output:" + rid)
+    assert queue_redis.zcard(q.key_completed) == 1
+    assert not int(queue_redis.get(q.key_tombstone_evictions) or 0)
+    with pytest.raises(InventoryUnavailable, match="output_mismatch"), exact_view("run", queue=q) as view:
+        consume(view)
+
+
+def test_reverse_output_scan_pauses_under_watch(queue_redis, monkeypatch):
+    from redis.client import Pipeline
+    from strider.queue.exact import _CHECK_OUTPUTS
+    from strider.runtime_bindings import bind_output_routes
+
+    q = make_queue(queue_redis)
+    bind_output_routes(q, ["dataset:1"])
+    assert q.enqueue("a", payload("a"))
+    lease, = q.claim("w")
+    assert q.freeze_output(lease, "run", "empty", "digest", {})
+    assert q.ack("a", lease.lease_token)
+    # 同一哈希里的其他运行结果不计作当前运行的完成记录。
+    queue_redis.hset(q.key_run_results, mapping={
+        f"5:other:gen:{i}": '{"state":"succeeded"}' for i in range(600)
+    })
+    original = Pipeline.eval
+    cursors = []
+    budget = ReadBudget()
+
+    def pause(pipe, script, *args):
+        result = original(pipe, script, *args)
+        if script == _CHECK_OUTPUTS:
+            cursors.append(args[-2])
+            budget._deadline = 0
+        return result
+
+    with exact_view("run", queue=q) as view:
+        page = view.read(None, budget=budget)
+        monkeypatch.setattr(Pipeline, "eval", pause)
+        paused = view.read(page.cursor, budget=budget)
+        assert paused.reason == "time" and paused.cursor == page.cursor and not paused.seal
+        assert consume(view, paused.cursor)[1]
+        assert len(cursors) > 1 and cursors[0] == "0" and cursors[1] not in ("0", b"0")
+
+
+@pytest.mark.parametrize("fault", ["lost_result", "lost_pointer", "generation"])
+def test_missing_output_cannot_downgrade_to_legacy(queue_redis, fault):
+    from strider.runtime_bindings import bind_output_routes
+
+    q = make_queue(queue_redis)
+    bind_output_routes(q, ["dataset:1"])
+    q.enqueue("a", payload("a"))
+    lease, = q.claim("w")
+    assert q.freeze_output(lease, "run", "routed", "digest", {"a": 2})
+    assert q.ack("a", lease.lease_token)
+    if fault == "generation":
+        ref = queue_redis.hget(q.key_run_results, "output:a")
+        raw = queue_redis.hget(q.key_run_results, ref)
+        queue_redis.hset(q.key_run_results, mapping={"output:a": "3:run:other:a", "3:run:other:a": raw})
+        queue_redis.hdel(q.key_run_results, ref)
+    elif fault == "lost_result":
+        queue_redis.delete(q.key_run_results)
+    else:
+        queue_redis.hdel(q.key_run_results, "output:a")
+    with pytest.raises(InventoryUnavailable, match="output_mismatch"), exact_view("run", queue=q) as view:
+        consume(view)
+
+
+def test_seal_binds_successful_attempt(queue_redis):
+    import json
+    from strider.runtime_bindings import bind_output_routes
+
+    q = make_queue(queue_redis)
+    bind_output_routes(q, ["dataset:1"])
+    assert q.enqueue("a", payload("a"))
+    lease, = q.claim("w")
+    assert q.freeze_output(lease, "run", "empty", "digest", {})
+    assert q.ack("a", lease.lease_token)
+    with exact_view("run", queue=q) as view:
+        rows, seal = consume(view)
+    assert lease.lease_token not in repr(rows)
+    ref = queue_redis.hget(q.key_run_results, "output:a")
+    data = json.loads(queue_redis.hget(q.key_run_results, ref))
+    data["lease_token"] = uuid4().hex
+    queue_redis.hset(q.key_run_results, ref, json.dumps(data))
+    with pytest.raises(InventoryUnavailable, match="seal_changed"), exact_view(
+        "run", queue=q, expected_seal=seal,
+    ) as view:
+        consume(view)
+    queue_redis.hdel(q.key_run_results, ref)
+    with pytest.raises(InventoryUnavailable, match="incomplete_index"), exact_view("run", queue=q) as view:
+        consume(view)
+
+
+@pytest.mark.parametrize("change", ["before", "after", "ttl", "key_expiry", "healthy"])
+def test_send_requires_live_view(queue_redis, change):
+    from strider.runtime_bindings import bind_output_routes
+
+    q = make_queue(queue_redis, completed_tombstone_ttl_seconds=1 if change in ("ttl", "key_expiry") else 60)
+    bind_output_routes(q, ["dataset:1"])
+    q.enqueue("a", payload("a"))
+    lease, = q.claim("w")
+    assert q.freeze_output(lease, "run", "empty", "digest", {})
+    assert q.ack("a", lease.lease_token)
+    if change == "ttl":
+        # 单独覆盖墓碑分数到期，排除整键 PEXPIRE 已使 WATCH 失效的路径。
+        assert queue_redis.persist(q.key_completed)
+    with exact_view("run", queue=q, send_keys=()) as view:
+        with pytest.raises(InventoryUnavailable, match="closed"):
+            view.verify_send()
+        consume(view)
+        if change != "before":
+            view.verify_send()
+        if change == "healthy":
+            view.verify_send()
+        else:
+            if change in ("ttl", "key_expiry"):
+                import time
+                time.sleep(1.01)
+            else:
+                assert queue_redis.zrem(q.key_completed, "a") == 1
+            reason = "expired_tombstone" if change == "ttl" else "queue_changed"
+            with pytest.raises(InventoryUnavailable, match=reason):
+                view.verify_send()
+        with pytest.raises(InventoryUnavailable, match="closed"):
+            view.verify_send()
+    with pytest.raises(InventoryUnavailable, match="closed"):
+        view.verify_send()

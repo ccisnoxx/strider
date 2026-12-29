@@ -13,13 +13,13 @@ from time import monotonic
 from uuid import uuid4
 
 from pymysql import MySQLError
-from redis.exceptions import RedisClusterException, RedisError
+from redis.exceptions import RedisClusterException, RedisError, WatchError
 
-from strider.core.schema_limits import MAX_RUN_ID_LENGTH, validate_bounded_identifier
+from strider.core.schema_limits import MAX_PIPELINE_ID_LENGTH, MAX_RUN_ID_LENGTH, validate_bounded_identifier
 from strider.db.mysqldb import MysqlConnectionError
 from strider.diagnostics import InventoryUnavailable
 from strider.pipelines.exact import mysql_snapshot
-from strider.queue.exact import SeedPrefix, redis_snapshot
+from strider.queue.exact import SeedPrefix, redis_snapshot, send_checks
 
 
 _PAGE_BYTES = 4 * 1024 * 1024
@@ -78,7 +78,9 @@ class _Coverage:
         db.executescript("""
             PRAGMA cache_size=-2048;
             PRAGMA temp_store=FILE;
-            CREATE TABLE requests(id TEXT PRIMARY KEY, kind TEXT, digest TEXT) WITHOUT ROWID;
+            CREATE TABLE requests(id TEXT PRIMARY KEY, kind TEXT, digest TEXT, proven INTEGER) WITHOUT ROWID;
+            CREATE TABLE expected(id TEXT, sink TEXT, n INTEGER, PRIMARY KEY(id,sink)) WITHOUT ROWID;
+            CREATE TABLE attempts(id TEXT, fence INTEGER, PRIMARY KEY(id,fence)) WITHOUT ROWID;
             CREATE TABLE batches(sink TEXT, first INTEGER, id TEXT, fence INTEGER, n INTEGER,
                                  PRIMARY KEY(sink,first)) WITHOUT ROWID;
             CREATE TABLE balances(sink TEXT, id TEXT, fence INTEGER, remaining INTEGER,
@@ -90,7 +92,15 @@ class _Coverage:
         kind, rid = row["kind"], row["request_id"]
         sql = self.db.execute
         if kind in ("ready", "delayed", "completed"):
-            sql("INSERT INTO requests VALUES(?,?,?)", (rid, kind, row.get("payload_sha256")))
+            output = row.get("output")
+            sql("INSERT INTO requests VALUES(?,?,?,?)", (rid, kind, row.get("payload_sha256"), bool(output)))
+            if output and self.sinks:
+                counts = json.loads(output["plan"])[-1]
+                if not counts.keys() <= set(self.sinks):
+                    raise InventoryUnavailable("queue", "output_mismatch")
+                self.db.executemany("INSERT INTO expected VALUES(?,?,?)",
+                                    ((rid, sink, n) for sink, n in counts.items()))
+                self.db.executemany("INSERT INTO attempts VALUES(?,?)", ((rid, f) for f in output["fences"]))
             return
         if kind == "seed":
             found = sql("SELECT digest FROM requests WHERE id=?", (rid,)).fetchone()
@@ -128,15 +138,26 @@ class _Coverage:
             (), "request_not_in_queue",
         )
         yield (
-            "SELECT 1 FROM requests r WHERE kind='completed' AND NOT EXISTS "
+            "SELECT 1 FROM balances b JOIN requests r ON r.id=b.id WHERE r.proven AND "
+            "(NOT EXISTS (SELECT 1 FROM expected e WHERE e.id=b.id AND e.sink=b.sink) OR "
+            "NOT EXISTS (SELECT 1 FROM attempts a WHERE a.id=b.id AND a.fence=b.fence)) LIMIT 1",
+            (), "output_mismatch",
+        )
+        yield (
+            "SELECT 1 FROM expected e WHERE e.n<>(SELECT COUNT(*) FROM items i "
+            "WHERE i.sink=e.sink AND i.id=e.id) LIMIT 1", (), "output_mismatch",
+        )
+        # 多目标先查分流，避免因目标排序把部分提交归为完全无提交。
+        if len(self.sinks) > 1:
+            yield (
+                "SELECT 1 FROM balances JOIN requests USING(id) WHERE NOT proven GROUP BY id HAVING COUNT(DISTINCT sink)<>? LIMIT 1",
+                (len(self.sinks),), "different_sink_requests",
+            )
+        yield (
+            "SELECT 1 FROM requests r WHERE kind='completed' AND NOT proven AND NOT EXISTS "
             "(SELECT 1 FROM balances b WHERE b.sink=? AND b.id=r.id) LIMIT 1",
             (self.sinks[0],), "completed_without_commit",
         )
-        if len(self.sinks) > 1:
-            yield (
-                "SELECT 1 FROM balances GROUP BY id HAVING COUNT(DISTINCT sink)<>? LIMIT 1",
-                (len(self.sinks),), "different_sink_requests",
-            )
 
     def verify(self, expired):
         # 已经读到末行，临时索引不会再写入。已通过的检查跨预算保留。
@@ -165,6 +186,25 @@ class ExactView:
         self._offset = self._sent = 0
         self._buffer = deque()
         self._closed = False
+        self._sealed = False
+        self._send_check = None
+
+    def verify_send(self):
+        """仅在发送视图终页后、退出上下文前，消费许可和写入控制端各复核一次。"""
+        if not self._sealed or self._send_check is None:
+            raise InventoryUnavailable("view", "closed")
+        try:
+            if not self._send_check():
+                self._send_check = None
+        except Exception as exc:
+            self._send_check = None
+            if isinstance(exc, InventoryUnavailable):
+                raise
+            if isinstance(exc, WatchError):
+                raise InventoryUnavailable("queue", "queue_changed") from exc
+            if isinstance(exc, _READ_ERRORS):
+                raise InventoryUnavailable("view", "connection_changed") from exc
+            raise
 
     def _fetch(self, limit, expired):
         count, fetch = self._ranges[0]
@@ -218,6 +258,7 @@ class ExactView:
         except _READ_ERRORS as exc:
             raise InventoryUnavailable("view", "inconsistent_or_unavailable") from exc
         self._closed = page.complete
+        self._sealed = page.complete
         return page
 
     def _read(self, budget):
@@ -260,7 +301,7 @@ class ExactView:
 
 @contextmanager
 def exact_view(runtime_run_id, *, queue=None, receipt_store=None, sink_ids=(), seed_prefix=None,
-               page_size=500, expected_seal=None):
+               page_size=500, expected_seal=None, send_keys=None):
     """创建有界的单消费者视图。仅终页 seal 证明本次读取完整，断连后必须重读。"""
     validate_bounded_identifier(runtime_run_id, "runtime_run_id", MAX_RUN_ID_LENGTH)
     if type(page_size) is not int or not 1 <= page_size <= 5000:
@@ -278,13 +319,16 @@ def exact_view(runtime_run_id, *, queue=None, receipt_store=None, sink_ids=(), s
     ranges, verify = [], []
     with ExitStack() as stack:
         try:
+            sending = send_keys is not None
+            if sending:
+                queue_check = send_checks(stack, queue, send_keys)
             if queue is not None:
                 source["queue"], parts, check = redis_snapshot(stack, queue, runtime_run_id, seed_prefix)
                 ranges.extend(parts)
                 verify.append(check)
             if receipt_store is not None:
                 source["mysql"], parts, check = stack.enter_context(
-                    mysql_snapshot(receipt_store, runtime_run_id, sinks)
+                    mysql_snapshot(receipt_store, runtime_run_id, sinks, for_send=sending)
                 )
                 ranges.extend(parts)
                 verify.insert(0, check)
@@ -292,6 +336,13 @@ def exact_view(runtime_run_id, *, queue=None, receipt_store=None, sink_ids=(), s
             stack.callback(db.close)
             coverage = _Coverage(db, queue is not None, sinks)
             view = ExactView(ranges, verify, coverage, source, page_size, expected_seal)
+            if sending:
+                def verify_send():
+                    if receipt_store is not None:
+                        check(None)
+                    return queue_check()
+
+                view._send_check = verify_send
         except InventoryUnavailable:
             raise
         except _READ_ERRORS as exc:
@@ -300,3 +351,42 @@ def exact_view(runtime_run_id, *, queue=None, receipt_store=None, sink_ids=(), s
             yield view
         finally:
             view._closed = True
+            view._send_check = None
+
+
+def verify_receipt_batches(runtime_run_id: str, sink_id: str, commits, receipts) -> None:
+    """核对调用方同一快照内一个目标的完整提交与按 ID 严格递增的收据。
+
+    由调用方负责库身份、冻结范围、提交解码、数据完整读取及事务寿命。
+    此入口只复用 F11 拆批校验，不另开业务连接，也不签发跨事务封存。
+    """
+    validate_bounded_identifier(runtime_run_id, "runtime_run_id", MAX_RUN_ID_LENGTH)
+    validate_bounded_identifier(sink_id, "sink_id", MAX_PIPELINE_ID_LENGTH)
+    db = None
+    try:
+        db = sqlite3.connect("")
+        coverage = _Coverage(db, False, (sink_id,))
+        previous = 0
+        for kind, rows in (("commit", commits), ("receipt", receipts)):
+            for row in rows:
+                if (row["run_id"] != runtime_run_id or row["sink_id"] != sink_id
+                        or not isinstance(row["request_id"], str) or not row["request_id"]
+                        or type(row["fencing_token"]) is not int or row["fencing_token"] < 0):
+                    raise InventoryUnavailable(kind, "invalid_identity")
+                if kind == "receipt":
+                    if (type(row["receipt_id"]) is not int or row["receipt_id"] <= previous
+                            or not isinstance(row["item_key"], str) or not row["item_key"]):
+                        raise InventoryUnavailable(kind, "invalid_receipt")
+                    previous = row["receipt_id"]
+                elif any(type(row[field]) is not int or row[field] < 1
+                         for field in ("first_receipt_id", "receipt_reserved_count")):
+                    raise InventoryUnavailable(kind, "invalid_batch")
+                coverage.add(dict(row, kind=kind))
+        coverage.verify(lambda: False)
+    except (sqlite3.IntegrityError, KeyError, OverflowError, TypeError) as exc:
+        raise InventoryUnavailable("commit", "invalid_batch") from exc
+    except sqlite3.Error as exc:
+        raise InventoryUnavailable("coverage", "storage_unavailable") from exc
+    finally:
+        if db is not None:
+            db.close()

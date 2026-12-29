@@ -31,16 +31,44 @@ local rows, size = {}, 0
 for i=1,#ids,2 do
     local id = ids[i]
     local payload, meta = '', ''
-    if KEYS[2] then
+    if KEYS[3] then
         payload = redis.call('HGET', KEYS[2], id)
         meta = redis.call('HGET', KEYS[3], id)
         if not payload or not meta then return {} end
+    elseif KEYS[2] then
+        payload = redis.call('HGET', KEYS[2], 'output:' .. id) or ''
+        if payload ~= '' then
+            meta = redis.call('HGET', KEYS[2], payload)
+            if not meta then return {} end
+        end
     end
     size = size + #id + #payload + #meta + #ids[i+1]
     if size > 4194304 then break end
     rows[#rows+1] = {id, ids[i+1], payload, meta}
 end
 return {start, #rows, rows}
+"""
+
+# 完成页已核对墓碑 → 指针 → 结果。反向检查不能靠 HLEN，结果中还包含失败和其他运行。
+# WATCH 覆盖整次扫描，重复返回同一字段不影响逐项判断。游标仅在本视图内续用。
+_CHECK_OUTPUTS = """
+local page = redis.call('HSCAN', KEYS[1], ARGV[1], 'COUNT', 128)
+local prefix = ARGV[2]
+for i=1,#page[2],2 do
+    local field, value = page[2][i], page[2][i+1]
+    if string.sub(field, 1, 7) == 'output:' then
+        if not redis.call('ZSCORE', KEYS[2], string.sub(field, 8)) then return false end
+    elseif string.sub(field, 1, #prefix) == prefix then
+        local result = cjson.decode(value)
+        if result.state == 'succeeded' then
+            local split = string.find(field, ':', #prefix+1, true)
+            if not split or redis.call('HGET', KEYS[1], 'output:' .. string.sub(field, split+1)) ~= field then
+                return false
+            end
+        end
+    end
+end
+return page[1]
 """
 
 _ROUTES = """
@@ -84,12 +112,69 @@ def _watch(stack, owner, names):
     return pipe, pipe.client_id(), server["run_id"]
 
 
+def send_checks(stack, queue, extra_keys):
+    """单队列发送需要两次独立 EXEC。两条 WATCH 均从取证前开始，避免中途续接。"""
+    if not isinstance(queue, RedisLeaseQueue):
+        raise InventoryUnavailable("queue", "unsupported_topology")
+    watches = [_watch(stack, queue, _QUEUE_KEYS) for _ in range(2)]
+    for pipe, _, _ in watches:
+        if extra_keys:
+            pipe.watch(*extra_keys)
+    oldest = watches[0][0].zrange(queue.key_completed, 0, 0, withscores=True)
+    ttl = queue.governance.completed_tombstone_ttl_seconds
+
+    def check():
+        pipe, connection, server = watches.pop()
+        pipe.multi()
+        pipe.client_id()
+        pipe.info("server")
+        pipe.time()
+        current, info, (sec, usec) = pipe.execute()
+        if current != connection or info["run_id"] != server:
+            raise InventoryUnavailable("queue", "connection_changed")
+        if oldest and oldest[0][1] + ttl <= sec + usec / 1e6:
+            raise InventoryUnavailable("queue", "expired_tombstone")
+        return bool(watches)
+
+    return check
+
+
+def _output(owner, run, rid, score, ref, raw):
+    prefix = f"{len(run.encode())}:{run}:"
+    generation, _, request = ref[len(prefix):].partition(":")
+    outcome = json.loads(raw)
+    proof = outcome["output"]
+    version, scope, runtime, kind, digest, counts = json.loads(proof["plan"])
+    fences = proof["fences"]
+    if (not ref.startswith(prefix) or not generation or rid != request
+            or generation != proof["generation"] or proof["request_id"] != rid
+            or outcome["state"] != "succeeded" or not outcome["lease_token"]
+            or float(proof["score"]) != score or type(version) is not int or version != 1
+            or not scope or scope != owner.output_scope or runtime != run
+            or kind not in ("routed", "empty", "validation_skipped")
+            or not isinstance(digest, str) or (kind == "routed" and not digest)
+            or not isinstance(counts, dict) or (kind == "routed") != bool(counts)
+            or any(not k or type(n) is not int or n < 1 for k, n in counts.items())
+            or not isinstance(fences, list) or not fences
+            or any(type(f) is not int or f < 1 for f in fences) or fences != sorted(set(fences))):
+        raise InventoryUnavailable("queue", "output_mismatch")
+    # 绑定成功的尝试，不将原始租约带出视图。旧封存缺此字段，比较时保守拒绝。
+    token = outcome["lease_token"]
+    if not isinstance(token, str):
+        raise InventoryUnavailable("queue", "output_mismatch")
+    return dict(generation=generation, output=proof, attempt_digest=sha256(token.encode()).hexdigest())
+
+
 class _Requests:
     def __init__(self, owner, pipe, kind, run, route=None):
         self.owner, self.pipe, self.kind, self.run, self.route = owner, pipe, kind, run, route
+        self.required = False
         self.keys = [getattr(owner, "key_" + kind)]
         if kind != "completed":
             self.keys.extend([owner.key_payload, owner.key_meta])
+        elif isinstance(owner, RedisLeaseQueue):
+            self.keys.append(owner.key_run_results)
+            self.required = pipe.get(owner.key_eviction_baseline) in ("1:output:v1", b"1:output:v1")
         self.count = pipe.zcard(self.keys[0])
         self.last = None
         self.oldest = None
@@ -120,6 +205,10 @@ class _Requests:
             self.last = (score, rid)
             row = dict(kind=self.kind, request_id=rid, score=score, namespace=self.owner.queue_id)
             if self.kind == "completed":
+                if bool(body) != self.required:
+                    raise InventoryUnavailable("queue", "output_mismatch")
+                if body:
+                    row.update(_output(self.owner, self.run, rid, score, _to_str(body), meta))
                 if self.oldest is None:
                     self.oldest = score
             else:
@@ -131,6 +220,8 @@ class _Requests:
                 if (request.get("request_id") != rid or request.get("run_id") != self.run
                         or not isinstance(generation, str) or not generation):
                     raise InventoryUnavailable("queue", "request_identity")
+                if "output" in state:
+                    raise InventoryUnavailable("queue", "output_pending")
                 row.update(payload_sha256=sha256(payload.encode()).hexdigest(), generation=generation)
                 if self.route:
                     target, _, stage, epoch = _parse_route_value(_to_str(routes[index]))
@@ -206,7 +297,20 @@ def redis_snapshot(stack, queue, run, prefix):
             raise InventoryUnavailable("queue", "seed_prefix_mismatch")
         ranges.append((("seed", queue.queue_id), prefix.count, partial(_seeds, root, key)))
 
+    output_cursor = "0" if completed.required else None
+
     def verify(expired):
+        nonlocal output_cursor
+        while output_cursor is not None:
+            if expired():
+                return False
+            cursor = root.eval(_CHECK_OUTPUTS, 2, owner.key_run_results, owner.key_completed,
+                               output_cursor, f"{len(run.encode())}:{run}:")
+            if cursor is None or not completed.count:
+                raise InventoryUnavailable("queue", "output_mismatch")
+            output_cursor = None if cursor in ("0", b"0") else cursor
+        if expired():
+            return False
         for pipe, connection, server in watches:
             pipe.multi()
             pipe.client_id()

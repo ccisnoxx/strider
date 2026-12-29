@@ -380,6 +380,11 @@ class MysqlPipeline(TransactionalPipeline):
             if not rows_to_write:
                 return
             raw = getattr(cursor, "connection", None)
+            if execution_context.write_constraint is not None:
+                if not native_sql or not isinstance(raw, Connection):
+                    raise ValueError("受控写入要求原生事务路径")
+                effective = InsertPolicy.UPSERT if operation == "update" else self.insert_policy
+                execution_context.write_constraint.validate(table, effective, rows_to_write)
             if native_sql and isinstance(raw, Connection):
                 if not MysqlPipeline._evidence_binding(self, receipt_store):
                     raise ValueError("无法证明业务库与收据库绑定一致")

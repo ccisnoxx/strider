@@ -215,6 +215,9 @@ def test_barrier_takeover_and_initialization(queue_redis):
     group = control.RedisCooperation(c, "demo", p, {})
     with ThreadPoolExecutor(max_workers=6) as pool:
         list(pool.map(lambda _: group.prepare(), range(12)))
+    group.verify_prepared(source=c.info("server")["run_id"])
+    with pytest.raises(ValueError):
+        group.verify_prepared(source="prior")
     for different, params in (
         (p, {"x": 1}), (replace(p, binding_id="other"), {}), (replace(p, snapshot_id="other"), {}),
         (replace(p, consumer_ids=("other",)), {}), (replace(p, seed_count=1), {}),
@@ -469,6 +472,8 @@ def test_stop_while_waiting_does_not_reopen_after_prepare(queue_redis):
         stopped = runs.get_run("seeder")
         assert stopped.status == control.RunStatus.STOPPED and stopped.exit_proof.matches(stopped)
         group.prepare()
+        with pytest.raises(ValueError):
+            group.verify_prepared(source=c.info("server")["run_id"])
         assert c.hget(group._keys[0], "state") == b"aborted"
         assert not c.exists(p.runtime_run_id + ":generators")
         assert not stopped.seed_complete and not stopped.seed_cursor
