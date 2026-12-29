@@ -13,7 +13,7 @@
 | `test` (Python 3.10–3.13) | 自动化单元测试、Queue V2、Control Plane 与全部 FI-01 至 FI-25 故障注入套件 | 任一用例失败，或核心包语句覆盖率低于 `--cov-fail-under` 基线 |
 | `mysql8-integration` | 真实 MySQL 8.0 事务、租约、批次行锁、旧派发与收据表身份迁移、进程强制中断后接管、`direct_takeover` 与 Redis 单机冷切换 | 任一集成用例失败 |
 | `redis-cluster-integration` | 真实 3 节点 Redis Cluster（`FI-25` 跨槽分区、单槽 Lua、Control Plane，以及跨版本冷切换、回滚和再次升级） | 任一 Cluster 集成断言失败或出现 `CROSSSLOT` |
-| `lint-and-wheel-clean-install` | Ruff 规则基线（`E9,F63,F7,F82,F401,F841`）+ wheel/sdist 隔离环境干净安装校验 | 任一 Ruff 报错，或 wheel/sdist 15 个 Lua 与检出源码清单或内容不符、模板或 LICENSE 缺失 |
+| `lint-and-wheel-clean-install` | Ruff 规则基线（`E9,F63,F7,F82,F401,F841`）、wheel/sdist 隔离安装及 Docker Worker 41 项重放 | Ruff 报错、安装校验失败、15 个 Lua 与源码不符、模板或 LICENSE 缺失或重放失败 |
 | `typecheck` | `mypy` 核心 V2 协议与分布式模块类型检查（`pyproject.toml` `[tool.mypy]`） | 任一核心 V2 类型错误 |
 | `security-audit` | `pip-audit` 扫描核心运行依赖已知 CVE | 发现未缓解的高危依赖漏洞 |
 
@@ -83,30 +83,37 @@ gh api /repos/ccisnoxx/strider/branches/master/protection \
 
 ## 3. 签名 Release Tag 与发布流程
 
-发布构件与部署切换分开执行。a5 部署遵循 [F01 冷切换合同](api-reference.md#f01-版本与冷切换)和[既有检查表](review3-preflight.md#计划升级与回滚)。
+发布构件与部署切换分开执行。部署遵循 [F01 冷切换合同](api-reference.md#f01-版本与冷切换)和[既有检查表](review3-preflight.md#计划升级与回滚)。
 同一队列或 Outbox 命名空间禁止新旧版本混跑。异常接管测试通过不豁免排空、停写和备份。
 
-正式版本（及 pre-release 灰度版本）发布应严格满足：
+正式版本和预发布均须满足以下要求。签名、推送标签和公开发布分别按授权执行。
 
-1. **版本一致性**：更新 `strider/VERSION` 并确保 `CHANGELOG` / Release Notes 明确标注各模块的交付语义（例如单分片 Queue 强原子、MySQL 事务型 Sink 同库幂等、普通 Sink at-least-once、完成墓碑有限窗口去重）。
-2. **本地预检**。记录已获准交付的完整源码提交，独立干净检出该提交并核对版本。运行完整 CI 测试矩阵与 `ruff`、`mypy`、`pip-audit`。为本次构建指定空的独立目录 `OUT`，执行 `python -m build --no-isolation --outdir "$OUT" .`。分别隔离安装 wheel 和 sdist。按 [F01 合同](api-reference.md#f01-版本与冷切换) 核实 Git 来源、内容、整包、协议、能力和镜像一致性。保留精确文件名及摘要，只将该次验收的制品用于后续交付。
-3. **GPG 或 SSH 签名 Tag**。以下为获准正式交付后的示例。先将 `CANDIDATE_COMMIT` 设为已验收的完整提交 ID，确认签名和目标提交一致后才可推送。未提交的工作树候选不执行此步骤。
+1. **版本与源码冻结**。在版本分支更新 `strider/VERSION` 和发行说明，列明单分片队列原子性、MySQL 事务型 Sink 同库幂等、普通 Sink 至少一次交付及完成墓碑去重窗口。先确认本地和远端标签及 Release（含草稿）无冲突。经 PR 必需检查和受保护的 `master` 合并后，核对最终提交的自动 `push` 工作流。上列 9 项作业须全部成功，记录完整提交 ID、源码树、运行链接及结论。旧版、仅 PR、缺项、跳过或取消均不能放行。
+2. **按最终提交复用 CI**。对照工作流、源码、依赖、服务版本、场景、断言和跳过项，记录对应作业及实际覆盖。等效的 Python 3.10–3.13、MySQL 8、Redis Cluster、Ruff、mypy、pip-audit 和 Docker Worker 41 项结果直接沿用，无需本地重跑。缺证或条件变化仅补验受影响项，补验不能豁免上述必需检查。CI 临时包仅证明该次构建。
+3. **交付原件验收**。独立干净检出冻结提交，核对版本，在空的独立目录 `OUT` 构建一次交付原件（`python -m build --no-isolation --outdir "$OUT" .`）。对 wheel 和 sdist 生成 `SHA256SUMS.txt`。分别在隔离环境用 pip 从各自原件安装，用相应解释器执行 `python -IB scripts/verify_distribution.py <原件>`，保留整包来源、实装与归档内容、CLI、协议和能力报告。按 [F01](api-reference.md#f01-版本与冷切换) 从同一提交独立复建，核对 `strider/` 逐文件内容和摘要，不用复建包替换原件。记录构建条件、文件名、路径、摘要和实测文件数。
+4. **Console 配对放行**。联合交付须用上述同一 wheel 完成候选准入、镜像核验和 G1–G3 联验。核对两仓输入、原件摘要、报告和限制，必验项未决不得签名。
+5. **GPG 或 SSH 签名 Tag**。以下为 a6 首次签名示例。复核原件、发行说明和标签占用，将 `CANDIDATE_COMMIT` 设为已验收的完整提交 ID。
 
    ```bash
    set -eu
    test "$(git rev-parse HEAD)" = "${CANDIDATE_COMMIT:?}"
-   git tag -s "v1.0.0a5" "$CANDIDATE_COMMIT" -m "Release Strider v1.0.0a5"
-   git tag -v "v1.0.0a5"
-   test "$(git rev-parse 'v1.0.0a5^{commit}')" = "$CANDIDATE_COMMIT"
-   git push origin "v1.0.0a5"
+   git tag -s "v1.0.0a6" "$CANDIDATE_COMMIT" -m "Release Strider v1.0.0a6"
+   git tag -v "v1.0.0a6"
+   test "$(git rev-parse 'refs/tags/v1.0.0a6^{commit}')" = "$CANDIDATE_COMMIT"
    ```
 
-4. **GitHub Release 与构件校验和**。在预检阶段对 `OUT` 内的 `strider-1.0.0a5-py3-none-any.whl` 和 `strider-1.0.0a5.tar.gz` 生成与验收记录一致的 `SHA256SUMS.txt`。获准发布后只复核和上传这两个文件及校验和。
+   验签和解引用目标均正确且获准推送标签后，单独执行 `git push origin refs/tags/v1.0.0a6`。核对远端标签对象与本地一致、签名有效且目标为冻结提交。
+
+6. **GitHub 预发布**。获准发布后，核对 `OUT` 三份原件与验收记录一致，`RELEASE_NOTES` 指向已核准说明的绝对路径。仅上传原件。
 
    ```bash
    set -eu
    cd "${OUT:?}"
    shasum -a 256 -c SHA256SUMS.txt
-   gh release create "v1.0.0a5" strider-1.0.0a5-py3-none-any.whl strider-1.0.0a5.tar.gz SHA256SUMS.txt \
-     --repo ccisnoxx/strider --verify-tag --prerelease --generate-notes
+   gh release create "v1.0.0a6" strider-1.0.0a6-py3-none-any.whl strider-1.0.0a6.tar.gz SHA256SUMS.txt \
+     --repo ccisnoxx/strider --verify-tag --prerelease --latest=false --notes-file "${RELEASE_NOTES:?}"
    ```
+
+   确认非草稿、预发布、非 Latest，核对正文和标签。独立从公开地址下载三附件，逐一比对原件，用下载的校验和复核两包后再交 Console 复验。
+
+中断后先查本地和远端标签、Release 及附件。仅复用验签、目标及来源均已核实的对象，在授权范围内补齐缺失步骤。冲突或字节不符即停，不移标签、不覆盖附件，需更换已发布制品时另定新版本。
