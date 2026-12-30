@@ -298,17 +298,18 @@ class MysqlPipeline(TransactionalPipeline):
         store_db = getattr(receipt_store, "_db", None)
         if store_db is None:
             return False
-        if self._to_db is not None and store_db is self._to_db:
+        pipe_db = self._to_db
+        if store_db is pipe_db:
             return True
         # MysqlDB 明确返回 None 表示仅限同一池。旧 DB-API 适配器没有这个字段。
         if getattr(store_db, "_receipt_endpoint", ()) is None:
             return False
-        if self._to_db is None:
+        if pipe_db is None:
             import strider.setting as setting
 
             if not mysql_endpoint_is_explicit(getattr(setting, "MYSQL_KWARGS", {}) or {}):
                 return False
-        elif getattr(self._to_db, "_receipt_endpoint", ()) is None:
+        elif getattr(pipe_db, "_receipt_endpoint", ()) is None:
             return False
         # Check matching MySQL target coordinates + DB user without lazily opening a new pool
         store_target = (
@@ -317,13 +318,13 @@ class MysqlPipeline(TransactionalPipeline):
             getattr(store_db, "_db", None),
         )
         store_user = getattr(store_db, "_user_name", None)
-        if self._to_db is not None:
+        if pipe_db is not None:
             pipe_target = (
-                getattr(self._to_db, "_host", None),
-                getattr(self._to_db, "_port", None),
-                getattr(self._to_db, "_db", None),
+                getattr(pipe_db, "_host", None),
+                getattr(pipe_db, "_port", None),
+                getattr(pipe_db, "_db", None),
             )
-            pipe_user = getattr(self._to_db, "_user_name", None)
+            pipe_user = getattr(pipe_db, "_user_name", None)
         elif self._mysql_config is not None:
             cfg = self._mysql_config
             pipe_target = (
