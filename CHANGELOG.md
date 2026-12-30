@@ -1,6 +1,15 @@
 # Strider 发行说明
 
-## 1.0.0a6（候选，未发布）
+## 1.0.0a7
+
+基于[已发布的 a6](https://github.com/ccisnoxx/strider/releases/tag/v1.0.0a6)（`98500c1`）。五项协议版本和九项原生能力保持不变，无新增数据库迁移。
+
+- MySQL 连接池改用 PyMySQL 的 `database`、`password` 参数，消除弃用告警。保留 `MysqlDB` 的 `db`、`user_pass` 调用方式及配置覆盖顺序。
+- 写入管道在延迟连接前后按实际选中的数据库判断收据归属，修正配置覆盖库名时同库误拒和异库误认的问题。
+
+队列原子性限于单分片，MySQL 事务型 Sink 仅保证同库事务内幂等，普通 Sink 至少一次交付，完成墓碑仅在保留窗口内去重。按 [F01](docs/api-reference.md#f01-版本与冷切换) 停写、排空或隔离未决执行后整套升级或回退，禁止新旧写端混跑和复用旧封存。
+
+## 1.0.0a6（GitHub 预发布）
 
 以 `e802274` 为准备基线。相对[已预发布的 a5](https://github.com/ccisnoxx/strider/releases/tag/v1.0.0a5)，五项协议版本和九项原生能力保持不变。Console 还须核对配套入口、调用签名和实装内容。
 

@@ -151,6 +151,14 @@ def auto_retry(func):
     return wrapper
 
 
+def mysql_database_name(db=None, *, options=None):
+    """连接池和延迟初始化的写入管道按同一优先级确定收据所在的库。"""
+    if options is None:
+        options = getattr(setting, "MYSQL_KWARGS", {}) or {}
+    database = options.get("database")
+    return database if database is not None else (db or setting.MYSQL_DB)
+
+
 class MysqlDB:
     def __init__(
         self,
@@ -170,8 +178,6 @@ class MysqlDB:
             ip = setting.MYSQL_IP
         if not port:
             port = setting.MYSQL_PORT
-        if not db:
-            db = setting.MYSQL_DB
         if not user_name:
             user_name = setting.MYSQL_USER_NAME
         if user_pass is None:
@@ -179,7 +185,6 @@ class MysqlDB:
 
         self._host = ip
         self._port = int(port) if port is not None else 3306
-        self._db = db
         self._user_name = user_name
         self._max_retries = max(1, int(max_retries))
         self._retry_backoff = max(0.0, float(retry_backoff))
@@ -188,6 +193,10 @@ class MysqlDB:
         # 复制全局 MYSQL_KWARGS 避免污染全局字典
         extra_kwargs = dict(getattr(setting, "MYSQL_KWARGS", {}) or {})
         extra_kwargs.update(kwargs)
+        self._db = mysql_database_name(db, options=extra_kwargs)
+        extra_kwargs.pop("database", None)
+        # 与 PyMySQL 兼容，额外参数中的空密码不会覆盖 user_pass。
+        password = extra_kwargs.pop("password", None) or user_pass
         # 自定义会话可切换数据库。无法仅从连接参数证明跨实例的收据归属。
         self._receipt_endpoint = None if set_session else (
             self._host, self._port, self._db, extra_kwargs.get("unix_socket")
@@ -210,13 +219,16 @@ class MysqlDB:
         extra_kwargs.setdefault("write_timeout", 30)
 
         try:
+            # 旧调用已占用这两个关键字，额外传入时仍应拒绝重复配置。
+            if "db" in extra_kwargs or "passwd" in extra_kwargs:
+                raise TypeError("额外连接参数中请使用 database 和 password")
             self.connect_pool = PooledDB(
                 creator=pymysql,
                 host=self._host,
                 port=self._port,
                 user=self._user_name,
-                passwd=user_pass,
-                db=self._db,
+                password=password,
+                database=self._db,
                 charset=charset,
                 setsession=set_session,
                 cursorclass=cursorclass,

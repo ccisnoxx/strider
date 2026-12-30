@@ -16,7 +16,7 @@ from pymysql.connections import Connection
 
 import strider.utils.tools as tools
 from strider.pipelines.commit_evidence import CommitBatch, DmlCursor, record_commit
-from strider.db.mysqldb import MysqlDB
+from strider.db.mysqldb import MysqlDB, mysql_database_name
 from strider.pipelines import InsertPolicy
 from strider.pipelines.receipt import (
     CommitResult,
@@ -319,7 +319,7 @@ class MysqlPipeline(TransactionalPipeline):
             pipe_target = (
                 getattr(cfg, "host", None),
                 int(getattr(cfg, "port", 3306) or 3306),
-                getattr(cfg, "database", None),
+                mysql_database_name(getattr(cfg, "database", None)),
             )
             pipe_user = getattr(cfg, "username", None)
         else:
@@ -328,7 +328,7 @@ class MysqlPipeline(TransactionalPipeline):
             pipe_target = (
                 getattr(setting, "MYSQL_IP", None),
                 int(getattr(setting, "MYSQL_PORT", 3306) or 3306),
-                getattr(setting, "MYSQL_DB", None),
+                mysql_database_name(),
             )
             pipe_user = getattr(setting, "MYSQL_USER_NAME", None)
 

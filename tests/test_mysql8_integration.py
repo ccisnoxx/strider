@@ -8,6 +8,7 @@ skips cleanly on developer machines where MySQL test env vars are not configured
 """
 
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 import os
 import signal
 import subprocess
@@ -64,6 +65,20 @@ def _make_db(cfg: MysqlConfig) -> MysqlDB:
         user_pass=cfg.password,
         charset=cfg.charset,
     )
+
+
+def test_mysql8_lazy_receipt_binding_matches_selected_database(mysql_test_cfg, monkeypatch):
+    db = _make_db(mysql_test_cfg)
+    pipe = MysqlPipeline(mysql_config=replace(mysql_test_cfg, database="unused_default"))
+    try:
+        store = MysqlReceiptStore(db)
+        monkeypatch.setattr("strider.setting.MYSQL_KWARGS", {"database": mysql_test_cfg.database, "password": ""})
+        assert pipe.supports_receipt_store(store)
+        assert pipe.to_db.find("SELECT DATABASE()", limit=1) == (mysql_test_cfg.database,)
+        assert pipe.supports_receipt_store(store)
+    finally:
+        pipe.close()
+        db.close()
 
 
 def test_mysql8_transactional_receipt_commit_idempotency_and_stale_fence_rollback(mysql_test_cfg):
