@@ -25,7 +25,7 @@ class Product(Item):
     __table_name__ = "products"
 
 
-def runner_for(parser, source, writes, *, store=None, queue=None, target=None, **kwargs):
+def runner_for(parser, source, writes, *, store=None, queue=None, target=None, task_lease_seconds=0.15, **kwargs):
     class Target(BasePipeline):
         def save_items(self, table, items):
             writes.extend(i["value"] for i in items)
@@ -35,7 +35,7 @@ def runner_for(parser, source, writes, *, store=None, queue=None, target=None, *
         RuntimeConfig(spider_name="leased", thread_count=1), run_id="r",
         task_source=source, dispatch_store=store, queue=queue or InMemoryLeaseQueue(),
         parser_registry=ParserRegistry([parser]), pipelines=[target or Target()],
-        task_lease_seconds=0.15, task_renew_interval_seconds=0.03,
+        task_lease_seconds=task_lease_seconds, task_renew_interval_seconds=0.03,
         task_reap_interval_seconds=0.05, check_task_interval=0.01, **kwargs,
     )
 
@@ -637,8 +637,13 @@ def test_deferred_child_restarts_after_foreign_terminal(single_source, batch, fo
     src, store, factory = single_source
     store = store or src.create_default_dispatch_store()
     outbox = InMemoryEventOutboxStore()
-    queue = factory(governance=QueueGovernanceConfig(max_queue_size=1,
-                    completed_tombstone_ttl_seconds=0.15 if foreign != "expired" else 0))
+    governance = QueueGovernanceConfig(max_queue_size=1, completed_tombstone_ttl_seconds=0.15 if foreign != "expired" else 0)
+    # MySQL 任务源也使用内存队列。先验证墓碑仍在，再显式推进队列时间。
+    now = time.time()
+    if factory is InMemoryLeaseQueue:
+        queue = factory(clock=lambda: now, governance=governance)
+    else:
+        queue = factory(governance=governance)
     parsed, writes = [], []
 
     class Parser(BaseParser):
@@ -790,7 +795,10 @@ def test_deferred_child_restarts_after_foreign_terminal(single_source, batch, fo
         elif foreign == "uncertain":
             assert queue.resolve_uncertainty("z", action="mark_completed")
         if foreign != "expired":
-            time.sleep(0.17)
+            if factory is InMemoryLeaseQueue:
+                now += 0.17
+            else:
+                time.sleep(0.17)
         publish = queue.enqueue
 
         def lost(*args, **kwargs):

@@ -10,6 +10,7 @@ import pytest
 
 import strider.setting as setting
 from strider.buffer.item_buffer import ItemBuffer
+from strider.core.runtime_config import MysqlConfig
 from strider.db.mysqldb import (
     MysqlConnectionError,
     MysqlDB,
@@ -17,6 +18,7 @@ from strider.db.mysqldb import (
 )
 from strider.network.item import Item
 from strider.pipelines.mysql_pipeline import MysqlPipeline
+from strider.pipelines.receipt import MysqlReceiptStore
 
 
 class FakeCursor:
@@ -159,10 +161,94 @@ def test_from_url_redacts_password_on_error_and_handles_missing_password(monkeyp
     assert captured["host"] == "127.0.0.1"
     assert captured["port"] == 3306
     assert captured["user"] == "alice"
-    assert captured["passwd"] == ""
-    assert captured["db"] == "app"
+    assert captured["password"] == ""
+    assert captured["database"] == "app"
+    assert not {"db", "passwd"} & captured.keys()
     assert captured["charset"] == "utf8"
     db.close()
+
+
+def test_pool_uses_effective_driver_options_for_connection_and_receipt_binding(monkeypatch):
+    pool = MagicMock()
+    monkeypatch.setattr("strider.db.mysqldb.PooledDB", pool)
+    defaults = {"database": "configured", "unix_socket": "/tmp/fixture.sock"}
+    monkeypatch.setattr(setting, "MYSQL_KWARGS", defaults)
+    db = MysqlDB(ip="localhost", port=3306, db="fallback", user_pass="original",
+                 database="selected", password="override")
+    options = pool.call_args.kwargs
+    assert not {"db", "passwd"} & options.keys()
+    assert options["database"] == "selected"
+    assert options["password"] == "override"
+    assert db._receipt_endpoint == ("localhost", 3306, "selected", "/tmp/fixture.sock")
+    assert defaults == {"database": "configured", "unix_socket": "/tmp/fixture.sock"}
+    db.close()
+
+
+@pytest.mark.parametrize("configured", [False, True])
+def test_lazy_pipeline_matches_actual_receipt_database_before_and_after_connect(monkeypatch, configured):
+    pool = MagicMock()
+    monkeypatch.setattr("strider.db.mysqldb.PooledDB", pool)
+    monkeypatch.setattr(setting, "MYSQL_IP", "localhost")
+    monkeypatch.setattr(setting, "MYSQL_USER_NAME", "writer")
+    monkeypatch.setattr(setting, "MYSQL_PORT", 3306)
+    monkeypatch.setattr(setting, "MYSQL_DB", "fallback")
+    monkeypatch.setattr(setting, "MYSQL_KWARGS", {"database": "selected"})
+    cfg = MysqlConfig(host="localhost", username="writer", database="fallback") if configured else None
+    pipe = MysqlPipeline(mysql_config=cfg)
+    same = MysqlReceiptStore(MysqlDB())
+    other = MysqlReceiptStore(MysqlDB(database="fallback"))
+    pool.reset_mock()
+
+    def check_binding():
+        assert pipe.supports_receipt_store(same)
+        assert pipe._evidence_binding(same)
+        assert not pipe.supports_receipt_store(other)
+        assert not pipe._evidence_binding(other)
+
+    check_binding()
+    pool.assert_not_called()
+    assert pipe.to_db._db == "selected"
+    check_binding()
+    pipe.close()
+
+
+@pytest.mark.parametrize("options", [
+    {"init_command": "USE other_db"},
+    {"read_default_file": "client.cnf"},
+    {"read_default_group": "client"},
+])
+def test_implicit_connection_options_limit_receipts_to_the_same_pool(monkeypatch, options):
+    pool = MagicMock()
+    monkeypatch.setattr("strider.db.mysqldb.PooledDB", pool)
+    monkeypatch.setattr(setting, "MYSQL_KWARGS", {"database": "selected"})
+    monkeypatch.setattr(setting, "MYSQL_IP", "localhost")
+    regular = MysqlDB(db="fallback")
+    switched = MysqlDB(db="selected", **options)
+    normal_store, other_store = MysqlReceiptStore(regular), MysqlReceiptStore(switched)
+    assert not MysqlPipeline(db=regular)._evidence_binding(other_store)
+    assert not MysqlPipeline(db=switched).supports_receipt_store(normal_store)
+    assert MysqlPipeline(db=switched)._evidence_binding(other_store)
+    assert other_store.receipt_scope != MysqlReceiptStore(switched).receipt_scope
+
+    monkeypatch.setattr(setting, "MYSQL_KWARGS", {"database": "selected", **options})
+    lazy = MysqlPipeline()
+    pool.reset_mock()
+    assert not lazy.supports_receipt_store(normal_store)
+    assert not lazy._evidence_binding(normal_store)
+    pool.assert_not_called()
+    regular.close()
+    switched.close()
+
+
+@pytest.mark.parametrize("key", ["db", "passwd"])
+def test_duplicate_legacy_pool_options_still_fail_before_connect(monkeypatch, key):
+    pool = MagicMock()
+    monkeypatch.setattr("strider.db.mysqldb.PooledDB", pool)
+    monkeypatch.setattr(setting, "MYSQL_KWARGS", {key: "duplicate"})
+    with pytest.raises(MysqlConnectionError) as exc:
+        MysqlDB(db="app", user_pass="")
+    assert isinstance(exc.value.__cause__, TypeError)
+    pool.assert_not_called()
 
 
 def test_transient_error_classification():

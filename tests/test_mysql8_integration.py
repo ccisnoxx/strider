@@ -8,6 +8,7 @@ skips cleanly on developer machines where MySQL test env vars are not configured
 """
 
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 import os
 import signal
 import subprocess
@@ -64,6 +65,37 @@ def _make_db(cfg: MysqlConfig) -> MysqlDB:
         user_pass=cfg.password,
         charset=cfg.charset,
     )
+
+
+def test_mysql8_lazy_receipt_binding_matches_selected_database(mysql_test_cfg, monkeypatch):
+    db = _make_db(mysql_test_cfg)
+    pipe = MysqlPipeline(mysql_config=replace(mysql_test_cfg, database="unused_default"))
+    try:
+        store = MysqlReceiptStore(db)
+        monkeypatch.setattr("strider.setting.MYSQL_KWARGS", {"database": mysql_test_cfg.database, "password": ""})
+        assert pipe.supports_receipt_store(store)
+        assert pipe.to_db.find("SELECT DATABASE()", limit=1) == (mysql_test_cfg.database,)
+        assert pipe.supports_receipt_store(store)
+    finally:
+        pipe.close()
+        db.close()
+
+
+def test_mysql8_init_command_cannot_rebind_receipts(mysql_test_cfg, monkeypatch):
+    cfg = mysql_test_cfg
+    regular = _make_db(cfg)
+    monkeypatch.setattr("strider.setting.MYSQL_KWARGS", {"init_command": "USE information_schema"})
+    try:
+        switched = _make_db(cfg)
+        try:
+            assert switched.find("SELECT DATABASE()", limit=1) == ("information_schema",)
+            store = MysqlReceiptStore(switched)
+            assert not MysqlPipeline(db=regular).supports_receipt_store(store)
+            assert not MysqlPipeline(mysql_config=cfg)._evidence_binding(MysqlReceiptStore(regular))
+        finally:
+            switched.close()
+    finally:
+        regular.close()
 
 
 def test_mysql8_transactional_receipt_commit_idempotency_and_stale_fence_rollback(mysql_test_cfg):

@@ -218,7 +218,8 @@ def test_parent_retry_after_deferred_ack(single_source, fault, ttl):
             elif request.request_id == "z":
                 yield Product(value=1)
 
-    runner = runner_for(TwoRoots(), src, writes, store=store, queue=q, event_outbox=box)
+    # 这里注入父请求 ACK 故障，任务源在故障前后必须保持有效租约。
+    runner = runner_for(TwoRoots(), src, writes, store=store, queue=q, event_outbox=box, task_lease_seconds=5)
     claim, ack, enqueue, direct = q.claim, q.ack, q.enqueue, q.enqueue_child_with_progress
     started = threading.Event()
 
