@@ -486,7 +486,7 @@ NACK 返回 0 只记旧租约，返回 1 保持待处理，返回 2 才可按失
 
 每个非空分段的 `seed_targets` 保存所选目标、收据名、交付保证和 `key_evidence`。摘要覆盖目标、表、操作、更新字段、原分块大小、收据作用域、默认或自定义策略及按原位置计算的操作键。`item_key_fn` 须可重复且无副作用。首次交付及每次接管都先对各目标的全部行计算一次，包括已确认的块，提交复用该次结果。等价新函数可通过，改前缀、默认与自定义互换、同名换存储或旧 V2 种子缺证时保留游标并暂停。移除包装器也不能绕过核对。接管时若原更新目标只剩保存能力，预检会保留原派发和游标，报告 `seed_target` 未决。业务方法实际运行后抛错仍按原失败流程处理。原计划缺证时需隔离并核对原记录，不能手工补造摘要。无版本旧原生输入另按[旧目标切换](#旧原生目标的切换核对)核对。
 
-`SinkReceiptStore.receipt_scope` 默认仅证明同一实例。持久化自定义后端需为同一份收据和围栏提供稳定、唯一的作用域才能跨实例恢复。内置 MySQL 按主机、端口、库、Unix socket、收据表和围栏表生成作用域摘要。使用 `set_session` 或无法确认连接端点时退回实例范围。切换前还需确认该端点指向原数据。
+`SinkReceiptStore.receipt_scope` 默认仅证明同一实例。持久化自定义后端需为同一份收据和围栏提供稳定、唯一的作用域才能跨实例恢复。内置 MySQL 按主机、端口、库、Unix socket、收据表和围栏表生成作用域摘要。使用 `set_session`、`init_command` 或驱动配置文件（`read_default_file`、`read_default_group`）时无法仅凭显式配置证明端点，收据仅限同一连接池使用，作用域退回实例范围。切换前还需确认该端点指向原数据。
 
 分块位置只覆盖已确认的写入。外部提交后、位置登记前的中断仍依赖同事务收据或业务幂等键。普通至少一次目标可能重试。全过滤计划不会登记新的指纹。
 
@@ -669,7 +669,7 @@ supervisor.start()
 
 ##### F01 版本与冷切换
 
-Strider `1.0.0a7`沿用 a4、a5、a6 的五项协议版本和九项原生能力。保留 Python 3.12、Console 平台库修订 `0021`、清单 schema_version `"1"` 和 manifest_api_version `"strider.console/v1"`。历史 a2（7bd66bc）为五项 `"1"`，已提交但未发布的 a3 基线（210bb47）见下表。公开 a5 缺少本轮配对入口，a7 交付须单独核验。
+Strider `1.0.0a7` 沿用 a4、a5、a6 的五项协议版本和九项原生能力。保留 Python 3.12、Console 平台库修订 `0021`、清单 schema_version `"1"` 和 manifest_api_version `"strider.console/v1"`。历史 a2（7bd66bc）为五项 `"1"`，已提交但未发布的 a3 基线（210bb47）见下表。公开 a5 缺少本轮配对入口，a7 交付须单独核验。
 
 [原生声明](../strider/protocols.py) `strider.protocols.console_protocols()` 返回独立的 JSON 可序列化字典。字段与联合清单 protocols 同形，版本按字符串严格比较。包含以下五项、manifest_api_version 和九项 required_capabilities。[合同测试](../tests/test_console_protocols.py)核对声明和入口。版本取自 `strider/VERSION`，安装后核对 `importlib.metadata.version("strider")`。声明不探测部署。Console 独立维护支持的组合，拒绝缺失、错值、错类型或降级。
 

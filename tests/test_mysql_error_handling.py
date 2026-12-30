@@ -212,6 +212,34 @@ def test_lazy_pipeline_matches_actual_receipt_database_before_and_after_connect(
     pipe.close()
 
 
+@pytest.mark.parametrize("options", [
+    {"init_command": "USE other_db"},
+    {"read_default_file": "client.cnf"},
+    {"read_default_group": "client"},
+])
+def test_implicit_connection_options_limit_receipts_to_the_same_pool(monkeypatch, options):
+    pool = MagicMock()
+    monkeypatch.setattr("strider.db.mysqldb.PooledDB", pool)
+    monkeypatch.setattr(setting, "MYSQL_KWARGS", {"database": "selected"})
+    monkeypatch.setattr(setting, "MYSQL_IP", "localhost")
+    regular = MysqlDB(db="fallback")
+    switched = MysqlDB(db="selected", **options)
+    normal_store, other_store = MysqlReceiptStore(regular), MysqlReceiptStore(switched)
+    assert not MysqlPipeline(db=regular)._evidence_binding(other_store)
+    assert not MysqlPipeline(db=switched).supports_receipt_store(normal_store)
+    assert MysqlPipeline(db=switched)._evidence_binding(other_store)
+    assert other_store.receipt_scope != MysqlReceiptStore(switched).receipt_scope
+
+    monkeypatch.setattr(setting, "MYSQL_KWARGS", {"database": "selected", **options})
+    lazy = MysqlPipeline()
+    pool.reset_mock()
+    assert not lazy.supports_receipt_store(normal_store)
+    assert not lazy._evidence_binding(normal_store)
+    pool.assert_not_called()
+    regular.close()
+    switched.close()
+
+
 @pytest.mark.parametrize("key", ["db", "passwd"])
 def test_duplicate_legacy_pool_options_still_fail_before_connect(monkeypatch, key):
     pool = MagicMock()

@@ -159,6 +159,12 @@ def mysql_database_name(db=None, *, options=None):
     return database if database is not None else (db or setting.MYSQL_DB)
 
 
+def mysql_endpoint_is_explicit(options):
+    """初始化命令能切换库，驱动配置文件也能补入连接参数或 Unix socket。"""
+    return (options.get("init_command") is None
+            and not options.get("read_default_file") and not options.get("read_default_group"))
+
+
 class MysqlDB:
     def __init__(
         self,
@@ -198,7 +204,7 @@ class MysqlDB:
         # 与 PyMySQL 兼容，额外参数中的空密码不会覆盖 user_pass。
         password = extra_kwargs.pop("password", None) or user_pass
         # 自定义会话可切换数据库。无法仅从连接参数证明跨实例的收据归属。
-        self._receipt_endpoint = None if set_session else (
+        self._receipt_endpoint = None if set_session or not mysql_endpoint_is_explicit(extra_kwargs) else (
             self._host, self._port, self._db, extra_kwargs.get("unix_socket")
         )
 

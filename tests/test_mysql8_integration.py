@@ -81,6 +81,23 @@ def test_mysql8_lazy_receipt_binding_matches_selected_database(mysql_test_cfg, m
         db.close()
 
 
+def test_mysql8_init_command_cannot_rebind_receipts(mysql_test_cfg, monkeypatch):
+    cfg = mysql_test_cfg
+    regular = _make_db(cfg)
+    monkeypatch.setattr("strider.setting.MYSQL_KWARGS", {"init_command": "USE information_schema"})
+    try:
+        switched = _make_db(cfg)
+        try:
+            assert switched.find("SELECT DATABASE()", limit=1) == ("information_schema",)
+            store = MysqlReceiptStore(switched)
+            assert not MysqlPipeline(db=regular).supports_receipt_store(store)
+            assert not MysqlPipeline(mysql_config=cfg)._evidence_binding(MysqlReceiptStore(regular))
+        finally:
+            switched.close()
+    finally:
+        regular.close()
+
+
 def test_mysql8_transactional_receipt_commit_idempotency_and_stale_fence_rollback(mysql_test_cfg):
     suffix = uuid.uuid4().hex[:8]
     biz_table = f"it_orders_{suffix}"

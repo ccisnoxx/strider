@@ -16,7 +16,7 @@ from pymysql.connections import Connection
 
 import strider.utils.tools as tools
 from strider.pipelines.commit_evidence import CommitBatch, DmlCursor, record_commit
-from strider.db.mysqldb import MysqlDB, mysql_database_name
+from strider.db.mysqldb import MysqlDB, mysql_database_name, mysql_endpoint_is_explicit
 from strider.pipelines import InsertPolicy
 from strider.pipelines.receipt import (
     CommitResult,
@@ -300,6 +300,16 @@ class MysqlPipeline(TransactionalPipeline):
             return False
         if self._to_db is not None and store_db is self._to_db:
             return True
+        # MysqlDB 明确返回 None 表示仅限同一池。旧 DB-API 适配器没有这个字段。
+        if getattr(store_db, "_receipt_endpoint", ()) is None:
+            return False
+        if self._to_db is None:
+            import strider.setting as setting
+
+            if not mysql_endpoint_is_explicit(getattr(setting, "MYSQL_KWARGS", {}) or {}):
+                return False
+        elif getattr(self._to_db, "_receipt_endpoint", ()) is None:
+            return False
         # Check matching MySQL target coordinates + DB user without lazily opening a new pool
         store_target = (
             getattr(store_db, "_host", None),
@@ -323,8 +333,6 @@ class MysqlPipeline(TransactionalPipeline):
             )
             pipe_user = getattr(cfg, "username", None)
         else:
-            import strider.setting as setting
-
             pipe_target = (
                 getattr(setting, "MYSQL_IP", None),
                 int(getattr(setting, "MYSQL_PORT", 3306) or 3306),
