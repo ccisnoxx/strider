@@ -4,9 +4,9 @@ import threading
 import warnings
 from collections.abc import Iterable
 from contextlib import nullcontext
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from functools import partial
-from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from strider.core.events import RuntimeEvent, bind_runtime_event_with_task_context
 from strider.core.exceptions import MigrationError
@@ -50,6 +50,13 @@ from strider.utils.perfect_dict import PerfectDict
 from strider.utils.redact import redact_exception
 
 
+@dataclass(frozen=True)
+class _TaskPlan:
+    dispatch: TaskDispatchRecord
+    seed_instances: Optional[List[Dict[str, Any]]] = None
+    callbacks: Sequence[Callable] = ()
+
+
 class _TaskPublisher:
     def _commit_seed_items(
         self, dispatch: TaskDispatchRecord, seed_req_id: str, before_write: Callable[[], None],
@@ -84,11 +91,10 @@ class _TaskPublisher:
         self,
         dispatch: TaskDispatchRecord,
         *,
-        attempt: int = 1,
+        attempt: Optional[int] = None,
         resumed: bool = False,
         seed_instances: Optional[List[Dict[str, Any]]] = None,
         post_callbacks: Sequence[Callable] = (),
-        post_events: Sequence[RuntimeEvent] = (),
     ) -> int:
         """
         Idempotently publish a staged TaskDispatch (seed Items -> Queue V2 requests -> PUBLISHED).
@@ -101,7 +107,9 @@ class _TaskPublisher:
             check_claim()
         except _TaskLeaseUnavailable:
             if self._stop_event.is_set():
-                self._return_unpublished(dispatch.task_id, dispatch.claim_token, dispatch.batch_epoch)
+                self._return_unpublished(
+                    dispatch.task_id, dispatch.claim_token, dispatch.batch_epoch, dispatch_id=dispatch.dispatch_id,
+                )
             with self._track_lock:
                 if self._task_tokens.get(dispatch.task_id) == dispatch.claim_token:
                     self._clear_local_tracking_locked(dispatch.task_id)
@@ -143,7 +151,6 @@ class _TaskPublisher:
             check_claim()
             # 2. Pre-populate local mirror BEFORE enqueuing into Queue V2
             with self._track_lock:
-                pending_set = self._task_pending_reqs.setdefault(dispatch.task_id, set())
                 self._task_tokens[dispatch.task_id] = dispatch.claim_token
                 disp_epoch = (
                     dispatch.batch_epoch
@@ -153,13 +160,6 @@ class _TaskPublisher:
                 if disp_epoch is not None:
                     self._task_epochs[dispatch.task_id] = disp_epoch
                 self._task_failure_keys[dispatch.task_id] = fail_key
-                for ev in dispatch.request_events:
-                    rid = str(ev["request_id"])
-                    owner = self.dispatch_store.get_node_owner(dispatch.run_id, rid)
-                    if owner is not None and owner[2] == TreeNodeStatus.PENDING.value:
-                        self._root_bindings[rid] = (dispatch.dispatch_id, str(ev.get("root_identity") or ""))
-                        self._req_to_task[rid] = dispatch.task_id
-                        pending_set.add(rid)
 
             # 3. Idempotently enqueue every deterministic root request into Queue V2
             queue = self.context.queue
@@ -184,6 +184,13 @@ class _TaskPublisher:
                     if owner[2] != TreeNodeStatus.PENDING.value:
                         inserted = False
                         break
+                    # 使用上面的同一次所有权读取，持有本地锁期间不访问存储。
+                    with self._track_lock:
+                        if self._task_tokens.get(dispatch.task_id) != dispatch.claim_token:
+                            return enqueued
+                        self._root_bindings[req_id] = (dispatch.dispatch_id, identity)
+                        self._req_to_task[req_id] = dispatch.task_id
+                        self._task_pending_reqs.setdefault(dispatch.task_id, set()).add(req_id)
                     try:
                         inserted = queue.enqueue(
                             req_id, str(ev["payload_json"]), priority=int(ev.get("priority", 300)),
@@ -249,79 +256,12 @@ class _TaskPublisher:
                     if pending is not None:
                         pending.discard(req_id)
 
-            # 4. Stage durable RuntimeEvents (merged from call + persisted dispatch record)
-            #    idempotently BEFORE mark_published so crash recovery never loses seed events
-            merged_events: List[RuntimeEvent] = []
-            seen_eids: Set[str] = set()
-            for ev in post_events:
-                if ev.event_id not in seen_eids:
-                    seen_eids.add(ev.event_id)
-                    merged_events.append(ev)
-            for ev_d in dispatch.event_events:
-                ev_obj = RuntimeEvent.from_dict(ev_d)
-                if ev_obj.event_id not in seen_eids:
-                    seen_eids.add(ev_obj.event_id)
-                    merged_events.append(ev_obj)
-            if dispatch.state_intent:
-                # Recovery must re-stage the original ID, not the new claim's
-                # newly generated event. The Outbox owns delivery and retries.
-                intent = RuntimeEvent.from_dict(safe_loads(dispatch.state_intent))
-                if intent.payload.get("dispatch_id") != dispatch.dispatch_id:
-                    merged_events = [
-                        ev for ev in merged_events
-                        if ev.event_type != "task_state"
-                        or str(ev.payload.get("task_id")) != dispatch.task_id
-                    ]
-                    merged_events.append(intent)
-            if merged_events:
+            if dispatch.event_events or dispatch.state_intent:
                 check_claim()
-                self.context.stage_runtime_events(
-                    merged_events,
-                    pre_marked_dispatch_ids=(
-                        (dispatch.dispatch_id, str(intent.payload.get("dispatch_id") or ""))
-                        if dispatch.state_intent else
-                        ((dispatch.dispatch_id,) if dispatch.explicit_updated else ())
-                    ),
-                )
+                self._stage_seed_events(dispatch)
 
             # 5. Atomically mark PUBLISHED and converge if zero pending nodes remain
             check_claim()
-            decision = self.dispatch_store.mark_published(
-                dispatch.dispatch_id, claim_token=dispatch.claim_token
-            )
-
-            # 6. Execute non-durable callbacks ONLY when explicitly opted in, AFTER PUBLISHED
-            for cb in post_callbacks:
-                cb_name = getattr(cb, "__name__", type(cb).__name__)
-                try:
-                    cb()
-                    self.context.record_hook_event(
-                        request_id=f"{dispatch.run_id}:task:{dispatch.task_id}",
-                        parser_name=self.config.spider_name,
-                        hook_type="task_seed_callback",
-                        status="succeeded",
-                        details={"callback": cb_name, "dispatch_id": dispatch.dispatch_id},
-                    )
-                except Exception as cb_exc:
-                    redacted_cb = redact_exception(cb_exc)
-                    log.error(
-                        "Non-durable task seed callback %s failed for task_id=%s: %s",
-                        cb_name,
-                        dispatch.task_id,
-                        redacted_cb,
-                    )
-                    self.context.record_hook_event(
-                        request_id=f"{dispatch.run_id}:task:{dispatch.task_id}",
-                        parser_name=self.config.spider_name,
-                        hook_type="task_seed_callback",
-                        status="failed",
-                        error=redacted_cb,
-                        details={"callback": cb_name, "dispatch_id": dispatch.dispatch_id},
-                    )
-
-            if decision.action != "none":
-                self._apply_completion_decision(decision)
-            return enqueued
         except (SeedTargetUnavailable, LegacyNativeKeyError) as exc:
             self.context.missing_source_settlement = True
             self.context.record_hook_event(
@@ -333,7 +273,9 @@ class _TaskPublisher:
             return enqueued
         except _TaskLeaseUnavailable:
             if can_return_claim and self._stop_event.is_set():
-                self._return_unpublished(dispatch.task_id, dispatch.claim_token, dispatch.batch_epoch)
+                self._return_unpublished(
+                    dispatch.task_id, dispatch.claim_token, dispatch.batch_epoch, dispatch_id=dispatch.dispatch_id,
+                )
             with self._track_lock:
                 if self._task_tokens.get(dispatch.task_id) == dispatch.claim_token:
                     self._clear_local_tracking_locked(dispatch.task_id)
@@ -346,9 +288,6 @@ class _TaskPublisher:
                 dispatch.task_id,
                 redacted,
             )
-            with self._track_lock:
-                self._clear_local_tracking_locked(dispatch.task_id)
-            is_conflict = isinstance(exc, TaskDispatchDuplicateConflictError)
             is_uncertainty_pause = False
             if isinstance(exc, SinkCommitUncertaintyError):
                 u_res = exc.result
@@ -370,48 +309,121 @@ class _TaskPublisher:
                 )
                 if u_res.delivery_guarantee == DELIVERY_GUARANTEE_AT_LEAST_ONCE:
                     is_uncertainty_pause = True
-            fails = self._dispatch_failures.get(fail_key, 0) + 1
-            self._dispatch_failures[fail_key] = fails
-            permanent = (
-                is_conflict
-                or is_uncertainty_pause
-                or fails >= self._max_dispatch_retries
-                or attempt >= self._max_dispatch_retries
+            if attempt is None:
+                read_attempt = getattr(self.task_source, "_claim_attempt", None)
+                attempt = read_attempt(dispatch.task_id, dispatch.claim_token) if read_attempt else 1
+                if not attempt:
+                    return enqueued
+            self._reject_attempt(
+                dispatch.task_id, dispatch.claim_token, dispatch.batch_epoch, fail_key, attempt,
+                exc, dispatch_id=dispatch.dispatch_id, uncertain=is_uncertainty_pause,
             )
-            if permanent:
-                self._dispatch_failures.pop(fail_key, None)
-                self.dispatch_store.mark_dispatch_failed(
-                    dispatch.dispatch_id, claim_token=dispatch.claim_token, error=redacted
-                )
-            else:
-                # Relinquish publishing authority only. Already delivered roots
-                # can still finish or add descendants before the next claim.
-                self.dispatch_store.abort_dispatch(
-                    dispatch.dispatch_id, claim_token=dispatch.claim_token, reason=redacted,
-                    abort_pending_nodes=False,
-                )
-            nacked = self.task_source.nack_task(
-                dispatch.task_id,
-                **self._ts_kwargs_with_epoch(
-                    "nack_task",
-                    (
-                        dispatch.batch_epoch
-                        if dispatch.batch_epoch is not None
-                        else self._resolve_task_epoch(dispatch.task_id)
-                    ),
-                    lease_token=dispatch.claim_token,
-                    error=redacted,
-                    permanent=permanent,
-                ),
-            )
-            if nacked is not False:
-                self._record_task_nack_evidence(
-                    dispatch.task_id,
-                    permanent=permanent,
-                    is_uncertainty_pause=is_uncertainty_pause,
-                    run_id=dispatch.run_id,
-                )
             return enqueued
+
+        # 发布提交可能已生效但响应丢失。之后的错误只能靠原派发恢复，不能回退成生成失败。
+        decision = self.dispatch_store.mark_published(
+            dispatch.dispatch_id, claim_token=dispatch.claim_token
+        )
+
+        if post_callbacks:
+            # none 既可能是已发布且有在途节点，也可能是提交时已被撤销。
+            current = self.dispatch_store.get_dispatch(dispatch.dispatch_id) if decision.action == "none" else None
+            if decision.action != "none" or (
+                current and current.claim_token == dispatch.claim_token and current.status == TaskDispatchStatus.PUBLISHED
+            ):
+                self._run_seed_callbacks(dispatch, post_callbacks)
+        if decision.action != "none":
+            self._apply_completion_decision(decision)
+        return enqueued
+
+    def _stage_seed_events(self, dispatch: TaskDispatchRecord) -> None:
+        """首次发布与接管只使用已登记的事件正文，原任务状态意图优先于重领时生成的事件。"""
+        events = {}
+        for raw in dispatch.event_events:
+            event = RuntimeEvent.from_dict(raw)
+            events.setdefault(event.event_id, event)
+        marked = (dispatch.dispatch_id,) if dispatch.explicit_updated else ()
+        if dispatch.state_intent:
+            intent = RuntimeEvent.from_dict(safe_loads(dispatch.state_intent))
+            original_id = str(intent.payload.get("dispatch_id") or "")
+            if original_id != dispatch.dispatch_id:
+                events = {
+                    key: event for key, event in events.items()
+                    if event.event_type != "task_state" or str(event.payload.get("task_id")) != dispatch.task_id
+                }
+                events[intent.event_id] = intent
+            marked = (dispatch.dispatch_id, original_id)
+        if events:
+            self.context.stage_runtime_events(list(events.values()), pre_marked_dispatch_ids=marked)
+
+    def _run_seed_callbacks(self, dispatch: TaskDispatchRecord, callbacks: Sequence[Callable]) -> None:
+        for cb in callbacks:
+            cb_name = getattr(cb, "__name__", type(cb).__name__)
+            try:
+                cb()
+                self.context.record_hook_event(
+                    request_id=f"{dispatch.run_id}:task:{dispatch.task_id}",
+                    parser_name=self.config.spider_name,
+                    hook_type="task_seed_callback",
+                    status="succeeded",
+                    details={"callback": cb_name, "dispatch_id": dispatch.dispatch_id},
+                )
+            except Exception as cb_exc:
+                redacted_cb = redact_exception(cb_exc)
+                log.error(
+                    "Non-durable task seed callback %s failed for task_id=%s: %s",
+                    cb_name,
+                    dispatch.task_id,
+                    redacted_cb,
+                )
+                self.context.record_hook_event(
+                    request_id=f"{dispatch.run_id}:task:{dispatch.task_id}",
+                    parser_name=self.config.spider_name,
+                    hook_type="task_seed_callback",
+                    status="failed",
+                    error=redacted_cb,
+                    details={"callback": cb_name, "dispatch_id": dispatch.dispatch_id},
+                )
+
+    def _reject_attempt(
+        self, task_id: str, token: str, epoch: Optional[int], stable_key: str,
+        attempt: int, exc: Exception, *, dispatch_id: str = "", uncertain: bool = False,
+    ) -> None:
+        """生成与发布共享重试预算。迟到的失败不能撤销已发布的树或新持有者。"""
+        with self._track_lock:
+            if self._task_tokens.get(task_id, token) != token:
+                return
+            failures = self._dispatch_failures.get(stable_key, 0) + 1
+        permanent = (
+            uncertain or isinstance(exc, (TaskDispatchDuplicateConflictError, MigrationError))
+            or max(attempt, failures) >= self._max_dispatch_retries
+        )
+        error = redact_exception(exc)
+        if dispatch_id:
+            transition = self.dispatch_store.mark_dispatch_failed if permanent else self.dispatch_store.abort_dispatch
+            options: Dict[str, Any] = {"error": error} if permanent else {"reason": error}
+            if _supports_kwarg(transition, "_publishing_only"):
+                options["_publishing_only"] = True
+            if not transition(dispatch_id, claim_token=token, **options):
+                return
+
+        with self._track_lock:
+            if self._task_tokens.get(task_id, token) == token:
+                self._clear_local_tracking_locked(task_id)
+                if permanent:
+                    self._dispatch_failures.pop(stable_key, None)
+                else:
+                    self._dispatch_failures[stable_key] = failures
+
+        nacked = self.task_source.nack_task(task_id, **self._ts_kwargs_with_epoch(
+            "nack_task", epoch, lease_token=token, error=error, permanent=permanent,
+        ))
+        if nacked is not False:
+            self._record_task_nack_evidence(task_id, permanent=permanent, is_uncertainty_pause=uncertain)
+        if dispatch_id and permanent and (nacked or self._can_settle_after_rejected_update(
+            task_id, claim_token=token, expected_epoch=epoch, target_state=-1,
+        )):
+            self.dispatch_store.mark_source_settled(dispatch_id)
 
     def _dispatch_task_record(
         self, record: TaskRecord, *, batch_id: Optional[str] = None
@@ -448,7 +460,6 @@ class _TaskPublisher:
         task_stable_key = record.stable_key or make_bounded_stable_key(
             "task", record.task_id
         )
-        batch_str = "" if batch_id is None else str(batch_id)
         raw_user_id = record.data.get("id")
         user_id_str = (
             str(raw_user_id)
@@ -460,6 +471,8 @@ class _TaskPublisher:
         except _TaskLeaseUnavailable:
             if self._stop_event.is_set():
                 self._return_unpublished(record.task_id, record.lease_token, rec_epoch)
+            return 0
+        if record.attempt > 1 and self._adopt_failed_attempt(record, task_stable_key, batch_id, rec_epoch):
             return 0
         with self._track_lock:
             self._task_tokens[record.task_id] = record.lease_token
@@ -473,196 +486,16 @@ class _TaskPublisher:
                 self._explicitly_updated_tasks.discard(user_id_str)
                 self._explicitly_batch_updated_tasks.discard(user_id_str)
 
-        task_dict = PerfectDict(_dict=dict(record.data))
-        spawned_requests: List[Tuple[str, Request]] = []
-        spawned_items: List[Item] = []
-        spawned_callbacks: List[Callable] = []
-        spawned_events: List[RuntimeEvent] = []
-
+        dispatch_id = compute_deterministic_dispatch_id(
+            self.context.run_id, batch_id, task_stable_key, record.lease_token
+        )
         try:
-            targets: List[Tuple[str, Any, Optional[threading.Lock]]] = []
-            for pname in target_names:
-                parser, shared_lock = self._get_or_create_seed_parser(pname)
-                targets.append((pname, parser, shared_lock))
-
-            now_ev_ts = float(self._clock())
-            requeue_epoch = self.dispatch_store.get_requeue_epoch(
-                self.context.run_id, batch_str, task_stable_key
-            )
-            dispatch_id = compute_deterministic_dispatch_id(
-                self.context.run_id, batch_id, task_stable_key, record.lease_token
-            )
-            seed_task_ctx = TaskExecutionContext(
-                run_id=self.context.run_id,
-                task_id=record.task_id,
-                lease_token=record.lease_token,
-                dispatch_id=dispatch_id,
-                user_task_id=user_id_str,
-                batch_id=batch_str,
-                batch_epoch=rec_epoch,
-                task_stable_key=task_stable_key,
-                requeue_epoch=requeue_epoch,
-            )
-            # 重新生成会丢失动态目标绑定，或把尚未核对的旧键改为新版作用域。
-            lookup = getattr(self.dispatch_store, "prior_seed", None)
-            if lookup:
-                prior = lookup(seed_task_ctx)
-                if (prior and not prior.source_settled and prior.run_id == seed_task_ctx.run_id and prior.batch_id == batch_str
-                        and prior.batch_epoch == rec_epoch and prior.task_id == record.task_id
-                        and prior.task_stable_key == task_stable_key and prior.requeue_epoch == requeue_epoch
-                        and prior.item_events):
-                    self._require_claim(record.task_id, record.lease_token, rec_epoch)
-                    result, stored = self.dispatch_store.stage_dispatch(replace(
-                        prior, dispatch_id=dispatch_id, claim_token=record.lease_token,
-                        status=TaskDispatchStatus.STAGED, source_settled=False, last_error=None,
-                        created_at=now_ev_ts, updated_at=now_ev_ts,
-                    ))
-                    if result == "stale":
-                        raise _TaskLeaseUnavailable(record.task_id)
-                    return self._publish_dispatch(stored, attempt=record.attempt, resumed=True)
-            with task_execution_context(
-                run_id=self.context.run_id,
-                task_id=record.task_id,
-                lease_token=record.lease_token,
-                dispatch_id=dispatch_id,
-                user_task_id=user_id_str,
-                batch_id=batch_str,
-                batch_epoch=rec_epoch,
-                task_stable_key=task_stable_key,
-                requeue_epoch=requeue_epoch,
-            ):
-                for pname, parser, shared_lock in targets:
-                    lock_ctx = shared_lock if shared_lock is not None else nullcontext()
-                    with lock_ctx:
-                        results = parser.start_requests(task_dict)
-                        if results is not None and not isinstance(results, Iterable):
-                            raise TypeError(
-                                f"{pname}.start_requests(task) must return an iterable"
-                            )
-                        materialized = list(results or [])
-                    for res in materialized:
-                        if isinstance(res, Request):
-                            res.parser_name = res.parser_name or pname
-                            spawned_requests.append((pname, res))
-                        elif isinstance(res, Item):
-                            spawned_items.append(res)
-                        elif isinstance(res, RuntimeEvent):
-                            spawned_events.append(
-                                bind_runtime_event_with_task_context(
-                                    res,
-                                    run_id=self.context.run_id,
-                                    request_id=f"{self.context.run_id}:task:{task_stable_key}",
-                                    parser_name=pname,
-                                    scope=f"task_seed:{batch_str}",
-                                    logical_index=len(spawned_events),
-                                    task_ctx=seed_task_ctx,
-                                    now=now_ev_ts,
-                                )
-                            )
-                        elif callable(res):
-                            if not self._allow_non_durable_callbacks:
-                                raise MigrationError(
-                                    f"{pname}.start_requests(task) yielded a non-durable callable, "
-                                    "which cannot be persisted in TaskDispatch Outbox. Yield a durable "
-                                    "RuntimeEvent (PostCommitEvent, TaskStateEvent, NotificationEvent) "
-                                    "instead, or pass allow_non_durable_callbacks=True temporarily "
-                                    "during migration."
-                                )
-                            warnings.warn(
-                                f"{pname}.start_requests(task) yielded a non-durable callable under "
-                                "allow_non_durable_callbacks=True (best-effort only; planned for removal in 1.0.0).",
-                                DeprecationWarning,
-                                stacklevel=2,
-                            )
-                            spawned_callbacks.append(res)
-                        elif res is not None:
-                            raise TypeError(
-                                f"start_requests(task) yielded unsupported type {type(res).__name__}"
-                            )
-
-            seed_buckets = None
-            if spawned_items:
-                selection = ItemDedupPlan()
-                seed_buckets, item_events, _ = _normalize_items_into_buckets(
-                    spawned_items,
-                    invoke_pre_to_db=True,
-                    item_dedup=self.context.item_dedup,
-                    allow_legacy_item_pipelines=self.config.pipeline.allow_legacy_item_pipelines,
-                    dedup_plan=selection,
-                )
-                seed_id = compute_deterministic_seed_request_id(
-                    self.context.run_id, batch_id, task_stable_key, requeue_epoch=requeue_epoch,
-                )
-                freeze_seed_plan(item_events, seed_buckets, selection, self.config.pipeline.batch_max_size,
-                                 partial(self.context._sink_router.seed_targets, request_id=seed_id, order=_DeliveryOrder(None)))
-            else:
-                item_events = []
-
-            request_events: List[Dict[str, Any]] = []
-            for logical_idx, (pname, req) in enumerate(spawned_requests):
-                canonical_id = compute_deterministic_task_request_id(
-                    self.context.run_id, batch_id, task_stable_key, pname, req,
-                    logical_index=logical_idx, requeue_epoch=requeue_epoch,
-                )
-                explicit_id = getattr(req, "request_id", None)
-                if explicit_id:
-                    req_id = validate_bounded_identifier(
-                        str(explicit_id), "request_id", MAX_REQUEST_ID_LENGTH
-                    )
-                else:
-                    req_id = canonical_id
-                    req.request_id = req_id
-                payload_json = serialize_request_v2(
-                    req,
-                    request_id=req_id,
-                    run_id=self.context.run_id,
-                    field_encryptor=self.context.field_encryptor,
-                )
-                request_events.append(
-                    {
-                        "request_id": req_id,
-                        "payload_json": payload_json,
-                        "priority": int(getattr(req, "priority", 300)),
-                        "explicit_id": bool(explicit_id),
-                        "root_identity": task_root_identity(
-                            self.context.run_id, record.task_id, rec_epoch, canonical_id
-                        ),
-                    }
-                )
-
-            seed_intent = next((
-                ev for ev in spawned_events
-                if ev.event_type == "task_state"
-                and str(ev.payload.get("dispatch_id") or "") == dispatch_id
-                and str(ev.payload.get("task_id")) == record.task_id
-            ), None)
-
-            dispatch_rec = TaskDispatchRecord(
-                dispatch_id=dispatch_id,
-                run_id=self.context.run_id,
-                batch_id=batch_str,
-                task_id=record.task_id,
-                task_stable_key=task_stable_key,
-                claim_token=record.lease_token,
-                status=TaskDispatchStatus.STAGED,
-                request_events=tuple(request_events),
-                item_events=tuple(item_events),
-                event_events=tuple(ev.to_dict() for ev in spawned_events),
-                explicit_updated=seed_intent is not None,
-                state_intent=safe_dumps(seed_intent.to_dict()) if seed_intent else "",
-                created_at=float(self._clock()),
-                updated_at=float(self._clock()),
-                user_task_id=user_id_str,
-                batch_epoch=rec_epoch,
-                requeue_epoch=requeue_epoch,
+            plan = self._prepare_claim(
+                record, batch_id, rec_epoch, task_stable_key, user_id_str, target_names, dispatch_id,
             )
             self._require_claim(record.task_id, record.lease_token, rec_epoch)
-            stage_status, stored = self.dispatch_store.stage_dispatch(dispatch_rec)
-            if stage_status == "stale":
-                log.warning(
-                    "TaskBatchRunner skipped staging stale task_id=%s (lease lost before stage)",
-                    record.task_id,
-                )
+            status, stored = self.dispatch_store.stage_dispatch(plan.dispatch)
+            if status == "stale":
                 raise _TaskLeaseUnavailable(record.task_id)
         except _TaskLeaseUnavailable:
             if self._stop_event.is_set():
@@ -672,47 +505,203 @@ class _TaskPublisher:
                     self._clear_local_tracking_locked(record.task_id)
             return 0
         except Exception as exc:
+            # 写入响应可能丢失，同令牌的并发生成也可能已登记。已有派发只能按原记录恢复。
+            if self.dispatch_store.get_dispatch(dispatch_id) is not None:
+                raise
             redacted = redact_exception(exc)
             log.error(
                 "TaskBatchRunner failed staging dispatch for task_id=%s: %s",
                 record.task_id,
                 redacted,
             )
-            with self._track_lock:
-                self._clear_local_tracking_locked(record.task_id)
-            is_conflict = isinstance(
-                exc, (TaskDispatchDuplicateConflictError, MigrationError)
-            )
-            fails = self._dispatch_failures.get(task_stable_key, 0) + 1
-            self._dispatch_failures[task_stable_key] = fails
-            permanent = (
-                is_conflict
-                or fails >= self._max_dispatch_retries
-                or record.attempt >= self._max_dispatch_retries
-            )
-            if permanent:
-                self._dispatch_failures.pop(task_stable_key, None)
-            nacked = self.task_source.nack_task(
-                record.task_id,
-                **self._ts_kwargs_with_epoch(
-                    "nack_task",
-                    rec_epoch,
-                    lease_token=record.lease_token,
-                    error=redacted,
-                    permanent=permanent,
-                ),
-            )
-            if nacked is not False:
-                self._record_task_nack_evidence(
-                    record.task_id,
-                    permanent=permanent,
-                )
+            self._reject_attempt(record.task_id, record.lease_token, rec_epoch, task_stable_key, record.attempt, exc)
             return 0
 
+        if status != "staged":
+            return self._publish_dispatch(stored, attempt=record.attempt, resumed=True)
         return self._publish_dispatch(
-            stored,
-            attempt=record.attempt,
-            seed_instances=seed_buckets if stage_status == "staged" else None,
-            post_callbacks=spawned_callbacks,
-            post_events=spawned_events,
+            stored, attempt=record.attempt, seed_instances=plan.seed_instances,
+            post_callbacks=plan.callbacks,
         )
+
+    def _prepare_claim(
+        self, record: TaskRecord, batch_id: Optional[str], rec_epoch: Optional[int],
+        task_stable_key: str, user_id_str: Optional[str], target_names: Sequence[str], dispatch_id: str,
+    ) -> _TaskPlan:
+        batch_str = "" if batch_id is None else str(batch_id)
+        task_dict = PerfectDict(_dict=dict(record.data))
+        spawned_requests: List[Tuple[str, Request]] = []
+        spawned_items: List[Item] = []
+        spawned_callbacks: List[Callable] = []
+        spawned_events: List[RuntimeEvent] = []
+
+        targets: List[Tuple[str, Any, Optional[threading.Lock]]] = []
+        for pname in target_names:
+            parser, shared_lock = self._get_or_create_seed_parser(pname)
+            targets.append((pname, parser, shared_lock))
+
+        now_ev_ts = float(self._clock())
+        requeue_epoch = self.dispatch_store.get_requeue_epoch(
+            self.context.run_id, batch_str, task_stable_key
+        )
+        seed_task_ctx = TaskExecutionContext(
+            run_id=self.context.run_id,
+            task_id=record.task_id,
+            lease_token=record.lease_token,
+            dispatch_id=dispatch_id,
+            user_task_id=user_id_str,
+            batch_id=batch_str,
+            batch_epoch=rec_epoch,
+            task_stable_key=task_stable_key,
+            requeue_epoch=requeue_epoch,
+        )
+        # 重新生成会丢失动态目标绑定，或把尚未核对的旧键改为新版作用域。
+        lookup = getattr(self.dispatch_store, "prior_seed", None)
+        if lookup:
+            prior = lookup(seed_task_ctx)
+            if (prior and not prior.source_settled and prior.run_id == seed_task_ctx.run_id and prior.batch_id == batch_str
+                    and prior.batch_epoch == rec_epoch and prior.task_id == record.task_id
+                    and prior.task_stable_key == task_stable_key and prior.requeue_epoch == requeue_epoch
+                    and prior.item_events):
+                return _TaskPlan(replace(
+                    prior, dispatch_id=dispatch_id, claim_token=record.lease_token,
+                    status=TaskDispatchStatus.STAGED, source_settled=False, last_error=None,
+                    created_at=now_ev_ts, updated_at=now_ev_ts,
+                ))
+        with task_execution_context(
+            run_id=self.context.run_id,
+            task_id=record.task_id,
+            lease_token=record.lease_token,
+            dispatch_id=dispatch_id,
+            user_task_id=user_id_str,
+            batch_id=batch_str,
+            batch_epoch=rec_epoch,
+            task_stable_key=task_stable_key,
+            requeue_epoch=requeue_epoch,
+        ):
+            for pname, parser, shared_lock in targets:
+                lock_ctx = shared_lock if shared_lock is not None else nullcontext()
+                with lock_ctx:
+                    results = parser.start_requests(task_dict)
+                    if results is not None and not isinstance(results, Iterable):
+                        raise TypeError(
+                            f"{pname}.start_requests(task) must return an iterable"
+                        )
+                    materialized = list(results or [])
+                for res in materialized:
+                    if isinstance(res, Request):
+                        res.parser_name = res.parser_name or pname
+                        spawned_requests.append((pname, res))
+                    elif isinstance(res, Item):
+                        spawned_items.append(res)
+                    elif isinstance(res, RuntimeEvent):
+                        spawned_events.append(
+                            bind_runtime_event_with_task_context(
+                                res,
+                                run_id=self.context.run_id,
+                                request_id=f"{self.context.run_id}:task:{task_stable_key}",
+                                parser_name=pname,
+                                scope=f"task_seed:{batch_str}",
+                                logical_index=len(spawned_events),
+                                task_ctx=seed_task_ctx,
+                                now=now_ev_ts,
+                            )
+                        )
+                    elif callable(res):
+                        if not self._allow_non_durable_callbacks:
+                            raise MigrationError(
+                                f"{pname}.start_requests(task) yielded a non-durable callable, "
+                                "which cannot be persisted in TaskDispatch Outbox. Yield a durable "
+                                "RuntimeEvent (PostCommitEvent, TaskStateEvent, NotificationEvent) "
+                                "instead, or pass allow_non_durable_callbacks=True temporarily "
+                                "during migration."
+                            )
+                        warnings.warn(
+                            f"{pname}.start_requests(task) yielded a non-durable callable under "
+                            "allow_non_durable_callbacks=True (best-effort only; planned for removal in 1.0.0).",
+                            DeprecationWarning,
+                            stacklevel=2,
+                        )
+                        spawned_callbacks.append(res)
+                    elif res is not None:
+                        raise TypeError(
+                            f"start_requests(task) yielded unsupported type {type(res).__name__}"
+                        )
+
+        seed_buckets = None
+        if spawned_items:
+            selection = ItemDedupPlan()
+            seed_buckets, item_events, _ = _normalize_items_into_buckets(
+                spawned_items,
+                invoke_pre_to_db=True,
+                item_dedup=self.context.item_dedup,
+                allow_legacy_item_pipelines=self.config.pipeline.allow_legacy_item_pipelines,
+                dedup_plan=selection,
+            )
+            seed_id = compute_deterministic_seed_request_id(
+                self.context.run_id, batch_id, task_stable_key, requeue_epoch=requeue_epoch,
+            )
+            freeze_seed_plan(item_events, seed_buckets, selection, self.config.pipeline.batch_max_size,
+                             partial(self.context._sink_router.seed_targets, request_id=seed_id, order=_DeliveryOrder(None)))
+        else:
+            item_events = []
+
+        request_events: List[Dict[str, Any]] = []
+        for logical_idx, (pname, req) in enumerate(spawned_requests):
+            canonical_id = compute_deterministic_task_request_id(
+                self.context.run_id, batch_id, task_stable_key, pname, req,
+                logical_index=logical_idx, requeue_epoch=requeue_epoch,
+            )
+            explicit_id = getattr(req, "request_id", None)
+            if explicit_id:
+                req_id = validate_bounded_identifier(
+                    str(explicit_id), "request_id", MAX_REQUEST_ID_LENGTH
+                )
+            else:
+                req_id = canonical_id
+                req.request_id = req_id
+            payload_json = serialize_request_v2(
+                req,
+                request_id=req_id,
+                run_id=self.context.run_id,
+                field_encryptor=self.context.field_encryptor,
+            )
+            request_events.append(
+                {
+                    "request_id": req_id,
+                    "payload_json": payload_json,
+                    "priority": int(getattr(req, "priority", 300)),
+                    "explicit_id": bool(explicit_id),
+                    "root_identity": task_root_identity(
+                        self.context.run_id, record.task_id, rec_epoch, canonical_id
+                    ),
+                }
+            )
+
+        seed_intent = next((
+            ev for ev in spawned_events
+            if ev.event_type == "task_state"
+            and str(ev.payload.get("dispatch_id") or "") == dispatch_id
+            and str(ev.payload.get("task_id")) == record.task_id
+        ), None)
+
+        dispatch_rec = TaskDispatchRecord(
+            dispatch_id=dispatch_id,
+            run_id=self.context.run_id,
+            batch_id=batch_str,
+            task_id=record.task_id,
+            task_stable_key=task_stable_key,
+            claim_token=record.lease_token,
+            status=TaskDispatchStatus.STAGED,
+            request_events=tuple(request_events),
+            item_events=tuple(item_events),
+            event_events=tuple(ev.to_dict() for ev in spawned_events),
+            explicit_updated=seed_intent is not None,
+            state_intent=safe_dumps(seed_intent.to_dict()) if seed_intent else "",
+            created_at=float(self._clock()),
+            updated_at=float(self._clock()),
+            user_task_id=user_id_str,
+            batch_epoch=rec_epoch,
+            requeue_epoch=requeue_epoch,
+        )
+        return _TaskPlan(dispatch_rec, seed_buckets, spawned_callbacks)

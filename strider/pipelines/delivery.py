@@ -21,7 +21,8 @@ from strider.pipelines.identity import (
 )
 from strider.pipelines.progress import _DeliveryOrder, _persist_pipeline_progress_with_retry
 from strider.pipelines.receipt import (
-    IdempotentPipelineWrapper, SinkReceiptStore, TransactionalPipeline, _sink_success, sink_execution_context,
+    IdempotentPipelineWrapper, ReceiptWriteUnconfirmed, SinkReceiptStore, TransactionalPipeline,
+    _sink_success, pending_receipt_indices, sink_execution_context,
 )
 from strider.queue.base import Lease, QueueBackend
 from strider.utils.log import log
@@ -216,7 +217,7 @@ class _LegacyReceipts:
     def verify(self, run_id: str, request_id: str) -> None:
         for (_, name), (store, location, checks) in self.reads.items():
             keys = list(checks)
-            pending = set(store.filter_uncommitted_batch(run_id, request_id, keys, name))
+            pending = set(pending_receipt_indices(store, run_id, request_id, keys, name))
             if any(i not in pending and not checks[k] for i, k in enumerate(keys)):
                 raise LegacyNativeKeyError(
                     f"{location}. Receipt {name!r} conflicts with external confirmation "
@@ -367,7 +368,7 @@ def execute_buckets_for_pipelines(
             if isinstance(pipe, IdempotentPipelineWrapper):
                 if receipt_store is not None and pipe._store is not receipt_store:
                     raise ValueError(f"{location}: target {pid!r} uses a different receipt_store")
-            elif custom and receipt_store is not None:
+            elif receipt_store is not None:
                 pipe = IdempotentPipelineWrapper(pipe, receipt_store, pipeline_name=pid)
             _check_operation(pipe, pid, bucket, location)
             bindings.check(pid, pipe, location)
@@ -398,22 +399,30 @@ def execute_buckets_for_pipelines(
 
                 if progress_key in committed_pipelines:
                     continue
-                with sink_execution_context(
-                    run_id=run_id, request_id=request_id,
-                    fencing_token=fencing_token, ordered_keys=ordered_keys,
-                    legacy_native_keys=bucket.get("legacy_native_keys", False),
-                    target="" if bucket["legacy_native_keys"] or (
-                        not bucket["is_custom"] and len(target_pipelines) == 1
-                    ) else pipeline_id,
-                ) as exec_ctx:
-                    ok = _invoke_pipeline_chunk(
-                        pipeline,
-                        op=op,
-                        table=table,
-                        chunk=chunk,
-                        update_keys=update_keys,
-                        execution_context=exec_ctx,
-                    )
+                try:
+                    with sink_execution_context(
+                        run_id=run_id, request_id=request_id,
+                        fencing_token=fencing_token, ordered_keys=ordered_keys,
+                        legacy_native_keys=bucket.get("legacy_native_keys", False),
+                        target="" if bucket["legacy_native_keys"] or (
+                            not bucket["is_custom"] and len(target_pipelines) == 1
+                        ) else pipeline_id,
+                    ) as exec_ctx:
+                        ok = _invoke_pipeline_chunk(
+                            pipeline,
+                            op=op,
+                            table=table,
+                            chunk=chunk,
+                            update_keys=update_keys,
+                            execution_context=exec_ctx,
+                        )
+                except ReceiptWriteUnconfirmed as exc:
+                    raise SinkCommitUncertaintyError(SinkCommitResult(
+                        status=SinkCommitStatus.COMMITTED_BUT_PROGRESS_UNKNOWN,
+                        pipeline_id=pipeline_id, progress_key=progress_key,
+                        delivery_guarantee=guarantee, table=table, chunk_digest=chunk_digest,
+                        error=redact_exception(exc),
+                    )) from exc
                 if not ok:
                     return False
 

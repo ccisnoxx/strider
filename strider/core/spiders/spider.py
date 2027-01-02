@@ -8,6 +8,7 @@ Created on 2020/4/22 12:05 AM
 @email: boris_liu@foxmail.com
 """
 
+import threading
 import time
 import warnings
 from collections.abc import Iterable
@@ -16,6 +17,7 @@ import strider.setting as setting
 import strider.utils.tools as tools
 from strider.core.base_parser import BaseParser
 from strider.core.scheduler import Scheduler
+from strider.core.spiders._runtime import run_runtime_spider, runtime_entry, stopped_before_start
 from strider.db.redisdb import RedisDB
 from strider.network.item import Item
 from strider.network.request import Request
@@ -85,6 +87,7 @@ class Spider(
             self._is_distributed_task = False
             self._is_show_not_task = False
             self._v2_stop_requested = False
+            self._v2_run_lock = threading.Lock()
 
             if "auto_stop_when_spider_done" in kwargs:
                 resolved_keep_alive = not bool(kwargs.pop("auto_stop_when_spider_done"))
@@ -267,63 +270,36 @@ class Spider(
 
     def start_monitor_task(self, *args, **kws):
         if getattr(self, "_use_runtime_v2", False):
-            if getattr(self, "_v2_stop_requested", False):
-                from strider.core.runtime import RunResult
-
-                self._v2_last_result = RunResult(
-                    execution_status="stopped",
-                    delivery_status="incomplete",
-                )
+            with runtime_entry(self):
+                if stopped_before_start(self):
+                    return
+                adapter = self._ensure_runtime_adapter()
+                executor = adapter.executor
+                executor._claim_run()
+                try:
+                    if self._v2_stop_requested:
+                        executor.stop()
+                    else:
+                        executor.ensure_parsers_started()
+                    while not self._v2_stop_requested:
+                        stats = adapter.context.queue.stats()
+                        if stats.active < self._min_task_count:
+                            executor.seed_start_requests()
+                        else:
+                            log.info("Queue V2 中尚有%s条积压任务，暂时不派发新任务", stats.active)
+                        if not self._keep_alive or executor._stop_event.wait(self._check_task_interval):
+                            break
+                except BaseException as exc:
+                    executor._record_failure(exc)
+                    raise
+                finally:
+                    executor._finish_monitor(keep_queue=self._v2_queue is not None)
+                    if self._v2_queue is None:
+                        self._v2_last_result = adapter.result
+                        self._runtime_adapter = None
+                    else:
+                        self._monitor_executor = executor
                 return
-            adapter = self._ensure_runtime_adapter()
-            with adapter.executor._state_lock:
-                adapter.executor._execution_status = "running"
-            adapter.executor.error = None
-            monitor_succeeded = False
-            try:
-                adapter.executor.ensure_parsers_started()
-                while not getattr(self, "_v2_stop_requested", False):
-                    stats = adapter.context.queue.stats()
-                    if stats.active < self._min_task_count:
-                        adapter.executor.seed_start_requests()
-                    else:
-                        log.info(
-                            "Queue V2 中尚有%s条积压任务，暂时不派发新任务",
-                            stats.active,
-                        )
-                    if not self._keep_alive:
-                        break
-                    time.sleep(self._check_task_interval)
-                monitor_succeeded = (
-                    not getattr(self, "_v2_stop_requested", False)
-                    and not adapter.executor._stop_requested
-                )
-            except BaseException as exc:
-                with adapter.executor._state_lock:
-                    if isinstance(exc, Exception):
-                        adapter.executor.error = exc
-                        adapter.executor._execution_status = "failed"
-                    else:
-                        adapter.executor._stop_requested = True
-                        adapter.executor._execution_status = "stopped"
-                raise
-            finally:
-                with adapter.executor._state_lock:
-                    if adapter.executor._execution_status not in ("failed", "stopped"):
-                        adapter.executor._execution_status = (
-                            "succeeded" if monitor_succeeded else "stopped"
-                        )
-                if self._v2_queue is None:
-                    adapter.executor._finalize_run_resources(ignore_active_tasks=True)
-                    self._v2_last_result = adapter.result
-                    self._runtime_adapter = None
-                else:
-                    adapter.executor._finish_and_close_parsers()
-                    adapter.executor._capture_run_result(
-                        finalized=True, ignore_active_tasks=True
-                    )
-                    self._v2_last_result = adapter.result
-            return
 
         if not self.is_reach_next_spider_time():
             return
@@ -420,6 +396,11 @@ class Spider(
 
     def _ensure_runtime_adapter(self):
         if self._runtime_adapter is not None:
+            if getattr(self, "_monitor_executor", None) is self._runtime_adapter.executor:
+                from strider.core.runtime import RuntimeExecutor
+
+                self._runtime_adapter.executor = RuntimeExecutor(self._runtime_adapter.context)
+                self._monitor_executor = None
             return self._runtime_adapter
         from strider.core.legacy_adapter import LegacySpiderAdapter
 
@@ -491,44 +472,10 @@ class Spider(
 
     def run(self):
         if getattr(self, "_use_runtime_v2", False):
-            if getattr(self, "_v2_stop_requested", False):
-                from strider.core.runtime import RunResult
-
-                self._v2_last_result = RunResult(
-                    execution_status="stopped",
-                    delivery_status="incomplete",
-                )
-                return
-            adapter = self._ensure_runtime_adapter()
-            started_blocking = False
-            try:
-                if callable(self._begin_callback):
-                    self._begin_callback()
-                started_blocking = True
-                adapter.run_blocking(seed=bool(self._auto_start_requests))
-            except BaseException as exc:
-                if not started_blocking:
-                    with adapter.executor._state_lock:
-                        if isinstance(exc, Exception):
-                            adapter.executor.error = exc
-                            adapter.executor._execution_status = "failed"
-                        else:
-                            adapter.executor._stop_requested = True
-                            adapter.executor._execution_status = "stopped"
-                raise
-            finally:
-                if not started_blocking:
-                    adapter.executor._finalize_run_resources()
-                if adapter.result is not None:
-                    self._v2_last_result = adapter.result
-                if callable(self._end_callback):
-                    self._end_callback()
-            return
-        try:
-            super(Spider, self).run()
-        except BaseException:
-            # Keep metrics import referenced cleanly in Spider module
-            raise
+            return run_runtime_spider(
+                self, self._ensure_runtime_adapter, seed=bool(self._auto_start_requests)
+            )
+        super().run()
 
     def stop_spider(self):
         if getattr(self, "_use_runtime_v2", False):
@@ -541,7 +488,7 @@ class Spider(
     @property
     def result(self):
         if getattr(self, "_use_runtime_v2", False):
-            if self._runtime_adapter is not None and self._runtime_adapter.result is not None:
+            if self._runtime_adapter is not None:
                 return self._runtime_adapter.result
             return getattr(self, "_v2_last_result", None)
         return None

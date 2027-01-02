@@ -17,6 +17,10 @@ class MigrationError(ValueError):
     """
 
 
+class RecoveryRejectedError(ValueError):
+    """恢复身份、运行条件或投种证据不满足冻结合同。"""
+
+
 class TaskResultConflictError(RuntimeError):
     """Raised when a retried parse produces a different result digest after partial sink commit."""
 

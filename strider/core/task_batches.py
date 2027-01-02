@@ -130,9 +130,14 @@ class InMemoryBatchCoordinator(BatchCoordinator):
             self._interval_seconds = max(0.0, float(batch_interval_days) * 86400.0)
         self._clock = clock
         self._lock = threading.Lock()
-        self._epoch: int = 0
         self._batches: List[BatchInfo] = []
-        self._active: Optional[BatchInfo] = None
+
+    @property
+    def _active(self) -> Optional[BatchInfo]:
+        # 仅在锁内读取。历史的最后一条就是当前批次，关闭后不再另存活动副本。
+        if self._batches and not self._batches[-1].is_done:
+            return self._batches[-1]
+        return None
 
     @property
     def history(self) -> List[BatchInfo]:
@@ -154,99 +159,40 @@ class InMemoryBatchCoordinator(BatchCoordinator):
         on_new_batch: Optional[Callable[..., Any]] = None,
         task_source: Optional[TaskSource] = None,
     ) -> Optional[BatchInfo]:
-        ts = self._clock() if now is None else float(now)
         with self._lock:
-            if self._active is not None and not self._active.is_done:
-                if self._active.opening_stage == BatchOpeningStage.OPENING.value:
-                    if task_source is None and not callable(on_new_batch):
-                        return None
-                    if callable(on_new_batch):
-                        _invoke_on_new_batch(on_new_batch, self._active.batch_epoch)
-                    elif task_source is not None:
-                        _call_task_source_reset(task_source, self._active.batch_epoch)
-                    resumed = BatchInfo(
-                        batch_id=self._active.batch_id,
-                        batch_date=self._active.batch_date,
-                        started_at=self._active.started_at,
-                        interval_seconds=self._active.interval_seconds,
-                        is_done=False,
-                        is_new=False,
-                        total_count=self._active.total_count,
-                        done_count=self._active.done_count,
-                        fail_count=self._active.fail_count,
-                        batch_epoch=self._active.batch_epoch,
-                        opening_stage=BatchOpeningStage.READY.value,
-                    )
-                    self._active = resumed
-                    self._batches[-1] = resumed
-                    return resumed
-                return BatchInfo(
-                    batch_id=self._active.batch_id,
-                    batch_date=self._active.batch_date,
-                    started_at=self._active.started_at,
-                    interval_seconds=self._active.interval_seconds,
-                    is_done=False,
-                    is_new=False,
-                    total_count=self._active.total_count,
-                    done_count=self._active.done_count,
-                    fail_count=self._active.fail_count,
-                    batch_epoch=self._active.batch_epoch,
-                    opening_stage=self._active.opening_stage,
-                )
-            if self._batches:
-                last = self._batches[-1]
-                if ts < last.started_at + self._interval_seconds:
+            current = self._active
+            if current is not None:
+                if current.opening_stage != BatchOpeningStage.OPENING.value:
+                    return replace(current, is_new=False)
+                if task_source is None and not callable(on_new_batch):
                     return None
-            new_epoch = self._epoch + 1
-            batch_date, _ = _format_batch_date(ts, self._interval_seconds)
-            batch_id = f"batch_{len(self._batches) + 1}_{uuid.uuid4().hex[:8]}"
-            if task_source is not None:
-                self._epoch = new_epoch
+                opening = replace(current, is_new=False)
+            else:
+                ts = self._clock() if now is None else float(now)
+                last = self._batches[-1] if self._batches else None
+                if last and ts < last.started_at + self._interval_seconds:
+                    return None
+                batch_date, _ = _format_batch_date(ts, self._interval_seconds)
                 opening = BatchInfo(
-                    batch_id=batch_id,
-                    batch_date=batch_date,
-                    started_at=ts,
-                    interval_seconds=self._interval_seconds,
-                    is_done=False,
-                    is_new=True,
-                    batch_epoch=new_epoch,
+                    batch_id=f"batch_{len(self._batches) + 1}_{uuid.uuid4().hex[:8]}",
+                    batch_date=batch_date, started_at=ts, interval_seconds=self._interval_seconds,
+                    batch_epoch=last.batch_epoch + 1 if last else 1,
                     opening_stage=BatchOpeningStage.OPENING.value,
                 )
-                self._batches.append(opening)
-                self._active = opening
-                if callable(on_new_batch):
-                    _invoke_on_new_batch(on_new_batch, new_epoch)
-                else:
-                    _call_task_source_reset(task_source, new_epoch)
-                ready = BatchInfo(
-                    batch_id=batch_id,
-                    batch_date=batch_date,
-                    started_at=ts,
-                    interval_seconds=self._interval_seconds,
-                    is_done=False,
-                    is_new=True,
-                    batch_epoch=new_epoch,
-                    opening_stage=BatchOpeningStage.READY.value,
-                )
-                self._batches[-1] = ready
-                self._active = ready
-                return ready
+                # 带任务源的重置可能已生效，先记录身份。纯回调模式沿用成功后才创建的约定。
+                if task_source is not None:
+                    self._batches.append(opening)
+
             if callable(on_new_batch):
-                _invoke_on_new_batch(on_new_batch, new_epoch)
-            self._epoch = new_epoch
-            info = BatchInfo(
-                batch_id=batch_id,
-                batch_date=batch_date,
-                started_at=ts,
-                interval_seconds=self._interval_seconds,
-                is_done=False,
-                is_new=True,
-                batch_epoch=new_epoch,
-                opening_stage=BatchOpeningStage.READY.value,
-            )
-            self._batches.append(info)
-            self._active = info
-            return info
+                _invoke_on_new_batch(on_new_batch, opening.batch_epoch)
+            elif task_source is not None:
+                _call_task_source_reset(task_source, opening.batch_epoch)
+            ready = replace(opening, opening_stage=BatchOpeningStage.READY.value)
+            if current is None and task_source is None:
+                self._batches.append(ready)
+            else:
+                self._batches[-1] = ready
+            return ready
 
     def update_progress(
         self,
@@ -257,26 +203,12 @@ class InMemoryBatchCoordinator(BatchCoordinator):
         fail_count: int,
     ) -> None:
         with self._lock:
-            if (
-                self._active is not None
-                and self._active.batch_id == batch_id
-                and not self._active.is_done
-            ):
-                updated = BatchInfo(
-                    batch_id=self._active.batch_id,
-                    batch_date=self._active.batch_date,
-                    started_at=self._active.started_at,
-                    interval_seconds=self._active.interval_seconds,
-                    is_done=self._active.is_done,
-                    is_new=False,
-                    total_count=int(total_count),
-                    done_count=int(done_count),
-                    fail_count=int(fail_count),
-                    batch_epoch=self._active.batch_epoch,
-                    opening_stage=self._active.opening_stage,
+            current = self._active
+            if current and current.batch_id == batch_id:
+                self._batches[-1] = replace(
+                    current, is_new=False, total_count=int(total_count),
+                    done_count=int(done_count), fail_count=int(fail_count),
                 )
-                self._active = updated
-                self._batches[-1] = updated
 
     def close_batch(
         self,
@@ -288,42 +220,22 @@ class InMemoryBatchCoordinator(BatchCoordinator):
         expected_batch_epoch: Optional[int] = None,
     ) -> bool:
         with self._lock:
-            if (
-                self._active is None
-                or self._active.batch_id != batch_id
-                or self._active.is_done
-                or self._active.opening_stage != BatchOpeningStage.READY.value
-            ):
+            current = self._active
+            if (not current or current.batch_id != batch_id
+                    or current.opening_stage != BatchOpeningStage.READY.value
+                    or (expected_batch_epoch is not None and current.batch_epoch != int(expected_batch_epoch))):
                 return False
-            if (
-                expected_batch_epoch is not None
-                and int(self._active.batch_epoch) != int(expected_batch_epoch)
-            ):
-                return False
-            closed = BatchInfo(
-                batch_id=self._active.batch_id,
-                batch_date=self._active.batch_date,
-                started_at=self._active.started_at,
-                interval_seconds=self._active.interval_seconds,
-                is_done=True,
-                is_new=False,
-                total_count=int(total_count),
-                done_count=int(done_count),
-                fail_count=int(fail_count),
-                batch_epoch=self._active.batch_epoch,
-                opening_stage=self._active.opening_stage,
+            self._batches[-1] = replace(
+                current, is_done=True, is_new=False, total_count=int(total_count),
+                done_count=int(done_count), fail_count=int(fail_count),
             )
-            self._batches[-1] = closed
-            self._active = None
             return True
 
     def next_batch_at(self, *, now: Optional[float] = None) -> Optional[float]:
-        ts = self._clock() if now is None else float(now)
         with self._lock:
-            if self._active is not None and not self._active.is_done:
+            if self._active is not None or not self._batches:
                 return None
-            if not self._batches:
-                return None
+            ts = self._clock() if now is None else float(now)
             due = self._batches[-1].started_at + self._interval_seconds
             return None if ts >= due else due
 

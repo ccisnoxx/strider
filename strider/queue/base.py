@@ -26,6 +26,7 @@ from strider.core.serialization import (
 from strider.queue.root_ack import RootAckChanged, inherited_child_identity
 from strider.utils.log import log
 from strider.utils.redact import QueueFieldEncryptor, redact_exception, redact_text
+from strider.utils.tail_thread import thread_launched
 
 
 class _AdmissionVersion:
@@ -938,6 +939,7 @@ class LeaseRenewer:
         lease_seconds: float = 60.0,
         interval_seconds: Optional[float] = None,
         on_stale: Optional[Callable[[Lease], None]] = None,
+        start_thread: Optional[Callable[[Callable[[], None], str], threading.Thread]] = None,
     ):
         self._queue = queue
         self._lease = lease
@@ -951,22 +953,32 @@ class LeaseRenewer:
         else:
             self._interval = default_interval
         self._on_stale = on_stale
+        self._start_thread = start_thread
+        self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._deadline: float = 0.0
         self.renew_count = 0
 
     def start(self) -> "LeaseRenewer":
-        if self._thread is not None and self._thread.is_alive():
-            return self
-        self._stop_event.clear()
-        self._deadline = time.monotonic() + self._lease_seconds
-        self._thread = threading.Thread(
-            target=self._run,
-            name=f"lease-renewer-{self._lease.request_id}",
-            daemon=True,
-        )
-        self._thread.start()
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return self
+            self._stop_event.clear()
+            self._deadline = time.monotonic() + self._lease_seconds
+            name = f"lease-renewer-{self._lease.request_id}"
+            try:
+                if self._start_thread is None:
+                    self._thread = threading.Thread(target=self._run, name=name, daemon=True)
+                    self._thread.start()
+                else:
+                    self._thread = self._start_thread(self._run, name)
+            except BaseException:
+                # __enter__ 失败后不会再调用 __exit__，已启动的续租必须自行退出。
+                self._stop_event.set()
+                if self._thread is not None and not thread_launched(self._thread):
+                    self._thread = None
+                raise
         return self
 
     def _mark_stale(self, reason: str) -> None:
@@ -984,25 +996,20 @@ class LeaseRenewer:
                 pass
 
     def _run(self) -> None:
-        in_retry_backoff = False
         while not self._stop_event.is_set():
             remaining = self._deadline - time.monotonic()
             if remaining <= 0.0:
                 if not self._stop_event.is_set():
                     self._mark_stale("deadline_elapsed")
                 break
-            if in_retry_backoff:
-                # Retry promptly within remaining lease budget instead of sleeping past deadline
-                wait_s = min(self._interval, max(0.01, remaining / 2.0))
-                if wait_s >= remaining:
-                    wait_s = max(0.001, remaining * 0.5)
-            else:
-                wait_s = min(self._interval, remaining)
+            # 慢响应和异常重试都只能花费剩余租期，避免睡到回收截止点。
+            wait_s = min(self._interval, max(0.001, remaining / 2.0))
             if self._stop_event.wait(wait_s):
                 break
             if self._stop_event.is_set():
                 break
             attempt_started = time.monotonic()
+            attempted_at = time.time()
             if attempt_started >= self._deadline:
                 if not self._stop_event.is_set():
                     self._mark_stale("deadline_elapsed")
@@ -1021,7 +1028,6 @@ class LeaseRenewer:
                     self._lease.request_id,
                     redact_exception(exc),
                 )
-                in_retry_backoff = True
                 if time.monotonic() >= self._deadline:
                     if not self._stop_event.is_set():
                         self._mark_stale("renew_error_past_deadline")
@@ -1030,24 +1036,28 @@ class LeaseRenewer:
 
             if self._stop_event.is_set():
                 break
-            if ok:
-                in_retry_backoff = False
-                self.renew_count += 1
-                self._deadline = attempt_started + self._lease_seconds
-                self._lease.lease_expires_at = time.time() + self._lease_seconds
-            else:
+            if not ok:
                 self._mark_stale("stale_token")
                 break
+            self._deadline = attempt_started + self._lease_seconds
+            if time.monotonic() >= self._deadline:
+                self._mark_stale("renew_reply_past_deadline")
+                break
+            self.renew_count += 1
+            self._lease.lease_expires_at = attempted_at + self._lease_seconds
 
     def stop(self, timeout: float = 2.0) -> None:
-        self._stop_event.set()
-        if self._thread is not None and self._thread.is_alive():
-            self._thread.join(timeout=timeout)
+        with self._lock:
+            self._stop_event.set()
+            thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=timeout)
 
     def __enter__(self) -> "LeaseRenewer":
         return self.start()
 
     def __exit__(self, *args) -> None:
+        # 超出本次等待预算的 renew 仍由托管它的执行器跟踪。
         self.stop()
 
 
@@ -1095,7 +1105,7 @@ class InMemoryLeaseQueue(QueueBackend):
         self._run_results: Dict[str, QueueRunOutcomes] = {}
         self._acknowledged_epochs: OrderedDict[str, int] = OrderedDict()
         self._uncertain: Dict[str, UncertaintyRecord] = {}
-        self._staged: Dict[str, Dict[str, Any]] = {}
+        self._staged: OrderedDict[str, Dict[str, Any]] = OrderedDict()
         self._progress_children: Dict[str, Set[str]] = {}
         self._progress_sinks: Dict[str, Set[str]] = {}
         self._progress_result: Dict[str, str] = {}
@@ -1238,7 +1248,8 @@ class InMemoryLeaseQueue(QueueBackend):
         self._validate_identifier(request_id, "request_id")
         with self._lock:
             lease = self._lease.get(request_id)
-            return lease is not None and lease.lease_token == lease_token
+            return (lease is not None and lease.lease_token == lease_token
+                    and self._processing[request_id] > self._clock())
 
     def is_active_or_dead(self, request_id: str) -> bool:
         self._validate_identifier(request_id, "request_id")
@@ -1256,8 +1267,8 @@ class InMemoryLeaseQueue(QueueBackend):
 
     def has_dead_letter(self, request_id: str) -> bool:
         self._validate_identifier(request_id, "request_id")
-        now = self._clock()
         with self._lock:
+            now = self._clock()
             failed_at = self._dead.get(request_id)
             if failed_at is None:
                 return False
@@ -1293,14 +1304,14 @@ class InMemoryLeaseQueue(QueueBackend):
 
     def is_completed(self, request_id: str) -> bool:
         self._validate_identifier(request_id, "request_id")
-        now = self._clock()
         with self._lock:
+            now = self._clock()
             return self._is_completed_locked(request_id, now)
 
     def get_request_state(self, request_id: str) -> Optional[QueueState]:
         self._validate_identifier(request_id, "request_id")
-        now = self._clock()
         with self._lock:
+            now = self._clock()
             if request_id in self._processing:
                 return QueueState.LEASED
             if request_id in self._ready:
@@ -1362,9 +1373,9 @@ class InMemoryLeaseQueue(QueueBackend):
         validated_priority = self._validate_priority(priority)
         validated_delay = self._validate_delay_seconds(delay_seconds)
         validated_retries = self._validate_max_retries(max_retries)
-        now = self._clock()
-        available_at = now + validated_delay
         with self._lock:
+            now = self._clock()
+            available_at = now + validated_delay
             if _ack_version is not None and self._ack_versions.get(request_id) is not _ack_version:
                 raise RootAckChanged
             if _ack_version is not None and _root_identity:
@@ -1448,8 +1459,8 @@ class InMemoryLeaseQueue(QueueBackend):
         self._validate_identifier(request_id, "request_id")
         if parent_request_id is not None:
             self._validate_identifier(parent_request_id, "parent_request_id")
-        now = self._clock()
         with self._lock:
+            now = self._clock()
             staged = self._staged.get(request_id)
             if staged is None:
                 # Idempotent activation if already activated for this exact publish_epoch
@@ -1586,8 +1597,8 @@ class InMemoryLeaseQueue(QueueBackend):
         self, request_id: str
     ) -> Tuple[Optional[QueueState], Optional[int]]:
         self._validate_identifier(request_id, "request_id")
-        now = self._clock()
         with self._lock:
+            now = self._clock()
             staged = self._staged.get(request_id)
             staged_epoch = int(staged["publish_epoch"]) if staged is not None else None
             if request_id in self._processing:
@@ -1626,9 +1637,9 @@ class InMemoryLeaseQueue(QueueBackend):
         )
         if validated_count <= 0:
             return []
-        now = self._clock()
         token_prefix = uuid.uuid4().hex
         with self._lock:
+            now = self._clock()
             due = [rid for rid, ts in self._delayed.items() if ts <= now]
             for rid in due[: validated_count * 4]:
                 self._delayed.pop(rid, None)
@@ -1666,7 +1677,8 @@ class InMemoryLeaseQueue(QueueBackend):
                 )
                 self._processing[rid] = expires_at
                 self._lease[rid] = lease
-                claimed.append(lease)
+                # 领取者可以更新本地续租信息，队列独立持有验证令牌与尝试次数。
+                claimed.append(replace(lease))
 
             return claimed
 
@@ -1679,10 +1691,10 @@ class InMemoryLeaseQueue(QueueBackend):
     ) -> bool:
         self._validate_identifier(request_id, "request_id")
         validated_lease = self._validate_lease_seconds(lease_seconds)
-        now = self._clock()
         with self._lock:
+            now = self._clock()
             lease = self._lease.get(request_id)
-            if lease is None or lease.lease_token != lease_token:
+            if lease is None or lease.lease_token != lease_token or self._processing[request_id] <= now:
                 return False
             new_exp = now + validated_lease
             lease.lease_expires_at = new_exp
@@ -1691,8 +1703,8 @@ class InMemoryLeaseQueue(QueueBackend):
 
     def ack(self, request_id: str, lease_token: str) -> bool:
         self._validate_identifier(request_id, "request_id")
-        now = self._clock()
         with self._lock:
+            now = self._clock()
             lease = self._lease.get(request_id)
             if lease is None or lease.lease_token != lease_token:
                 return False
@@ -1724,26 +1736,44 @@ class InMemoryLeaseQueue(QueueBackend):
         self._validate_identifier(request_id, "request_id")
         validated_delay = self._validate_delay_seconds(delay_seconds)
         safe_error = self._truncate_error(error)
-        now = self._clock()
         with self._lock:
+            now = self._clock()
             lease = self._lease.get(request_id)
             if lease is None or lease.lease_token != lease_token:
                 return 0
-            self._processing.pop(request_id, None)
-            self._lease.pop(request_id, None)
-            meta = self._meta.setdefault(
-                request_id, {"priority": 300, "attempts": 1, "max_retries": 3}
+            return self._retry_or_dead_locked(
+                request_id, now=now, delay=validated_delay, error=safe_error, force_dead=force_dead,
             )
-            meta["last_error"] = safe_error
-            if force_dead or meta["attempts"] > meta["max_retries"]:
-                self._dead[request_id] = now
-                self._record_failure_locked(request_id, QueueState.DEAD, lease_token, now)
-                return 2
-            if validated_delay > 0:
-                self._delayed[request_id] = now + validated_delay
-            else:
-                self._ready[request_id] = int(meta["priority"])
-            return 1
+
+    def _retry_or_dead_locked(
+        self, request_id: str, *, now: float, delay: float, error: str, force_dead: bool = False,
+    ) -> int:
+        """显式 NACK 与过期回收共用尝试预算、最后一次令牌和失败回执。"""
+        self._processing.pop(request_id, None)
+        lease = self._lease.pop(request_id, None)
+        meta = self._meta.setdefault(request_id, {"priority": 300, "attempts": 1, "max_retries": 3})
+        meta["last_error"] = error
+        if force_dead or meta["attempts"] > meta["max_retries"]:
+            self._dead[request_id] = now
+            self._record_failure_locked(request_id, QueueState.DEAD, lease.lease_token if lease else "", now)
+            return 2
+        self._schedule_retry_locked(request_id, now, delay)
+        return 1
+
+    def _schedule_retry_locked(self, request_id: str, now: float, delay: float) -> None:
+        if delay > 0:
+            self._delayed[request_id] = now + delay
+        else:
+            self._ready[request_id] = int(self._meta[request_id].get("priority", 300))
+
+    def sample_staged_publishes(self, limit: int) -> List[Tuple[str, int]]:
+        with self._lock:
+            records = []
+            for _ in range(min(limit, len(self._staged))):
+                rid, staged = next(iter(self._staged.items()))
+                records.append((rid, staged["publish_epoch"]))
+                self._staged.move_to_end(rid)
+            return records
 
     def cancelled_replays(self, limit: int) -> List[Tuple[str, int]]:
         with self._lock:
@@ -1767,12 +1797,12 @@ class InMemoryLeaseQueue(QueueBackend):
 
     def touch_staged_publish(self, request_id: str, *, publish_epoch: int) -> bool:
         self._validate_identifier(request_id, "request_id")
-        now = self._clock()
         with self._lock:
+            now = self._clock()
             staged = self._staged.get(request_id)
             if staged is None:
                 return False
-            if int(staged.get("publish_epoch", 0) or 0) != int(publish_epoch):
+            if staged.get("cancelled") or int(staged.get("publish_epoch", 0) or 0) != int(publish_epoch):
                 return False
             staged["staged_at"] = now
             return True
@@ -1790,33 +1820,18 @@ class InMemoryLeaseQueue(QueueBackend):
         )
         if validated_limit <= 0:
             return 0, 0, []
-        now = self._clock()
         requeued = 0
-        dead = 0
         dead_ids: List[str] = []
         with self._lock:
+            now = self._clock()
             expired = [rid for rid, exp in self._processing.items() if exp <= now][
                 :validated_limit
             ]
             for rid in expired:
-                self._processing.pop(rid, None)
-                old_lease = self._lease.pop(rid, None)
-                meta = self._meta.setdefault(
-                    rid, {"priority": 300, "attempts": 1, "max_retries": 3}
-                )
-                meta["last_error"] = "lease_expired"
-                if meta["attempts"] > meta["max_retries"]:
-                    self._dead[rid] = now
-                    self._record_failure_locked(
-                        rid, QueueState.DEAD, old_lease.lease_token if old_lease else "", now
-                    )
-                    dead += 1
+                result = self._retry_or_dead_locked(rid, now=now, delay=validated_delay, error="lease_expired")
+                if result == 2:
                     dead_ids.append(rid)
-                elif validated_delay > 0:
-                    self._delayed[rid] = now + validated_delay
-                    requeued += 1
                 else:
-                    self._ready[rid] = int(meta["priority"])
                     requeued += 1
             staged_ttl = float(
                 getattr(self.governance, "staged_publish_ttl_seconds", 0.0) or 0.0
@@ -1830,7 +1845,7 @@ class InMemoryLeaseQueue(QueueBackend):
                 ][:validated_limit]
                 for rid in expired_staged:
                     self._staged.pop(rid, None)
-        return requeued, dead, dead_ids
+        return requeued, len(dead_ids), dead_ids
 
     def reap_expired(
         self,
@@ -1884,7 +1899,7 @@ class InMemoryLeaseQueue(QueueBackend):
             if not current or current.lease_token != lease.lease_token:
                 return False
             meta = self._meta.get(rid)
-            if not meta or meta.get("generation") != lease.generation:
+            if not meta or meta.get("attempts") != current.attempt or meta.get("generation") != lease.generation:
                 raise TaskResultConflictError("Unverified item selection generation")
             owner = meta.get("selection_owner")
             if owner and owner != (lease.lease_token, selection_id):
@@ -1904,7 +1919,9 @@ class InMemoryLeaseQueue(QueueBackend):
             if not current or current.lease_token != lease.lease_token:
                 return None
             meta = self._meta.get(rid)
-            if not meta or meta.get("generation") != lease.generation or current.generation != lease.generation:
+            if not meta or meta.get("attempts") != current.attempt:
+                raise TaskResultConflictError(f"Task recovery attempt mismatch for request_id={rid}")
+            if meta.get("generation") != lease.generation or current.generation != lease.generation:
                 raise TaskResultConflictError(f"Task recovery generation mismatch for request_id={rid}")
             if meta.get("selection_owner") and meta["selection_owner"][0] != lease.lease_token:
                 raise TaskResultConflictError(f"Unconfirmed item selection for request_id={rid}")
@@ -2043,9 +2060,9 @@ class InMemoryLeaseQueue(QueueBackend):
         validated_priority = self._validate_priority(priority)
         validated_delay = self._validate_delay_seconds(delay_seconds)
         validated_retries = self._validate_max_retries(max_retries)
-        now = self._clock()
-        available_at = now + validated_delay
         with self._lock:
+            now = self._clock()
+            available_at = now + validated_delay
             if lease_token is not None and lease_token != "":
                 lease = self._lease.get(parent_request_id)
                 if lease is None or lease.lease_token != lease_token:
@@ -2210,60 +2227,20 @@ class InMemoryLeaseQueue(QueueBackend):
     ) -> bool:
         self._validate_identifier(request_id, "request_id")
         delay = self._validate_delay_seconds(delay_seconds)
-        now = self._clock()
         with self._lock:
+            now = self._clock()
             failed_at = self._dead.get(request_id)
             if failed_at is None:
+                return False
+            if _staged and _publish_epoch and self._meta[request_id].get("publish_epoch", 0) >= _publish_epoch:
                 return False
             ttl = self.governance.dead_letter_ttl_seconds
             if ttl is not None and ttl > 0 and (now - failed_at) >= ttl:
                 self._expire_dead_locked(request_id)
                 return False
-            if request_id not in self._payload:
-                self._dead.pop(request_id, None)
-                self._clear_progress_locked(request_id)
-                return False
-            max_q = self.governance.max_queue_size
-            if max_q is not None and max_q > 0:
-                active = (
-                    len(self._ready)
-                    + len(self._delayed)
-                    + len(self._processing)
-                    + len(self._staged)
-                )
-                if active >= max_q:
-                    raise QueueFullError(
-                        f"Queue backlog reached max_queue_size={max_q}"
-                    )
-            if _staged:
-                meta = self._meta[request_id]
-                previous = self._staged.get(request_id)
-                if previous is not None and int(previous["publish_epoch"]) >= int(_publish_epoch or 0):
-                    return False
-                self._staged[request_id] = {
-                    "payload": self._payload[request_id], "priority": meta["priority"],
-                    "generation": meta.get("generation", ""),
-                    "root_identity": meta.get("root_identity", ""),
-                    "available_at": now + delay, "max_retries": meta["max_retries"],
-                    "publish_epoch": int(_publish_epoch or 0), "staged_at": now,
-                    "replay": True, "failed_at": failed_at, "reset_attempts": reset_attempts,
-                    "attempts": meta["attempts"], "last_error": meta.get("last_error"),
-                }
-                return True
-            self._dead.pop(request_id, None)
-            self._delivery_receipts.pop(request_id, None)
-            meta = self._meta.setdefault(
-                request_id,
-                {"priority": 300, "attempts": 0, "max_retries": 3, "last_error": None},
+            return self._replay_locked(
+                request_id, now, delay, reset_attempts, _publish_epoch, _staged, uncertain=False,
             )
-            if reset_attempts:
-                meta["attempts"] = 0
-                meta["last_error"] = None
-            if delay > 0:
-                self._delayed[request_id] = now + delay
-            else:
-                self._ready[request_id] = int(meta.get("priority", 300))
-            return True
 
     def delete_dead_letter(self, request_id: str, *, _expected_epoch: Optional[int] = None) -> bool:
         self._validate_identifier(request_id, "request_id")
@@ -2340,8 +2317,8 @@ class InMemoryLeaseQueue(QueueBackend):
     ) -> bool:
         self._validate_identifier(request_id, "request_id")
         safe_reason = self._truncate_error(record.reason)
-        now = self._clock()
         with self._lock:
+            now = self._clock()
             lease = self._lease.get(request_id)
             if lease is None or lease.lease_token != lease_token:
                 return False
@@ -2399,12 +2376,18 @@ class InMemoryLeaseQueue(QueueBackend):
                 f"Invalid resolve_uncertainty action {action!r}; expected 'replay' or 'mark_completed'"
             )
         delay = self._validate_delay_seconds(delay_seconds)
-        now = self._clock()
         with self._lock:
+            now = self._clock()
             if request_id not in self._uncertain:
                 return False
+            epoch = int(self._meta.get(request_id, {}).get("publish_epoch", 0))
             if action == "mark_completed":
-                epoch = int(self._meta.get(request_id, {}).get("publish_epoch", 0))
+                # 未激活的回放可能只推进过协调器代次。M 可覆盖这份旧记录，
+                # 但迟到的恢复者绝不能清掉下一次发布产生的不确定写入。
+                if _publish_epoch is not None:
+                    if not 0 < epoch <= _publish_epoch:
+                        return False
+                    epoch = _publish_epoch
                 if epoch > 0:
                     self._acknowledged_epochs[request_id] = epoch
                 # Explicit resolution wins over a replay not yet made claimable.
@@ -2417,50 +2400,49 @@ class InMemoryLeaseQueue(QueueBackend):
                 self._meta.pop(request_id, None)
                 self._clear_progress_locked(request_id)
                 return True
-            if request_id not in self._payload:
-                self._uncertain.pop(request_id, None)
-                self._clear_progress_locked(request_id)
+            if _staged and _publish_epoch and epoch >= _publish_epoch:
                 return False
-            max_q = self.governance.max_queue_size
-            if max_q is not None and max_q > 0:
-                active = (
-                    len(self._ready)
-                    + len(self._delayed)
-                    + len(self._processing)
-                    + len(self._staged)
-                )
-                if active >= max_q:
-                    raise QueueFullError(
-                        f"Queue backlog reached max_queue_size={max_q}"
-                    )
-            if _staged:
-                meta = self._meta[request_id]
-                previous = self._staged.get(request_id)
-                if previous is not None and int(previous["publish_epoch"]) >= int(_publish_epoch or 0):
-                    return False
-                self._staged[request_id] = {
-                    "payload": self._payload[request_id], "priority": meta["priority"],
-                    "generation": meta.get("generation", ""),
-                    "root_identity": meta.get("root_identity", ""),
-                    "available_at": now + delay, "max_retries": meta["max_retries"],
-                    "publish_epoch": int(_publish_epoch or 0), "staged_at": now,
-                    "replay": True, "replay_source": "uncertain",
-                    "failed_at": self._uncertain[request_id].created_at,
-                    "reset_attempts": reset_attempts, "attempts": meta["attempts"],
-                    "last_error": meta.get("last_error"),
-                }
-                return True
-            self._uncertain.pop(request_id, None)
-            self._delivery_receipts.pop(request_id, None)
-            meta = self._meta.setdefault(
-                request_id,
-                {"priority": 300, "attempts": 0, "max_retries": 3, "last_error": None},
+            return self._replay_locked(
+                request_id, now, delay, reset_attempts, _publish_epoch, _staged, uncertain=True,
             )
-            if reset_attempts:
-                meta["attempts"] = 0
-                meta["last_error"] = None
-            if delay > 0:
-                self._delayed[request_id] = now + delay
-            else:
-                self._ready[request_id] = int(meta.get("priority", 300))
+
+    def _replay_locked(
+        self, request_id: str, now: float, delay: float, reset_attempts: bool,
+        publish_epoch: Optional[int], staged: bool, *, uncertain: bool,
+    ) -> bool:
+        """回放沿用原代次与已确认进度。分片激活前必须保留原终态。"""
+        terminal = self._uncertain if uncertain else self._dead
+        if request_id not in self._payload:
+            terminal.pop(request_id, None)
+            self._clear_progress_locked(request_id)
+            return False
+        max_q = self.governance.max_queue_size
+        if max_q and max_q > 0:
+            active = len(self._ready) + len(self._delayed) + len(self._processing) + len(self._staged)
+            if active >= max_q:
+                raise QueueFullError(f"Queue backlog reached max_queue_size={max_q}")
+        if staged:
+            meta = self._meta[request_id]
+            previous = self._staged.get(request_id)
+            epoch = int(publish_epoch or 0)
+            if previous is not None and int(previous["publish_epoch"]) >= epoch:
+                return False
+            self._staged[request_id] = {
+                "payload": self._payload[request_id], "priority": meta["priority"],
+                "generation": meta.get("generation", ""), "root_identity": meta.get("root_identity", ""),
+                "available_at": now + delay, "max_retries": meta["max_retries"],
+                "publish_epoch": epoch, "staged_at": now, "replay": True,
+                "replay_source": "uncertain" if uncertain else "dead",
+                "failed_at": self._uncertain[request_id].created_at if uncertain else self._dead[request_id],
+                "reset_attempts": reset_attempts, "attempts": meta["attempts"], "last_error": meta.get("last_error"),
+            }
             return True
+        terminal.pop(request_id)
+        self._delivery_receipts.pop(request_id, None)
+        meta = self._meta.setdefault(
+            request_id, {"priority": 300, "attempts": 0, "max_retries": 3, "last_error": None},
+        )
+        if reset_attempts:
+            meta.update(attempts=0, last_error=None)
+        self._schedule_retry_locked(request_id, now, delay)
+        return True

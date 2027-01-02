@@ -13,16 +13,7 @@ local entry_id = ARGV[3]
 local max_entries = tonumber(ARGV[4]) or 0
 local progress_ttl = tonumber(ARGV[5]) or 0
 
-if supplied_token ~= "" then
-    local lease_raw = redis.call("HGET", lease_key, request_id)
-    if not lease_raw then
-        return 0
-    end
-    local lease_obj = cjson.decode(lease_raw)
-    if lease_obj.lease_token ~= supplied_token then
-        return 0
-    end
-end
+if worker_lease(lease_key, request_id, supplied_token, 'optional') == false then return 0 end
 
 local ttl_ms = 0
 if progress_ttl > 0 then

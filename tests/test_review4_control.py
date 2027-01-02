@@ -6,6 +6,7 @@ import uuid
 
 import pytest
 
+from fixtures_kubernetes import job_transport
 from test_phase2_control_plane import local_redis_p2  # noqa: F401
 from test_review3_stage3_control import expire_owner
 from strider.control.execution import KubernetesJobExecutionBackend
@@ -51,7 +52,7 @@ def test_slow_create_missing_probe_cannot_release_quota(stores):
             observations.append('delete')
             return 503, {}
         return (200, {'status': {'active': 1}}) if alive[0] else (404, {})
-    be = KubernetesJobExecutionBackend('unused', api_transport=transport)
+    be = KubernetesJobExecutionBackend('unused', api_transport=job_transport(transport))
     first = WorkerSupervisor(store, queue, {'example': 'example:target'}, host_id='h1',
                              execution_backend=be, owner_lease_seconds=1)
     other = WorkerSupervisor(reopen(), InMemoryCommandQueue(), {}, host_id='h2', execution_backend=be)
@@ -74,7 +75,7 @@ def test_blocking_create_renews_owner_lease(stores):
             assert finish.wait(4)
             return 201, {}
         return 200, {'status': {'active': 1}}
-    be = KubernetesJobExecutionBackend('unused', api_transport=transport)
+    be = KubernetesJobExecutionBackend('unused', api_transport=job_transport(transport))
     sup = WorkerSupervisor(store, queue, {'example': 'example:target'}, owner_lease_seconds=1,
                            execution_backend=be)
     errors = []
@@ -114,7 +115,7 @@ def test_crashed_pending_create_recovers_only_after_positive_resource_evidence(s
             state[0] = 'missing'
             return 200, {}
         return (404, {}) if state[0] == 'missing' else (200, {'status': {'active': 1}})
-    be = KubernetesJobExecutionBackend('unused', api_transport=transport)
+    be = KubernetesJobExecutionBackend('unused', api_transport=job_transport(transport))
     first = WorkerSupervisor(store, queue, {'example': 'example:target'}, host_id='h1',
                              execution_backend=be)
     with pytest.raises(Crash):
@@ -151,7 +152,7 @@ def test_failed_delete_racing_stop_preserves_current_state_and_quota(stores, sto
             other_svc.stop_run(rid)
             return 503, {}
         return 200, {'status': {state[0]: 1}}
-    be = KubernetesJobExecutionBackend('unused', api_transport=transport)
+    be = KubernetesJobExecutionBackend('unused', api_transport=job_transport(transport))
     first = WorkerSupervisor(store, queue, {'example': 'example:target'}, host_id='h1', execution_backend=be)
     assert first.process_once(timeout=0)
     expire_owner(store, rid)
@@ -183,7 +184,7 @@ def test_final_receipt_precedes_shutdown_and_backend_probe(stores, outcome, acti
             return 404, {}
         reads.append(1)
         return (503, {}) if phase[0] == 'unknown' else (200, {'status': {phase[0]: 1}})
-    be = KubernetesJobExecutionBackend('unused', api_transport=transport)
+    be = KubernetesJobExecutionBackend('unused', api_transport=job_transport(transport))
     first = WorkerSupervisor(store, queue, {'example': 'example:target'}, host_id='same-host', execution_backend=be)
     assert first.process_once(timeout=0)
     phase[0] = outcome
@@ -239,7 +240,7 @@ def test_confirm_failure_keeps_completed_launch_recoverable(stores, delete_ok, c
                 return 200, {}
             return 503, {}
         return (200, {'status': {'active': 1}}) if active[0] else (404, {})
-    be = KubernetesJobExecutionBackend('unused', api_transport=transport)
+    be = KubernetesJobExecutionBackend('unused', api_transport=job_transport(transport))
     first = WorkerSupervisor(store, queue, {'example': 'example:target'}, host_id='h1', execution_backend=be)
     with patch.object(store, 'confirm_worker_activation', **(
         {'side_effect': ConnectionError('confirmation write failed')} if confirm == 'raises'
@@ -279,7 +280,7 @@ def test_launch_completion_write_failure_does_not_delete_only_positive_evidence(
             active[0] = False
             return 200, {}
         return (200, {'status': {'active': 1}}) if active[0] else (404, {})
-    be = KubernetesJobExecutionBackend('unused', api_transport=transport)
+    be = KubernetesJobExecutionBackend('unused', api_transport=job_transport(transport))
     first = WorkerSupervisor(store, queue, {'example': 'example:target'}, host_id='h1', execution_backend=be)
     with patch.object(store, 'resolve_launch_intent', side_effect=ConnectionError('launch result write failed')):
         with pytest.raises(ConnectionError, match='launch result write failed'):

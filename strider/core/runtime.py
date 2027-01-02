@@ -75,6 +75,7 @@ from strider.core.runtime_results import (
     RuntimeLifecycle as RuntimeLifecycle,
     RuntimeStats,
     compute_run_result,
+    resolve_run_status,
 )
 from strider.core.runtime_shutdown import _ExecutorShutdown
 from strider.core.runtime_worker import ParserWorker, _MAX_REQUEST_SYNC_DEPTH as _MAX_REQUEST_SYNC_DEPTH
@@ -150,6 +151,7 @@ from strider.queue.base import (
     UncertaintyRecord as UncertaintyRecord,
 )
 from strider.utils.log import log
+from strider.utils.tail_thread import thread_launched
 from strider.utils.redact import (
     QueueFieldEncryptor as QueueFieldEncryptor,
     redact_exception,
@@ -181,17 +183,18 @@ class RuntimeExecutor(_ExecutorShutdown):
         self._workers: List[ParserWorker] = []
         self._reaper_thread: Optional[threading.Thread] = None
         self._seed_thread: Optional[threading.Thread] = None
+        self._prepared_caller: Optional[threading.Thread] = None
         self._main_thread: Optional[threading.Thread] = None
         self._seeding_done = threading.Event()
-        self._seed_error: Optional[BaseException] = None
+        self._background_error: Optional[BaseException] = None
         self._seeded_count: int = 0
         self._started_event = threading.Event()
-        self._status = "created"
         self._execution_status = "created"
         self._result: Optional[RunResult] = None
         self._graceful_stop = True
         self._stop_requested = False
         self._input_finished = False
+        self._task_stop: Optional[threading.Event] = None
         self._init_shutdown()
         self._result_finalized = False
         self._started_parsers: List[str] = []
@@ -201,7 +204,6 @@ class RuntimeExecutor(_ExecutorShutdown):
         self._parsers_started_event = threading.Event()
         self._event_dispatcher: Optional[EventOutboxDispatcher] = None
         self.error: Optional[Exception] = None
-
 
     def wait_parsers_started(self, timeout: float = 5.0) -> bool:
         """Block until run-level `_start_parsers()` finishes populating `run_state`."""
@@ -261,13 +263,20 @@ class RuntimeExecutor(_ExecutorShutdown):
         except BaseException as exc:
             self._parsers_start_error = exc
             raise
+        finally:
+            # 等待者被唤醒时，启动结果（包括异常）必须已经可见。
+            self._parsers_started_event.set()
 
     @property
     def status(self) -> str:
         with self._state_lock:
-            if self._stop_requested and self._status in ("created", "running"):
+            if self._result is not None:
+                return resolve_run_status(
+                    self._result, allow_partial_success=self.context.config.allow_partial_success,
+                )
+            if self._stop_requested or self._stop_event.is_set():
                 return "stopping"
-            return self._status
+            return self._execution_status
 
     @property
     def result(self) -> Optional[RunResult]:
@@ -293,19 +302,18 @@ class RuntimeExecutor(_ExecutorShutdown):
         ignore_active_tasks: bool = False,
     ) -> RunResult:
         with self._state_lock:
-            if not finalized and self._result_finalized and self._result is not None:
+            if self._result_finalized and self._result is not None:
                 return self._result
             exec_st = self._execution_status
             if exec_st not in ("succeeded", "failed", "stopped"):
                 exec_st = "stopped" if self._stop_requested else "failed"
-        run_res, resolved_status = self._compute_run_result(
+        run_res, _ = self._compute_run_result(
             exec_st, ignore_active_tasks=ignore_active_tasks
         )
         with self._state_lock:
-            if not finalized and self._result_finalized and self._result is not None:
+            if self._result_finalized and self._result is not None:
                 return self._result
             self._result = run_res
-            self._status = resolved_status
             if finalized:
                 self._result_finalized = True
         return run_res
@@ -375,61 +383,57 @@ class RuntimeExecutor(_ExecutorShutdown):
         """
         cfg = self.context.config
         registry = self.context.parser_registry
-        try:
-            for parser_name in registry.names():
-                try:
-                    if registry.is_run_parser(parser_name):
-                        rp = registry.get_run_parser(parser_name)
-                        run_state = rp.start()
-                        self.context.set_run_state(parser_name, run_state)
-                    elif registry.has_factory(parser_name):
-                        primary, _ = registry.create_worker_instance(
-                            parser_name, worker_id=f"{cfg.spider_name}-run-primary"
-                        )
-                        v2_bindings = self.context.get_v2_parser_bindings()
-                        if v2_bindings:
-                            for bk, bv in v2_bindings.items():
+        for parser_name in registry.names():
+            try:
+                if registry.is_run_parser(parser_name):
+                    rp = registry.get_run_parser(parser_name)
+                    run_state = rp.start()
+                    self.context.set_run_state(parser_name, run_state)
+                elif registry.has_factory(parser_name):
+                    primary, _ = registry.create_worker_instance(
+                        parser_name, worker_id=f"{cfg.spider_name}-run-primary"
+                    )
+                    v2_bindings = self.context.get_v2_parser_bindings()
+                    if v2_bindings:
+                        for bk, bv in v2_bindings.items():
+                            try:
+                                setattr(primary, bk, bv)
+                            except Exception:
+                                pass
+                    open_fn = getattr(primary, "open", None)
+                    if callable(open_fn):
+                        try:
+                            open_fn()
+                        except Exception:
+                            if hasattr(primary, "close") and callable(primary.close):
                                 try:
-                                    setattr(primary, bk, bv)
+                                    primary.close()
                                 except Exception:
                                     pass
-                        open_fn = getattr(primary, "open", None)
-                        if callable(open_fn):
-                            try:
-                                open_fn()
-                            except Exception:
-                                if hasattr(primary, "close") and callable(primary.close):
-                                    try:
-                                        primary.close()
-                                    except Exception:
-                                        pass
-                                raise
-                        self._run_primary_parsers[parser_name] = primary
-                        before_dict = dict(getattr(primary, "__dict__", {}))
-                        before_snaps = self._capture_attr_snapshots(before_dict)
-                        hook = getattr(primary, "start_callback", None)
-                        if callable(hook):
-                            hook()
-                        after_dict = dict(getattr(primary, "__dict__", {}))
-                        run_state = self._snapshot_factory_run_state(
-                            before_dict, after_dict, before_snapshots=before_snaps
-                        )
-                        self.context.set_run_state(parser_name, run_state)
-                    else:
-                        parser = registry.get(parser_name)
-                        hook = getattr(parser, "start_callback", None)
-                        if callable(hook):
-                            hook()
-                    self._started_parsers.append(parser_name)
-                except Exception as exc:
-                    redacted = redact_exception(exc)
-                    if cfg.fail_on_start_callback_error:
-                        log.error("Parser %s start failed (aborting run): %s", parser_name, redacted)
-                        raise
-                    log.warning("Parser %s start error (continuing per config): %s", parser_name, redacted)
-        finally:
-            self._parsers_started_event.set()
-
+                            raise
+                    self._run_primary_parsers[parser_name] = primary
+                    before_dict = dict(getattr(primary, "__dict__", {}))
+                    before_snaps = self._capture_attr_snapshots(before_dict)
+                    hook = getattr(primary, "start_callback", None)
+                    if callable(hook):
+                        hook()
+                    after_dict = dict(getattr(primary, "__dict__", {}))
+                    run_state = self._snapshot_factory_run_state(
+                        before_dict, after_dict, before_snapshots=before_snaps
+                    )
+                    self.context.set_run_state(parser_name, run_state)
+                else:
+                    parser = registry.get(parser_name)
+                    hook = getattr(parser, "start_callback", None)
+                    if callable(hook):
+                        hook()
+                self._started_parsers.append(parser_name)
+            except Exception as exc:
+                redacted = redact_exception(exc)
+                if cfg.fail_on_start_callback_error:
+                    log.error("Parser %s start failed (aborting run): %s", parser_name, redacted)
+                    raise
+                log.warning("Parser %s start error (continuing per config): %s", parser_name, redacted)
 
     def seed_start_requests(
         self,
@@ -667,76 +671,70 @@ class RuntimeExecutor(_ExecutorShutdown):
         try:
             self.seed_start_requests(wait_on_full=True)
         except BaseException as exc:
-            with self._state_lock:
-                self._seed_error = exc
-            self._stop_event.set()
+            self._fail_background(exc)
         finally:
             self._seeding_done.set()
-            self._mark_owned_thread_exited("seed")
 
     def _reaper_loop(self) -> None:
         cfg = self.context.config
-        try:
-            while not self._stop_event.wait(cfg.retry.reap_interval_seconds):
-                try:
-                    detailed_reap = getattr(self.context.queue, "_reap_expired_detailed", None)
-                    reaped_dead_ids: List[str] = []
-                    if callable(detailed_reap):
-                        _, dead_n, reaped_dead_ids = detailed_reap(
-                            retry_delay_seconds=cfg.retry.retry_delay_seconds
-                        )
-                    else:
-                        _, dead_n = self.context.queue.reap_expired(
-                            retry_delay_seconds=cfg.retry.retry_delay_seconds
-                        )
-                    # The reaper may be serving a different run. Built-in queues
-                    # already recorded the outcome for the payload's actual owner.
-                    if dead_n > 0 and (self.context._on_task_finished is not None or
-                                       not callable(getattr(self.context.queue, "get_run_outcomes", None))):
-                        notified_ids: Set[str] = set()
-                        if reaped_dead_ids:
-                            for rid in reaped_dead_ids:
-                                self.context.notify_task_finished(
-                                    rid,
-                                    "dead",
-                                    "lease expired and max_retries exhausted",
-                                )
-                                notified_ids.add(rid)
-                        # A full inventory also includes concurrent NACKs whose
-                        # failed_request hooks may still be staging task intent.
-                        if dead_n > len(notified_ids):
-                            q_gov = getattr(self.context.queue, "governance", None)
-                            max_lim = int(
-                                getattr(q_gov, "max_reap_limit", None)
-                                or cfg.queue_governance.max_reap_limit
-                                or 1000
+        while not self._stop_event.wait(cfg.retry.reap_interval_seconds):
+            try:
+                detailed_reap = getattr(self.context.queue, "_reap_expired_detailed", None)
+                reaped_dead_ids: List[str] = []
+                if callable(detailed_reap):
+                    _, dead_n, reaped_dead_ids = detailed_reap(
+                        retry_delay_seconds=cfg.retry.retry_delay_seconds
+                    )
+                else:
+                    _, dead_n = self.context.queue.reap_expired(
+                        retry_delay_seconds=cfg.retry.retry_delay_seconds
+                    )
+                # The reaper may be serving a different run. Built-in queues
+                # already recorded the outcome for the payload's actual owner.
+                if dead_n > 0 and (self.context._on_task_finished is not None or
+                                   not callable(getattr(self.context.queue, "get_run_outcomes", None))):
+                    notified_ids: Set[str] = set()
+                    if reaped_dead_ids:
+                        for rid in reaped_dead_ids:
+                            self.context.notify_task_finished(
+                                rid,
+                                "dead",
+                                "lease expired and max_retries exhausted",
                             )
-                            stats_now = self.context.queue.stats()
-                            fetch_lim = min(max_lim, max(100, int(stats_now.dead or dead_n)))
-                            for dl_entry in self.context.queue.get_dead_letters(limit=fetch_lim):
-                                with self.context._stats_lock:
-                                    if dl_entry.request_id in self.context._pending_nacks:
-                                        continue
-                                if dl_entry.request_id not in notified_ids:
-                                    self.context.notify_task_finished(
-                                        dl_entry.request_id,
-                                        "dead",
-                                        dl_entry.last_error
-                                        or "lease expired and max_retries exhausted",
-                                    )
-                                    notified_ids.add(dl_entry.request_id)
-                        if dead_n > len(notified_ids):
-                            self.context.record_anonymous_dead(dead_n - len(notified_ids))
-                    ttl = cfg.queue_governance.dead_letter_ttl_seconds
-                    if ttl is None:
+                            notified_ids.add(rid)
+                    # A full inventory also includes concurrent NACKs whose
+                    # failed_request hooks may still be staging task intent.
+                    if dead_n > len(notified_ids):
                         q_gov = getattr(self.context.queue, "governance", None)
-                        ttl = getattr(q_gov, "dead_letter_ttl_seconds", None)
-                    if ttl is not None:
-                        self.context.queue.purge_expired_dead_letters(max_age_seconds=ttl)
-                except Exception as exc:
-                    log.warning("Queue V2 reaper transient error: %s", redact_exception(exc))
-        finally:
-            self._mark_owned_thread_exited("reaper")
+                        max_lim = int(
+                            getattr(q_gov, "max_reap_limit", None)
+                            or cfg.queue_governance.max_reap_limit
+                            or 1000
+                        )
+                        stats_now = self.context.queue.stats()
+                        fetch_lim = min(max_lim, max(100, int(stats_now.dead or dead_n)))
+                        for dl_entry in self.context.queue.get_dead_letters(limit=fetch_lim):
+                            with self.context._stats_lock:
+                                if dl_entry.request_id in self.context._pending_nacks:
+                                    continue
+                            if dl_entry.request_id not in notified_ids:
+                                self.context.notify_task_finished(
+                                    dl_entry.request_id,
+                                    "dead",
+                                    dl_entry.last_error
+                                    or "lease expired and max_retries exhausted",
+                                )
+                                notified_ids.add(dl_entry.request_id)
+                    if dead_n > len(notified_ids):
+                        self.context.record_anonymous_dead(dead_n - len(notified_ids))
+                ttl = cfg.queue_governance.dead_letter_ttl_seconds
+                if ttl is None:
+                    q_gov = getattr(self.context.queue, "governance", None)
+                    ttl = getattr(q_gov, "dead_letter_ttl_seconds", None)
+                if ttl is not None:
+                    self.context.queue.purge_expired_dead_letters(max_age_seconds=ttl)
+            except Exception as exc:
+                log.warning("Queue V2 reaper transient error: %s", redact_exception(exc))
 
     def finish_input(self) -> None:
         """
@@ -753,30 +751,202 @@ class RuntimeExecutor(_ExecutorShutdown):
         self._stop_requested = True
         self._stop_event.set()
 
-
-    def run_blocking(self, *, seed: bool = True) -> None:
+    def _validate_start(self, seed: bool) -> None:
         stream = self.recovery_stream
         if (self.run_context is not None and stream is None) or (stream and seed != stream.context.should_seed):
             raise RuntimeError("恢复执行未绑定控制身份或投种模式错误")
-        cfg = self.context.config
-        self.context._set_executor_owns_close(True)
-        early_stop = False
-        with self._state_lock:
-            if self._stop_event.is_set() or self._stop_requested:
-                self._status = "stopped"
-                self._execution_status = "stopped"
-                early_stop = True
-            else:
-                self._status = "running"
-                self._execution_status = "running"
-        if early_stop:
-            self._seeding_done.set()
-            self._started_event.set()
-            self._finalize_run_resources()
-            return
 
-        all_workers_exited = True
+    def _claim_run(self) -> None:
+        """只有指定的启动线程可以接过已保留的上下文。"""
+        with self._state_lock:
+            if self._prepared_caller is threading.current_thread():
+                self._prepared_caller = None
+                return
+            if self._execution_status != "created":
+                raise RuntimeError("RuntimeExecutor 已启动，不能重复运行")
+            self.context._claim_execution()
+            self._execution_status = "running"
+
+    def _run_prepared(self, run: Callable, **options):
+        # 在外层准备结束后才交接，用户钩子不能提前消费这一次启动权。
+        self._prepared_caller = threading.current_thread()
         try:
+            return run(**options)
+        finally:
+            if self._prepared_caller is threading.current_thread():
+                self._prepared_caller = None
+
+    def _fail_background(self, exc: BaseException) -> None:
+        self._record_failure(exc, background=True)
+        self._stop_event.set()
+
+    def _record_failure(self, exc: BaseException, *, background: bool = False) -> None:
+        with self._state_lock:
+            if background and self._background_error is None:
+                self._background_error = exc
+            if isinstance(exc, Exception):
+                if self.error is None:
+                    self.error = exc
+                # 退出时仍在途的投种或领取可能晚于停止信号失败。
+                self._execution_status = "failed"
+            else:
+                self._stop_requested = True
+                if self.error is None:
+                    self._execution_status = "stopped"
+
+    def _end_execution(self) -> None:
+        with self._state_lock:
+            if self.error is not None:
+                self._execution_status = "failed"
+            elif self._stop_requested or self._stop_event.is_set():
+                self._execution_status = "stopped"
+            else:
+                self._execution_status = "succeeded"
+        self._stop_event.set()
+        if self._task_stop is not None:
+            self._task_stop.set()
+        self._started_event.set()
+
+    def _finish_without_workers(self, exc: Optional[BaseException] = None) -> None:
+        if exc is not None:
+            self._record_failure(exc)
+        self._seeding_done.set()
+        self._end_execution()
+        self._finalize_run_resources()
+
+    def _finish_monitor(self, *, keep_queue: bool) -> None:
+        self._end_execution()
+        if not keep_queue:
+            self._finalize_run_resources(ignore_active_tasks=True)
+            return
+        # 外部队列支持先投种再消费，同一上下文的运行身份和管线留给下一阶段。
+        try:
+            self._finish_and_close_parsers()
+            self._capture_run_result(finalized=True, ignore_active_tasks=True)
+        finally:
+            self.context._release_execution()
+        self._signal_finalized()
+
+    def _start_consumers(self, seed: bool) -> None:
+        cfg = self.context.config
+        recover = getattr(self.context.queue, "recover_pending_publishes", None)
+        if callable(recover):
+            try:
+                recover()
+            except QueueConnectionError as exc:
+                log.warning("Pending publish recovery will retry: %s", redact_exception(exc))
+        if self._stop_event.is_set():
+            return
+        min_idem_retention = max(
+            float(cfg.queue_governance.completed_tombstone_ttl_seconds or 0.0),
+            float(cfg.queue_governance.progress_ttl_seconds or 0.0),
+        )
+        self._event_dispatcher = EventOutboxDispatcher(
+            self.context.event_outbox,
+            self.context.event_handlers,
+            worker_id=f"{cfg.spider_name}-event-outbox",
+            poll_interval=cfg.event_outbox_poll_interval,
+            lease_seconds=cfg.event_outbox_lease_seconds,
+            retry_backoff_seconds=cfg.event_outbox_retry_backoff_seconds,
+            record_hook_event=self.context.record_hook_event,
+            succeeded_retention_seconds=cfg.event_outbox_succeeded_retention_seconds,
+            dead_retention_seconds=cfg.event_outbox_dead_retention_seconds,
+            min_idempotency_retention_seconds=min_idem_retention,
+        )
+        self.context._on_events_staged = self._event_dispatcher.wake
+        # 超时返回后仍须等处理器及续租退出，由停止回调释放分片并通知调用方。
+        self._event_dispatcher.start(daemon=False)
+
+        worker_count = max(1, cfg.thread_count)
+        self._workers = [
+            ParserWorker(
+                worker_id=f"{cfg.spider_name}-worker-{idx}",
+                context=self.context,
+                stop_event=self._stop_event,
+                on_exit=self._on_worker_exit,
+                on_rejected=self._fail_background,
+                start_renewer=self._start_auxiliary,
+            )
+            for idx in range(worker_count)
+        ]
+        for worker in self._workers:
+            if self._stop_event.is_set():
+                return
+            self._start_worker(worker)
+        if not self._stop_event.is_set():
+            self._reaper_thread = self._start_auxiliary(self._reaper_loop, "reaper")
+        if seed and not self._stop_event.is_set():
+            self._seed_thread = self._start_auxiliary(self._seed_producer_loop, "seeder")
+
+    def _wake_deferred_dispatcher(self) -> None:
+        dispatcher = self._event_dispatcher
+        if dispatcher is not None and not dispatcher.is_in_backpressure_backoff():
+            dispatcher.wake()
+
+    def _verify_drained(self, sequence: int) -> bool:
+        # 本地观察到空闲后，必须对照持久事件、队列和发布状态复核。两次观察
+        # 之间若有新子请求进入，即使此刻队列为空也要重新检查。
+        for recheck in (False, True):
+            if recheck:
+                stats = self.context.queue.stats()
+                if stats.active or self.context.has_unfinished_publications():
+                    return False
+            pending, unavailable = self.context._inspect_pending_deferred_children(include_outbox=True)
+            if unavailable:
+                raise QueueConnectionError("无法核实延后发布的子请求")
+            if pending or self.context.deferred_stage_seq() != sequence or not self.is_idle():
+                if not recheck:
+                    self._wake_deferred_dispatcher()
+                return False
+        return True
+
+    def _wait_for_completion(self, seed: bool) -> None:
+        stream = self.recovery_stream
+        recover = getattr(self.context.queue, "recover_pending_publishes", None)
+        while not self._stop_event.is_set():
+            if self._workers and not any(worker.is_alive() for worker in self._workers):
+                raise RuntimeError(f"All {len(self._workers)} ParserWorker threads exited unexpectedly")
+            if self.context.config.keep_alive and not self._input_finished:
+                self._stop_event.wait(0.05)
+                continue
+
+            sequence = self.context.deferred_stage_seq()
+            seeding_done = self._seeding_done.is_set()
+            if stream and stream.group:
+                if seed:
+                    stream.maintain_membership()
+                else:
+                    seeding_done = stream.observed_exhaustion()
+            has_deferred = self.context.has_pending_deferred_children()
+            if has_deferred:
+                self._wake_deferred_dispatcher()
+            try:
+                stats = self.context.queue.stats()
+                if not stats.active and callable(recover):
+                    recover()
+                    stats = self.context.queue.stats()
+                if seeding_done and not stats.active and not has_deferred and self.is_idle():
+                    if self._verify_drained(sequence):
+                        break
+                    self._stop_event.wait(0.01)
+                    continue
+            except QueueConnectionError as exc:
+                log.warning("RuntimeExecutor 无法确认队列排空，稍后重试: %s", redact_exception(exc))
+                self._stop_event.wait(0.2)
+                continue
+            self._stop_event.wait(0.05)
+
+        if self._background_error is not None:
+            raise self._background_error
+
+    def run_blocking(self, *, seed: bool = True) -> None:
+        self._validate_start(seed)
+        self._claim_run()
+        stream = self.recovery_stream
+        cfg = self.context.config
+        try:
+            if self._stop_event.is_set():
+                return
             log.info(
                 "Starting RuntimeExecutor run_id=%s config=%s",
                 self.context.run_id,
@@ -786,271 +956,71 @@ class RuntimeExecutor(_ExecutorShutdown):
                 while not self._stop_event.is_set() and not stream.arrive():
                     self._stop_event.wait(0.05)
                 if self._stop_event.is_set():
-                    self._started_event.set()
-                    self._seeding_done.set()
-                    with self._state_lock:
-                        self._status = self._execution_status = "stopped"
                     return
             self.ensure_parsers_started()
-            recover = getattr(self.context.queue, "recover_pending_publishes", None)
-            if callable(recover):
-                try:
-                    recover()
-                except QueueConnectionError as exc:
-                    log.warning("Pending publish recovery will retry: %s", redact_exception(exc))
-            min_idem_retention = max(
-                float(cfg.queue_governance.completed_tombstone_ttl_seconds or 0.0),
-                float(cfg.queue_governance.progress_ttl_seconds or 0.0),
-            )
-            self._event_dispatcher = EventOutboxDispatcher(
-                self.context.event_outbox,
-                self.context.event_handlers,
-                worker_id=f"{cfg.spider_name}-event-outbox",
-                poll_interval=cfg.event_outbox_poll_interval,
-                lease_seconds=cfg.event_outbox_lease_seconds,
-                retry_backoff_seconds=cfg.event_outbox_retry_backoff_seconds,
-                record_hook_event=self.context.record_hook_event,
-                succeeded_retention_seconds=cfg.event_outbox_succeeded_retention_seconds,
-                dead_retention_seconds=cfg.event_outbox_dead_retention_seconds,
-                min_idempotency_retention_seconds=min_idem_retention,
-            )
-            self.context._on_events_staged = self._event_dispatcher.wake
-            # 超时返回后仍须等处理器及续租退出，由停止回调释放分片并通知调用方。
-            self._event_dispatcher.start(daemon=False)
-
-            worker_count = max(1, cfg.thread_count)
-            with self._state_lock:
-                self._remaining_workers = 0
-            self._workers = [
-                ParserWorker(
-                    worker_id=f"{cfg.spider_name}-worker-{idx}",
-                    context=self.context,
-                    stop_event=self._stop_event,
-                    on_exit=self._on_worker_exit,
-                )
-                for idx in range(worker_count)
-            ]
-            all_workers_exited = False
-            for worker in self._workers:
-                with self._state_lock:
-                    self._remaining_workers += 1
-                try:
-                    worker.start()
-                except BaseException:
-                    with self._state_lock:
-                        self._remaining_workers = max(0, self._remaining_workers - 1)
-                    raise
-
-            self._reaper_thread = threading.Thread(
-                target=self._reaper_loop,
-                name=f"{cfg.spider_name}-reaper",
-                daemon=True,
-            )
-            with self._state_lock:
-                self._reaper_thread_active = True
-            try:
-                self._reaper_thread.start()
-            except BaseException:
-                with self._state_lock:
-                    self._reaper_thread_active = False
-                raise
-
-            self._seed_error = None
-            if seed:
-                self._seeding_done.clear()
-                self._seed_thread = threading.Thread(
-                    target=self._seed_producer_loop,
-                    name=f"{cfg.spider_name}-seeder",
-                    daemon=True,
-                )
-                with self._state_lock:
-                    self._seed_thread_active = True
-                try:
-                    self._seed_thread.start()
-                except BaseException:
-                    with self._state_lock:
-                        self._seed_thread_active = False
-                    raise
-            else:
+            if self._stop_event.is_set():
+                return
+            self._start_consumers(seed)
+            if not seed:
                 self._seeding_done.set()
-
             self._started_event.set()
-
-            while not self._stop_event.is_set():
-                if self._seed_error is not None:
-                    raise self._seed_error
-                if not cfg.keep_alive or self._input_finished:
-                    seq_before = self.context.deferred_stage_seq()
-                    seeding_done = self._seeding_done.is_set()
-                    if stream and stream.group:
-                        if seed:
-                            stream.maintain_membership()
-                        else:
-                            seeding_done = stream.observed_exhaustion()
-                    has_deferred = self.context.has_pending_deferred_children()
-                    if (
-                        has_deferred
-                        and self._event_dispatcher is not None
-                        and not self._event_dispatcher.is_in_backpressure_backoff()
-                    ):
-                        self._event_dispatcher.wake()
-                    try:
-                        stats = self.context.queue.stats()
-                        recover = getattr(self.context.queue, "recover_pending_publishes", None)
-                        if stats.active == 0 and callable(recover):
-                            recover()
-                            stats = self.context.queue.stats()
-                    except QueueConnectionError as exc:
-                        log.warning(
-                            "RuntimeExecutor stats transient error: %s",
-                            redact_exception(exc),
-                        )
-                        self._stop_event.wait(0.2)
-                        continue
-                    if (
-                        seeding_done
-                        and stats.active == 0
-                        and not has_deferred
-                        and self.is_idle()
-                    ):
-                        # P0/P2: Double-check deferred-child sequence, durable Outbox deferred_child
-                        # events (crash recovery), and queue after observing idle so workers are
-                        # never shut down while deferred children await publication.
-                        outbox_pending, outbox_err = (
-                            self.context._inspect_pending_deferred_children(
-                                include_outbox=True
-                            )
-                        )
-                        if outbox_err:
-                            if self._workers and all(
-                                not w.is_alive() for w in self._workers
-                            ):
-                                raise RuntimeError(
-                                    f"All {len(self._workers)} ParserWorker threads exited while "
-                                    "deferred-child outbox verification is unavailable"
-                                )
-                            # Fail-closed without waking dispatcher: back off like QueueConnectionError.
-                            self._stop_event.wait(0.2)
-                            continue
-                        if (
-                            outbox_pending
-                            or self.context.deferred_stage_seq() != seq_before
-                            or not self.is_idle()
-                        ):
-                            if (
-                                self._event_dispatcher is not None
-                                and not self._event_dispatcher.is_in_backpressure_backoff()
-                            ):
-                                self._event_dispatcher.wake()
-                            if (
-                                outbox_pending
-                                and self._workers
-                                and all(not w.is_alive() for w in self._workers)
-                            ):
-                                raise RuntimeError(
-                                    f"All {len(self._workers)} ParserWorker threads exited while "
-                                    "deferred child events remain pending"
-                                )
-                            self._stop_event.wait(0.01)
-                            continue
-                        try:
-                            recheck_stats = self.context.queue.stats()
-                            publications_pending = self.context.has_unfinished_publications()
-                        except QueueConnectionError:
-                            self._stop_event.wait(0.2)
-                            continue
-                        recheck_pending, recheck_outbox_err = (
-                            self.context._inspect_pending_deferred_children(
-                                include_outbox=True
-                            )
-                        )
-                        if recheck_outbox_err:
-                            if self._workers and all(
-                                not w.is_alive() for w in self._workers
-                            ):
-                                raise RuntimeError(
-                                    f"All {len(self._workers)} ParserWorker threads exited while "
-                                    "deferred-child outbox verification is unavailable"
-                                )
-                            self._stop_event.wait(0.2)
-                            continue
-                        if (
-                            recheck_stats.active > 0
-                            or publications_pending
-                            or recheck_pending
-                            or self.context.deferred_stage_seq() != seq_before
-                        ):
-                            self._stop_event.wait(0.01)
-                            continue
-                        if self._seed_error is not None:
-                            raise self._seed_error
-                        break
-                    if (
-                        (stats.active > 0 or not seeding_done or has_deferred)
-                        and self._workers
-                        and all(not w.is_alive() for w in self._workers)
-                    ):
-                        raise RuntimeError(
-                            f"All {len(self._workers)} ParserWorker threads exited while "
-                            f"{stats.active} tasks remain active"
-                        )
-                self._stop_event.wait(0.05)
-
-            if self._seed_error is not None:
-                raise self._seed_error
-
-            with self._state_lock:
-                if self.error is not None:
-                    final_status = "failed"
-                elif self._stop_event.is_set() or self._stop_requested:
-                    final_status = "stopped"
-                else:
-                    final_status = "succeeded"
-                graceful = self._graceful_stop
-                self._stop_event.set()
-            join_timeout = (
-                cfg.grace_period_seconds
-                if graceful
-                else min(0.1, max(0.01, cfg.grace_period_seconds))
-            )
-            all_workers_exited = self._join_owned_threads(timeout=join_timeout)
-            with self._state_lock:
-                self._execution_status = final_status
-                self._status = final_status
+            self._wait_for_completion(seed)
         except BaseException as exc:
-            self._started_event.set()
-            if isinstance(exc, Exception):
-                self.error = exc
-            with self._state_lock:
-                graceful = self._graceful_stop
-                exec_st = "failed" if isinstance(exc, Exception) else "stopped"
-                self._execution_status = exec_st
-                self._status = exec_st
-                self._stop_event.set()
-            join_timeout = (
-                cfg.grace_period_seconds
-                if graceful
-                else min(0.1, max(0.01, cfg.grace_period_seconds))
-            )
-            all_workers_exited = self._join_owned_threads(timeout=join_timeout)
+            self._record_failure(exc)
             raise
         finally:
-            self._finish_after_join(all_workers_exited)
+            if self._seed_thread is None:
+                self._seeding_done.set()
+            self._end_execution()
+            timeout = cfg.grace_period_seconds
+            if not self._graceful_stop:
+                timeout = min(0.1, max(0.01, timeout))
+            try:
+                exited = self._join_owned_threads(timeout=timeout)
+            except BaseException as exc:
+                self._record_failure(exc)
+                self._maintenance_stop.set()
+                self._finish_after_join(False)
+                raise
+            self._finish_after_join(exited)
+
+    def _start_task_run(self, stop_event: threading.Event):
+        # 前台派发持有资源，实际启动仍经过可覆写的 start_run 入口。
+        self._task_stop = stop_event
+        self._retain_worker()
+        return self._run_prepared(self.start_run, seed=False)
+
+    def _finish_task_producer(self) -> None:
+        # 启动回执中断时调用方拿不到 handle，仍以实际交接情况决定谁关闭上下文。
+        if self._task_stop is not None:
+            self._on_worker_exit()
+        if self._main_thread is None:
+            self._finish_without_workers()
 
     def start_run(self, *, seed: bool = True):
         from strider.control.models import RunHandle
 
-        self._main_thread = threading.Thread(
-            target=self.run_blocking,
+        self._validate_start(seed)
+        thread = threading.Thread(
+            target=self._run_prepared,
+            args=(self.run_blocking,),
             kwargs={"seed": seed},
             name=f"{self.context.config.spider_name}-runtime",
             daemon=False,
         )
-        # 句柄交给调用方时，运行线程可能尚未执行 run_blocking 的第一行。
-        self.context._set_executor_owns_close(True)
+        self._claim_run()
+        self._main_thread = thread
         try:
-            self._main_thread.start()
-        except BaseException:
-            self.context._set_executor_owns_close(False)
+            thread.start()
+        except BaseException as exc:
+            if thread_launched(thread):
+                self._record_failure(exc)
+                self.stop()
+                raise
+            self._main_thread = None
+            if self._task_stop is None:
+                with self._state_lock:
+                    self._execution_status = "created"
+                    self.context._release_execution()
             raise
-        return RunHandle(self, self._main_thread)
+        return RunHandle(self, thread)

@@ -115,6 +115,10 @@ if mode == "delete" or mode == "expire" then
 end
 
 if mode == "replay" then
+    local mraw = redis.call("HGET", meta_key, request_id)
+    local meta = mraw and cjson.decode(mraw) or {}
+    local epoch = tonumber(ARGV[7]) or 0
+    if ARGV[8] == "1" and epoch > 0 and (tonumber(meta.publish_epoch) or 0) >= epoch then return 0 end
     local t = redis.call("TIME")
     local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
 
@@ -147,8 +151,6 @@ if mode == "replay" then
         end
     end
 
-    local mraw = redis.call("HGET", meta_key, request_id)
-    local meta = mraw and cjson.decode(mraw) or {}
     if not meta.generation or meta.generation == "" or
        not meta.has_result or not meta.child_count or not meta.sink_count or
        (meta.has_result and redis.call('EXISTS', KEYS[9]) ~= meta.has_result) or
@@ -159,9 +161,6 @@ if mode == "replay" then
 
     if ARGV[8] == "1" then
         local staged_key = KEYS[10]
-        local epoch = tonumber(ARGV[7]) or 0
-        local old = redis.call("HGET", staged_key, request_id)
-        if old and (tonumber(cjson.decode(old).publish_epoch) or 0) >= epoch then return 0 end
         redis.call("HSET", staged_key, request_id, cjson.encode({
             payload = redis.call("HGET", payload_key, request_id),
             priority = meta.priority or 300, max_retries = meta.max_retries or 3,

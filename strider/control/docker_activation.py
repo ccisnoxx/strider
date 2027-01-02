@@ -13,6 +13,13 @@ def _address(launch: str) -> str:
     return f"/tmp/strider-{launch}.sock"
 
 
+def _remaining(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("Docker 激活超时")
+    return remaining
+
+
 def receive(launch: str, timeout: float) -> dict:
     address = _address(launch)
     deadline = time.monotonic() + timeout
@@ -20,11 +27,18 @@ def receive(launch: str, timeout: float) -> dict:
         server.bind(address)
         try:
             server.listen(1)
-            server.settimeout(timeout)
+            server.settimeout(_remaining(deadline))
             conn, _ = server.accept()
-            with conn, conn.makefile("rb") as stream:
-                conn.settimeout(max(0.01, deadline - time.monotonic()))
-                payload = json.load(stream)
+            with conn:
+                # 每次读使用同一截止时间，分段到达的数据不能延长激活窗口。
+                data = bytearray()
+                while True:
+                    conn.settimeout(_remaining(deadline))
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        break
+                    data.extend(chunk)
+                payload = json.loads(data)
         finally:
             os.unlink(address)
     if (
@@ -37,19 +51,18 @@ def receive(launch: str, timeout: float) -> dict:
 
 
 def _deliver(launch: str, timeout: float) -> None:
-    data = sys.stdin.buffer.read()
     deadline = time.monotonic() + timeout
+    data = sys.stdin.buffer.read()
     with socket.socket(socket.AF_UNIX) as client:
         # docker run 返回时，容器入口可能尚在导入模块。
         while True:
             try:
+                client.settimeout(_remaining(deadline))
                 client.connect(_address(launch))
                 break
             except (FileNotFoundError, ConnectionRefusedError):
-                if time.monotonic() >= deadline:
-                    raise
-                time.sleep(0.02)
-        client.settimeout(max(0.01, deadline - time.monotonic()))
+                time.sleep(min(0.02, _remaining(deadline)))
+        client.settimeout(_remaining(deadline))
         client.sendall(data)
 
 

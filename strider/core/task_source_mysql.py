@@ -338,6 +338,22 @@ class MysqlTaskSource(TaskSource):
         finally:
             self._db.close_connection(conn, cursor)
 
+    def _claim_attempt(self, task_id: str, lease_token: str) -> int:
+        if not self._use_leased_sql:
+            return 1
+        conn, cursor = self._db.get_connection()
+        try:
+            cursor.execute(
+                f"SELECT `claim_attempt` FROM `{self._task_table}` "
+                f"WHERE `id` = %s AND `{self._task_state}` = 2 AND `claim_token` = %s",
+                (task_id, lease_token),
+            )
+            row = _fetch_one_drained(cursor)
+            conn.commit()
+            return int(row[0]) if row else 0
+        finally:
+            self._db.close_connection(conn, cursor)
+
     def get_task_lease_state(
         self, task_id: str
     ) -> Optional[Tuple[int, str, Optional[int]]]:
@@ -897,11 +913,9 @@ class MysqlTaskSource(TaskSource):
                     f"SET `{self._task_state}` = 0, `claim_token` = '', `claim_owner` = '', "
                     "`claim_attempt` = 0, `claimed_at` = NULL, `claim_expires_at` = NULL, "
                     "`last_error` = NULL, `batch_epoch` = %s "
-                    f"WHERE (`{self._task_state}` != 0 OR `claim_token` != '' "
-                    "OR `claim_attempt` != 0 OR `batch_epoch` != %s) "
-                    f"AND `batch_epoch` <= %s{cond_sql}"
+                    f"WHERE `batch_epoch` < %s{cond_sql}"
                 )
-                params = (ep, ep, ep)
+                params = (ep, ep)
             else:
                 sql = (
                     f"UPDATE `{self._task_table}` "
@@ -916,10 +930,9 @@ class MysqlTaskSource(TaskSource):
                 ep = int(batch_epoch)
                 sql = (
                     f"UPDATE `{self._task_table}` SET `{self._task_state}` = 0, `batch_epoch` = %s "
-                    f"WHERE (`{self._task_state}` != 0 OR `batch_epoch` != %s) "
-                    f"AND `batch_epoch` <= %s{cond_sql}"
+                    f"WHERE `batch_epoch` < %s{cond_sql}"
                 )
-                params = (ep, ep, ep)
+                params = (ep, ep)
             else:
                 sql = (
                     f"UPDATE `{self._task_table}` SET `{self._task_state}` = 0 "

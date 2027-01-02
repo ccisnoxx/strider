@@ -11,6 +11,7 @@ Created on 2020/4/22 12:06 AM
 import datetime
 import inspect
 import os
+import threading
 import time
 import warnings
 from collections.abc import Iterable
@@ -20,6 +21,7 @@ import strider.utils.tools as tools
 from strider.core.base_parser import BatchParser
 from strider.core.exceptions import SpiderRuntimeError
 from strider.core.scheduler import Scheduler
+from strider.core.spiders._runtime import _TaskSpiderRuntime
 from strider.utils import metrics
 from strider.db.mysqldb import MysqlDB
 from strider.db.redisdb import RedisDB
@@ -33,7 +35,7 @@ from strider.utils.redis_lock import RedisLock
 CONSOLE_PIPELINE_PATH = "strider.pipelines.console_pipeline.ConsolePipeline"
 
 
-class BatchSpider(BatchParser, Scheduler):
+class BatchSpider(BatchParser, _TaskSpiderRuntime, Scheduler):
     def __init__(
         self,
         task_table=None,
@@ -133,6 +135,7 @@ class BatchSpider(BatchParser, Scheduler):
             self._begin_callback = begin_callback
             self._end_callback = end_callback
             self._v2_stop_requested = False
+            self._v2_run_lock = threading.Lock()
             self._is_more_parsers = True
 
             if self._batch_interval >= 1:
@@ -459,15 +462,11 @@ class BatchSpider(BatchParser, Scheduler):
         """单批 Worker 的实际决定表。预检不得借此创建运行器。"""
         return self._task_runner.batch_runs_table if self._task_runner is not None else None
 
-    def _ensure_task_runner(self):
-        if self._task_runner is not None:
-            return self._task_runner
-        from strider.core.serialization import ParserRegistry
+    def _build_task_runner(self):
         from strider.core.task_runtime import (
             MysqlBatchCoordinator,
             MysqlTaskSource,
             RedisTaskSource,
-            TaskBatchRunner,
         )
 
         source = self._v2_task_source
@@ -507,83 +506,12 @@ class BatchSpider(BatchParser, Scheduler):
             self._v2_owned_batch_coordinator = True
             self._v2_batch_coordinator = coordinator
 
-        from collections.abc import Mapping as _Mapping
-
-        parsers = list(self._parsers) if self._parsers else [self]
-        registry = ParserRegistry(strict=self._v2_strict_callbacks)
-        for idx, p in enumerate(parsers):
-            pname = getattr(p, "name", None) or p.__class__.__name__
-            p_cbs = (
-                self._v2_allowed_callbacks.get(pname)
-                if isinstance(self._v2_allowed_callbacks, _Mapping)
-                else (self._v2_allowed_callbacks if idx == 0 else None)
-            )
-            p_mws = (
-                self._v2_allowed_midwares.get(pname)
-                if isinstance(self._v2_allowed_midwares, _Mapping)
-                else (self._v2_allowed_midwares if idx == 0 else None)
-            )
-            registry.register(p, allowed_callbacks=p_cbs, allowed_midwares=p_mws)
-
-        self._task_runner = TaskBatchRunner(
-            self._v2_config,
-            parser_registry=registry,
-            task_source=source,
+        return self._create_task_runner(
+            source,
             batch_coordinator=coordinator,
-            dispatch_store=self._v2_dispatch_store,
-            min_task_count=self._min_task_count,
-            task_limit=self._task_limit,
-            check_task_interval=self._check_task_interval,
             auto_start_next_batch=self._auto_start_next_batch,
             max_batches=self._v2_max_batches,
-            max_dispatch_retries=self._v2_max_dispatch_retries,
-            task_lease_seconds=self._v2_task_lease_seconds,
-            task_renew_interval_seconds=self._v2_task_renew_interval_seconds,
-            task_reap_interval_seconds=self._v2_task_reap_interval_seconds,
-            allow_non_durable_callbacks=self._v2_allow_non_durable_callbacks,
-            allow_unguarded_task_state_update=self._v2_allow_unguarded_task_state_update,
-            queue=self._v2_queue,
-            pipelines=self._v2_pipelines,
-            pipeline_factory=self._v2_pipeline_factory,
-            pipeline_routes=self._v2_pipeline_routes,
-            downloader_factory=self._v2_downloader_factory,
-            render_downloader_factory=self._v2_render_downloader_factory,
-            receipt_store=self._v2_receipt_store,
-            item_dedup=self._v2_item_dedup,
-            run_id=self._v2_run_id,
-            field_encryptor=self._v2_field_encryptor,
-            hook_event_sink=self._v2_hook_event_sink,
-            event_outbox=self._v2_event_outbox,
-            event_handlers=self._v2_event_handlers,
-            event_handler_registry=self._v2_event_handler_registry,
-            clock=self._v2_clock,
         )
-        return self._task_runner
-
-    def stop_spider(self):
-        if getattr(self, "_use_runtime_v2", False):
-            self._v2_stop_requested = True
-            if self._task_runner is not None:
-                self._task_runner.stop(graceful=True)
-            return
-        super(BatchSpider, self).stop_spider()
-
-    def stop(self):
-        self.stop_spider()
-
-    @property
-    def result(self):
-        if getattr(self, "_use_runtime_v2", False):
-            if self._task_runner is not None and self._task_runner.result is not None:
-                return self._task_runner.result
-            return getattr(self, "_v2_last_result", None)
-        return None
-
-    @property
-    def executor(self):
-        if getattr(self, "_use_runtime_v2", False) and self._task_runner is not None:
-            return self._task_runner.executor
-        return None
 
     def start_monitor_task(self):
         """
@@ -1403,53 +1331,7 @@ class BatchSpider(BatchParser, Scheduler):
         @result:
         """
         if getattr(self, "_use_runtime_v2", False):
-            if getattr(self, "_v2_stop_requested", False):
-                from strider.core.runtime import RunResult
-
-                self._v2_last_result = RunResult(
-                    execution_status="stopped",
-                    delivery_status="incomplete",
-                )
-                return
-            runner = self._ensure_task_runner()
-            started_blocking = False
-            try:
-                if callable(self._begin_callback):
-                    self._begin_callback()
-                started_blocking = True
-                runner.run_blocking()
-            except BaseException as exc:
-                if not started_blocking:
-                    with runner.executor._state_lock:
-                        if isinstance(exc, Exception):
-                            runner.executor.error = exc
-                            runner.executor._execution_status = "failed"
-                        else:
-                            runner.executor._stop_requested = True
-                            runner.executor._execution_status = "stopped"
-                raise
-            finally:
-                try:
-                    if not started_blocking:
-                        try:
-                            runner.executor._finalize_run_resources()
-                        finally:
-                            runner._close_owned_dispatch_store()
-                    if runner.result is not None:
-                        self._v2_last_result = runner.result
-                    if callable(self._end_callback):
-                        self._end_callback()
-                finally:
-                    try:
-                        if self._v2_owned_task_source and self._v2_task_source is not None:
-                            self._v2_task_source.close()
-                    finally:
-                        if (
-                            self._v2_owned_batch_coordinator
-                            and self._v2_batch_coordinator is not None
-                        ):
-                            self._v2_batch_coordinator.close()
-            return
+            return self._run_task_spider()
 
         try:
             self.create_batch_record_table()

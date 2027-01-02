@@ -5,11 +5,8 @@ from hashlib import sha256
 import re
 from typing import Any, Optional
 
+from strider.core.exceptions import RecoveryRejectedError as RecoveryRejectedError
 from strider.core.schema_limits import MAX_RUN_ID_LENGTH, validate_bounded_identifier
-
-
-class RecoveryRejectedError(ValueError):
-    """恢复身份、运行条件或投种证据不满足冻结合同。"""
 
 
 def _validate_snapshot(binding_id: str, snapshot_id: str, seed_count: int) -> None:

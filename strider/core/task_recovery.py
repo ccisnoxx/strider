@@ -16,11 +16,11 @@ from strider.core.task_dispatch import (
     TreeNodeStatus,
 )
 from strider.core.task_identity import make_bounded_stable_key
+from strider.core.task_source import TaskRecord
 from strider.core.task_source_mysql import MysqlTaskSource
 from strider.core.task_source_redis import RedisTaskSource
-from strider.queue.base import QueueConnectionError, QueueState
+from strider.queue.base import QueueState
 from strider.utils.log import log
-from strider.utils.redact import redact_exception
 
 
 class _TaskRecovery:
@@ -222,6 +222,43 @@ class _TaskRecovery:
             return store.iter_recovery_dispatches(run_id, unsettled=unsettled, batch_epoch=self._active_batch_epoch)
         return store.list_unsettled_dispatches(run_id) if unsettled else store.list_active_dispatches(run_id)
 
+    def _adopt_failed_attempt(
+        self, record: TaskRecord, stable_key: str, batch_id: Optional[str], epoch: Optional[int],
+    ) -> bool:
+        """永久拒绝可能在源回收租约前没能落地。同一输入重领时只补拒绝，不重跑生成器。"""
+        for prior in self._recovery_dispatches(unsettled=True):
+            if (prior.status != TaskDispatchStatus.FAILED or prior.explicit_updated
+                    or prior.task_id != record.task_id or prior.task_stable_key != stable_key
+                    or prior.batch_id != (batch_id or "") or prior.batch_epoch != epoch):
+                continue
+            if self.dispatch_store.get_requeue_epoch(prior.run_id, prior.batch_id, stable_key) != prior.requeue_epoch:
+                continue
+            self._apply_completion_decision(TreeCompletionDecision.from_terminal(
+                prior.status, dispatch_id=prior.dispatch_id, task_id=record.task_id,
+                claim_token=record.lease_token, batch_epoch=epoch, error=prior.last_error,
+            ))
+            return True
+        return False
+
+    def _recover_request_intent(self, disp: TaskDispatchRecord, event: RuntimeEvent) -> bool:
+        """登记后、投递前退出的窗口。只有仍拥有本次源租约和请求节点的派发可以补交。"""
+        payload = event.payload
+        if (not disp.explicit_updated or event.event_type != "task_state" or not event.event_id
+                or event.run_id != disp.run_id or payload.get("task_id") != disp.task_id
+                or (payload.get("batch_epoch") is not None and payload["batch_epoch"] != disp.batch_epoch)
+                or not payload.get("dispatch_id") or not payload.get("lease_token")
+                or self.dispatch_store.has_applied_intent(disp.state_intent)):
+            return False
+        owner = self.dispatch_store.get_node_owner(disp.run_id, event.request_id)
+        if not owner or owner[:2] != (disp.dispatch_id, disp.task_id):
+            return False
+        source = self.task_source.get_task_lease_state(disp.task_id)
+        if (not source or source[:2] != (2, disp.claim_token)
+                or (disp.batch_epoch is not None and source[2] != disp.batch_epoch)):
+            return False
+        self.context.stage_runtime_events([event], pre_marked_dispatch_ids=(payload["dispatch_id"],))
+        return True
+
     def recover_unfinished_dispatches(self, *, settlements_only: bool = False) -> int:
         """
         1. Settle any terminal COMPLETED / FAILED dispatches whose TaskSource ACK/NACK
@@ -233,23 +270,20 @@ class _TaskRecovery:
         self._reconcile_root_acks()
         recovered = 0
         for disp in self._recovery_dispatches(unsettled=True):
-            if (
-                self._active_batch_epoch is not None
-                and disp.batch_epoch is not None
-            ):
-                if int(disp.batch_epoch) > int(self._active_batch_epoch):
-                    # Strictly newer batch epoch: never touch!
-                    continue
-                if int(disp.batch_epoch) < int(self._active_batch_epoch):
-                    # Strictly superseded older batch epoch: mark settled so it cannot
-                    # permanently deadlock newer batches.
-                    self.dispatch_store.mark_source_settled(disp.dispatch_id)
-                    recovered += 1
-                    continue
+            delta = self._dispatch_epoch_delta(disp.batch_epoch)
+            if delta > 0:
+                continue
+            if delta < 0:
+                self.dispatch_store.mark_source_settled(disp.dispatch_id)
+                recovered += 1
+                continue
             if disp.state_intent:
                 intent = RuntimeEvent.from_dict(safe_loads(disp.state_intent))
                 record = self.context.event_outbox.get_event(intent.event_id)
                 outcome = self.context.event_outbox.get_task_state_outcome(intent)
+                if record is None and outcome is None and self._recover_request_intent(disp, intent):
+                    recovered += 1
+                    continue
                 if outcome == EventStatus.DEAD:
                     # Exhausted event delivery is terminal evidence, never auto-ACK.
                     # Keep the dead event for inspection and fence the fallback NACK.
@@ -285,61 +319,29 @@ class _TaskRecovery:
             # The foreground publisher may be waiting on capacity or a seed write.
             return recovered
         for disp in self._recovery_dispatches(unsettled=False):
-            if (
-                self._active_batch_epoch is not None
-                and disp.batch_epoch is not None
-            ):
-                if int(disp.batch_epoch) > int(self._active_batch_epoch):
-                    # Strictly newer batch epoch: never touch!
-                    continue
-                if int(disp.batch_epoch) < int(self._active_batch_epoch):
-                    # Strictly superseded older batch epoch: verify stale with source and abort
-                    # so obsolete leftovers cannot permanently deadlock newer batches.
-                    still_valid = bool(
-                        disp.claim_token
-                        and self.task_source.renew_task(
-                            disp.task_id,
-                            **self._ts_kwargs_with_epoch(
-                                "renew_task",
-                                disp.batch_epoch,
-                                lease_token=disp.claim_token,
-                                lease_seconds=self._task_lease_seconds,
-                            ),
-                        )
-                    )
-                    if not still_valid:
-                        self.dispatch_store.abort_dispatch(
-                            disp.dispatch_id,
-                            claim_token=disp.claim_token,
-                            reason="superseded by newer batch_epoch",
-                            abort_pending_nodes=True,
-                        )
-                        recovered += 1
-                    continue
-            if disp.status in (TaskDispatchStatus.STAGED, TaskDispatchStatus.PUBLISHING):
-                disp_epoch = (
-                    disp.batch_epoch
-                    if disp.batch_epoch is not None
-                    else self._resolve_task_epoch(disp.task_id)
-                )
-                if disp.claim_token and not self.task_source.renew_task(
-                    disp.task_id,
-                    **self._ts_kwargs_with_epoch(
-                        "renew_task",
-                        disp_epoch,
-                        lease_token=disp.claim_token,
-                        lease_seconds=self._task_lease_seconds,
-                    ),
-                ):
+            delta = self._dispatch_epoch_delta(disp.batch_epoch)
+            if delta > 0:
+                continue
+            if delta < 0:
+                if not disp.claim_token or not self._renew_claim(disp.task_id, disp.claim_token, disp.batch_epoch):
                     self.dispatch_store.abort_dispatch(
-                        disp.dispatch_id,
-                        claim_token=disp.claim_token,
-                        reason="task lease expired before unfinished dispatch recovery",
-                        abort_pending_nodes=False,
+                        disp.dispatch_id, claim_token=disp.claim_token,
+                        reason="superseded by newer batch_epoch", abort_pending_nodes=True,
                     )
-                    continue
-                self._publish_dispatch(disp, resumed=True)
-                recovered += 1
+                    recovered += 1
+                continue
+            if disp.status not in (TaskDispatchStatus.STAGED, TaskDispatchStatus.PUBLISHING):
+                continue
+            epoch = disp.batch_epoch if disp.batch_epoch is not None else self._resolve_task_epoch(disp.task_id)
+            if disp.claim_token and not self._renew_claim(disp.task_id, disp.claim_token, epoch):
+                self.dispatch_store.abort_dispatch(
+                    disp.dispatch_id, claim_token=disp.claim_token,
+                    reason="task lease expired before unfinished dispatch recovery",
+                    abort_pending_nodes=False,
+                )
+                continue
+            self._publish_dispatch(disp, resumed=True)
+            recovered += 1
         return recovered
 
     def _rejected_legacy_dispatch(self, dispatch_id: str) -> Optional[TaskDispatchRecord]:
@@ -399,12 +401,8 @@ class _TaskRecovery:
         """
         recover = getattr(self.context.queue, "recover_pending_publishes", None)
         if callable(recover):
-            try:
-                recover()
-                if self.context.has_unfinished_publications():
-                    return 0
-            except QueueConnectionError as exc:
-                log.warning("Queue recovery will retry: %s", redact_exception(exc))
+            recover()
+            if self.context.has_unfinished_publications():
                 return 0
         store, run_id = self.dispatch_store, self.context.run_id
         if isinstance(store, RedisTaskDispatchStore):
@@ -447,29 +445,27 @@ class _TaskRecovery:
         resolved = 0
         q = self.context.queue
         store = self.dispatch_store
+        inspect_root = getattr(q, "inspect_task_root", None)
+
+        def read_state(rid: str):
+            # 包含普通完成墓碑关闭后保留的、绑定请求树身份的 ACK。
+            if callable(inspect_root):
+                return inspect_root(rid)
+            return q.get_request_state(rid), ""
+
         for req_id, dispatch_id in pending_nodes:
             notify = partial(
                 self.context.notify_task_finished,
                 recovery_callback=partial(self._on_request_finished, expected_dispatch_id=dispatch_id),
             )
 
-            observed = None
-            inspect_root = getattr(q, "inspect_task_root", None)
-            q_state = q.get_request_state(req_id)
-            if q_state is None and callable(inspect_root):
-                observed = inspect_root(req_id)
-                q_state = observed[0]
-            if q_state is None:
+            observed = read_state(req_id)
+            if observed[0] is None:
                 if self.context.is_deferred_child_pending(req_id):
                     continue
-                # A publisher may have enqueued and acknowledged the event
-                # between the first queue read and the deferred check.
-                observed = None
-                q_state = q.get_request_state(req_id)
+                observed = read_state(req_id)
+            q_state = observed[0]
             if q_state in (QueueState.SUCCEEDED, QueueState.DEAD, QueueState.UNCERTAIN):
-                # 状态与身份必须来自同一次读取。回执可能在两次核验之间被另一运行核销。
-                if observed is None and callable(inspect_root):
-                    observed = inspect_root(req_id)
                 if not self._root_matches(req_id, dispatch_id, q_state, observed=observed):
                     if self.context.is_deferred_child_pending(req_id):
                         continue
@@ -535,7 +531,7 @@ class _TaskRecovery:
                     # An Outbox ACK proves that this was not a disposable
                     # pre-enqueue reservation. Check for a racing publish once
                     # more before reporting the missing delivery evidence.
-                    if q.get_request_state(req_id) is None:
+                    if read_state(req_id)[0] is None:
                         if expected_root == "":
                             self.context.missing_source_settlement = True
                         else:
@@ -564,7 +560,7 @@ class _TaskRecovery:
                         if not q.has_child_progress(parent_id, req_id):
                             # 先前读取可能早于父提交。重新核实发布，再由派发存储在
                             # 同一临界区检查父终态、当前归属及预登记是否仍可撤销。
-                            current = inspect_root(req_id)[0] if callable(inspect_root) else q.get_request_state(req_id)
+                            current = read_state(req_id)[0]
                             if current is not None or self.context.get_queue_delivery_receipt(req_id, child_identity):
                                 continue
                             try:
@@ -580,7 +576,7 @@ class _TaskRecovery:
                             ) if prune else None
                             if decision is None:
                                 if not (self.context.is_deferred_child_pending(req_id)
-                                        or (callable(inspect_root) and inspect_root(req_id)[0] is not None)):
+                                        or read_state(req_id)[0] is not None):
                                     self._retain_unverified_child(req_id, dispatch_id)
                                 continue
                             with self._track_lock:

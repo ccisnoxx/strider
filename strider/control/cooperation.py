@@ -4,26 +4,26 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 import time
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Iterable, Mapping
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping
 from uuid import uuid4
 
 if TYPE_CHECKING:
     from strider.diagnostics import InventoryScope
 
 from strider.control.models import RunRecord, RunStatus
-from strider.control.recovery import CooperationPlan
+from strider.control.recovery import CooperationPlan, RecoveryRejectedError
 from strider.core.serialization import DeserializationError, safe_dumps, safe_loads
-from strider.queue.redis_lease import COOPERATION_GUARD_LUA, RedisLeaseQueue
+from strider.queue.redis_lease import COOPERATION_GUARD_LUA, RedisLeaseQueue, control_indexes
 
 
 # 只有显式 prepare 能初始化。组、投种及 ACK 头同槽、同次建立，单边丢失不得重新配对。
-_GROUP = """
+_GROUP = COOPERATION_GUARD_LUA + """
 local group, seeds = KEYS[1], KEYS[2]
 local op, identity, size, total = ARGV[1], ARGV[2], tonumber(ARGV[3]), tonumber(ARGV[4])
 if op == 'prepare' and redis.call('EXISTS', group, seeds) == 0 then
     for i = 3, #KEYS do if redis.call('EXISTS', KEYS[i]) == 1 then return nil end end
-    local source = string.match(redis.call('INFO', 'server'), 'run_id:([%w]+)')
-    if not source then return nil end
+    local source = redis_primary()
+    if not source or source == '' then return nil end
     redis.call('HSET', KEYS[3], 'identity', identity, 'generation', ARGV[5], 'dataset', ARGV[6],
                'runtime', ARGV[7], 'size', size, 'total', total, 'source', source,
                'count', 0, 'roots', 0, 'tail', '', 'digest', '', 'seal', '')
@@ -31,32 +31,48 @@ if op == 'prepare' and redis.call('EXISTS', group, seeds) == 0 then
     redis.call('HSET', group, 'identity', identity, 'generation', ARGV[5], 'dataset', ARGV[6],
                'state', 'open', 'arrivals', 0, 'proposal', '')
 end
-local gen, dataset, state, arrivals = unpack(redis.call('HMGET', group, 'generation', 'dataset', 'state', 'arrivals'))
-local n = tonumber(redis.call('HGET', seeds, 'count'))
-if redis.call('HGET', group, 'identity') ~= identity
-    or not gen or not dataset or not arrivals or not n or n < 0 or n > total
-    or redis.call('HGET', seeds, 'generation') ~= gen or redis.call('HGET', seeds, 'dataset') ~= dataset
-    or redis.call('HLEN', seeds) ~= 3 + n * 2 or redis.call('HLEN', group) ~= 6 + 3 * tonumber(arrivals)
-    or (state ~= 'open' and state ~= 'seeded' and state ~= 'aborted')
-    or (state == 'seeded' and (n ~= total or tonumber(arrivals) ~= size)) then return nil end
-if op == 'prepare' and (redis.call('HGET', KEYS[3], 'generation') ~= gen
-    or redis.call('HGET', KEYS[3], 'identity') ~= identity
-    or redis.call('HGET', KEYS[3], 'dataset') ~= dataset
-    or redis.call('HEXISTS', KEYS[3], 'pending') == 1
-    or tonumber(redis.call('HGET', KEYS[3], 'count')) ~= redis.call('SCARD', KEYS[4])) then return nil end
+local h = ack_header(group, KEYS[3], KEYS[4], seeds, true)
+if not h or h.identity ~= identity or h.size ~= size or h.total ~= ARGV[4]
+    or (op == 'prepare' and h.runtime ~= ARGV[7]) then return nil end
+local gen, dataset, state = h.generation, h.dataset, h.state
+-- Lua 返回 nil 不会撤销前面的 HSET。先检查旧名单，包括续期者自己的旧期限。
+local result = {gen, dataset, state}
+local t = redis.call('TIME')
+local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
+local updating = op ~= 'read' and op ~= 'prepare' and state == 'open'
+local present = 0
+for i=1,size do
+    local slot = redis.call('HGET', group, 'member:' .. i)
+    if slot then
+        present = present + 1
+        local expiry = tonumber(redis.call('HGET', group, 'until:' .. i))
+        if slot == '' or not expiry or redis.call('HEXISTS', group, 'seen:' .. i) == 0
+            or (updating and op ~= 'abort' and expiry <= now) then return nil end
+    end
+    result[#result+1] = slot or ''
+end
+if present ~= h.arrivals then return nil end
 if op ~= 'read' and op ~= 'prepare' then
     local field, lease = 'member:' .. ARGV[7], 'until:' .. ARGV[7]
-    local prior = redis.call('HGET', group, field)
-    if gen ~= ARGV[5] or dataset ~= ARGV[6] or (prior and prior ~= ARGV[8])
-        or (not prior and (op ~= 'join' or state ~= 'open')) then return nil end
-    if state == 'open' then
+    local index = 3 + tonumber(ARGV[7])
+    local prior = result[index]
+    if gen ~= ARGV[5] or dataset ~= ARGV[6] or not prior or (prior ~= '' and prior ~= ARGV[8]) then return nil end
+    -- 加入回包可能丢失，取消只撤销已记录的原成员。尚未加入时无事可做。
+    if prior == '' and op == 'abort' then return result end
+    if prior == '' and (op ~= 'join' or state ~= 'open') then return nil end
+    -- 异库成员的旧响应不能为回退后的组重新投票。取消仍可使原代停止。
+    if op ~= 'abort' and not cooperation_source(h.source, not KEYS[5]) then return nil end
+    if updating or (op == 'abort' and state == 'seeded' and h.seal == '') then
         if op == 'abort' then
-            state = 'aborted'
-            redis.call('HSET', group, 'state', state)
+            result[3] = 'aborted'
+            redis.call('HSET', group, 'state', 'aborted')
         else
-            local t = redis.call('TIME')
-            if tonumber(ARGV[9]) <= tonumber(t[1]) + tonumber(t[2]) / 1000000 then return nil end
-            if not prior then
+            if tonumber(ARGV[9]) <= now then return nil end
+            local key, member = unpack(cjson.decode(ARGV[8]))
+            if key ~= '' and (key ~= KEYS[5] or not active_cooperation_member(key, KEYS[6], KEYS[7], member, h, now)) then
+                return nil
+            end
+            if prior == '' then
                 redis.call('HINCRBY', group, 'arrivals', 1)
                 redis.call('HSET', group, 'seen:' .. ARGV[7], '')
             end
@@ -65,24 +81,19 @@ if op ~= 'read' and op ~= 'prepare' then
             elseif ARGV[7] ~= '1' and ARGV[10] ~= '' and redis.call('HGET', group, 'proposal') == ARGV[10] then
                 redis.call('HSET', group, 'seen:' .. ARGV[7], ARGV[10])
             end
-            redis.call('HSET', group, field, ARGV[8], lease, ARGV[9])
+            -- 并行保活与投种的较早查权结果不能缩短已更新的授权。
+            if prior == '' or tonumber(ARGV[9]) > tonumber(redis.call('HGET', group, lease)) then
+                redis.call('HSET', group, field, ARGV[8], lease, ARGV[9])
+            end
+            result[index] = ARGV[8]
         end
     end
-end
-local result = {gen, dataset, state}
-local now = redis.call('TIME')
-for i=1,size do
-    local slot = redis.call('HGET', group, 'member:' .. i)
-    if slot and state == 'open' and op ~= 'read' and op ~= 'prepare'
-        and (tonumber(redis.call('HGET', group, 'until:' .. i)) or 0) <=
-            tonumber(now[1]) + tonumber(now[2]) / 1000000 then return nil end
-    result[#result+1] = slot or ''
 end
 return result
 """
 
 _GATE = COOPERATION_GUARD_LUA + """
-local ready = cooperation_ready(KEYS[1], KEYS[2], cjson.decode(ARGV[1]), 3)
+local ready = cooperation_ready(KEYS[1], KEYS[2], cjson.decode(ARGV[1]), 5, ARGV[3] == '1')
 if ready == nil then return -1 end
 if not ready then return 0 end
 if ARGV[2] ~= '' then
@@ -128,6 +139,19 @@ def _stamp(record: RunRecord) -> list[Any]:
     ]
 
 
+def cooperative_delivery_complete(result: dict[str, Any]) -> bool:
+    """成员发出封存回执和组读取回执使用同一交付判据。旧回执可省略零计数。"""
+    if (result.get("delivery_status") != "complete" or result.get("execution_status", "succeeded") != "succeeded"
+            or result.get("shutdown_incomplete", False) is not False or result.get("missing_evidence")):
+        return False
+    for key in ("pending_events", "failed_events", "dead", "uncertain", "source_failed"):
+        value = result.get(key, 0)
+        if type(value) is not int or value != 0:
+            return False
+    succeeded = result.get("succeeded", 0)
+    return type(succeeded) is int and succeeded >= 0
+
+
 class RedisCooperation:
     def __init__(self, client: Any, entry: str, plan: CooperationPlan, parameters: dict[str, Any]):
         if not isinstance(entry, str) or not entry or not isinstance(parameters, dict):
@@ -142,15 +166,13 @@ class RedisCooperation:
         self._queue = RedisLeaseQueue(self.namespace, redis_client=client)
         self._keys = (self._queue.key_cooperation, self._queue.key_seed_proofs)
 
-    def _state(self, operation: str = "read", *args: Any) -> _GroupState | None:
-        keys: tuple[str, ...] = self._keys
+    def _state(self, operation: str = "read", *args: Any, owner_key: str | None = None) -> _GroupState | None:
+        q = self._queue
+        keys: tuple[str, ...] = (*self._keys, q.key_cooperative_ack_header, q.key_cooperative_acks)
+        if owner_key:
+            keys += (owner_key, *control_indexes(owner_key)[:2])
         if operation == "prepare":
-            q = self._queue
-            keys += (
-                q.key_cooperative_ack_header, q.key_cooperative_acks, q.key_run_results,
-                q.key_payload, q.key_meta, q.key_ready, q.key_delayed, q.key_processing, q.key_completed,
-                q.key_dead, q.key_uncertain, q.key_staged, q.key_pending_root_acks,
-            )
+            keys += q._seed_initialization_keys()
         result = self._client.eval(
             _GROUP, len(keys), *keys, operation, self._identity, len(self.plan.members),
             self.plan.seed_count, *args,
@@ -172,6 +194,7 @@ class RedisCooperation:
         size = len(plan.members)
         with self._client.pipeline() as pipe:
             pipe.info("server")
+            pipe.info("replication")
             pipe.hmget(group, "generation", "dataset", "identity", "state", "arrivals", "proposal", "member:1")
             pipe.hlen(group)
             pipe.hmget(seeds, "generation", "dataset", "count")
@@ -179,21 +202,22 @@ class RedisCooperation:
             pipe.hmget(header, "generation", "dataset", "identity", "runtime", "size", "total", "source",
                        "count", "roots", "tail", "digest", "seal")
             pipe.hlen(header)
-            pipe.exists(queue.key_cooperative_acks, queue.key_run_results, queue.key_fence)
+            pipe.exists(queue.key_cooperative_acks, *queue._seed_initialization_keys())
             for key in (group, seeds, header):
                 pipe.pttl(key)
-            server, info, fields, seed, seed_fields, ack, ack_fields, occupied, *ttls = pipe.execute()
+            server, replication, info, fields, seed, seed_fields, ack, ack_fields, occupied, *ttls = pipe.execute()
         info, seed, ack = (
             [v.decode() if isinstance(v, bytes) else v for v in row] for row in (info, seed, ack)
         )
         gen, dataset, frozen, state, arrivals, proposal, seeder = info
         if (
-            server["run_id"] != source or not gen or not dataset or frozen != identity
+            server["run_id"] != source or replication.get("role") != "master" or not replication.get("master_replid")
+            or not gen or not dataset or frozen != identity
             or state != "open" or proposal != "" or seeder is not None
             or not arrivals or not arrivals.isdecimal() or int(arrivals) >= size or fields != 6 + 3 * int(arrivals)
             or seed_fields != 3 or seed != [gen, dataset, "0"]
             or ack_fields != 12 or ack != [
-                gen, dataset, identity, plan.runtime_run_id, str(size), str(plan.seed_count), source,
+                gen, dataset, identity, plan.runtime_run_id, str(size), str(plan.seed_count), source + ":" + replication["master_replid"],
                 "0", "0", "", "", "",
             ]
             or occupied or ttls != [-1, -1, -1]
@@ -217,31 +241,71 @@ class RedisCooperation:
         state = self._state(
             operation, record.seed_generation, record.seed_dataset,
             self.plan.members.index(record.run_id) + 1, safe_dumps([owner_key or "", _stamp(record)]),
-            deadline, proposal,
+            deadline, proposal, owner_key=owner_key,
         )
         if not state or (state.state == "aborted" and operation != "abort"):
-            raise ValueError("组代次、成员执行身份或屏障已失效")
+            raise RecoveryRejectedError("组代次、成员执行身份或屏障已失效")
         return state
 
     def _gate(
         self, state: _GroupState, *, finish: bool = False, proposal: str = "", deadline: float = 0,
+        consumer: bool = False, revalidate: Callable[[], RunRecord] | None = None,
     ) -> tuple[str, tuple[str, ...]]:
         owners = [safe_loads(slot, allow_legacy_literal=False)[0] for slot in state.slots]
         proof = safe_dumps(dict(
             identity=self._identity, generation=state.generation, dataset=state.dataset, slots=state.slots,
-            proposal=proposal, deadline=deadline,
+            proposal=proposal, deadline=deadline, total=self.plan.seed_count,
         ))
-        keys = (self._keys[0], *(key for key in owners if key))
+        keys = (self._keys[0], self._queue.key_cooperative_ack_header, self._queue.key_cooperative_acks,
+                *(item for key in owners if key for item in (key, *control_indexes(key)[:2])))
         while True:
+            # 等待异库确认期间控制端可能发出 STOP。重查执行权，不延长原提议的截止时间。
+            if revalidate:
+                revalidate()
             ready = self._client.eval(
-                _GATE, 1 + len(keys), *self._keys, *keys[1:], proof, self.plan.seed_count if finish else "",
+                _GATE, 1 + len(keys), *self._keys, *keys[1:], proof, self.plan.seed_count if finish else "", int(consumer),
             )
             if ready == 1:
                 return proof, keys
             if ready != -1:
-                raise ValueError("成员未到齐或执行资格已过期")
+                raise RecoveryRejectedError("成员未到齐或执行资格已过期")
             # 仅异库成员需要在本次提议后再次查权。Lua 按原授权绝对期限终止等待。
             time.sleep(0.02)
+
+    def _member_result(
+        self, r: RunRecord, state: _GroupState, slot: str,
+    ) -> tuple[str, int] | None:
+        try:
+            execution = safe_loads(slot, allow_legacy_literal=False)
+        except DeserializationError:
+            return None
+        if (
+            not isinstance(execution, list) or len(execution) != 2 or not isinstance(execution[0], str)
+            or slot != safe_dumps([execution[0], _stamp(r)])
+            or not r.request_digest or not r.cooperation_attempt or not r.cooperation_control_source
+            or r.cooperation != self.plan or r.spider_name != self.entry
+            or self.plan.identity(r.spider_name, r.parameters) != self._identity
+            or r.seed_generation != state.generation or r.seed_dataset != state.dataset
+            or r.seed_complete is not True or type(r.seed_cursor) is not int or r.seed_cursor != self.plan.seed_count
+            or type(r.seed_verified) is not int or r.seed_verified != r.seed_cursor or r.seed_intent is not None
+            or r.status != RunStatus.SUCCEEDED or r.owner_lease_expires_at is not None
+            or r.exit_code != 0 or not r.exit_proof or not r.can_finalize_exit(0)
+        ):
+            return None
+        receipt = r.terminal_receipt
+        if (
+            not isinstance(receipt, dict) or type(receipt.get("owner_epoch")) is not int
+            or receipt["owner_epoch"] != r.owner_epoch or receipt.get("status") != "succeeded"
+            or type(receipt.get("exit_code")) is not int or receipt["exit_code"] != 0
+        ):
+            return None
+        result = receipt.get("run_result")
+        if not isinstance(result, dict) or not cooperative_delivery_complete(result):
+            return None
+        seal = result.get("cooperation_seal")
+        if not isinstance(seal, str) or not seal:
+            return None
+        return seal, result.get("succeeded", 0)
 
     def settle(
         self, records: Iterable[RunRecord], *, expected_cooperation_seal: str | None = None,
@@ -256,48 +320,23 @@ class RedisCooperation:
         state = self._state()
         if not state or state.state != "seeded":
             return None
-        seals = set()
+        seal = None
         minimum = 0
         for member, slot in zip(self.plan.members, state.slots):
-            r = by_id[member]
-            receipt = r.terminal_receipt or {}
-            try:
-                execution = safe_loads(slot, allow_legacy_literal=False)
-            except DeserializationError:
+            result = self._member_result(by_id[member], state, slot)
+            if result is None or (seal is not None and result[0] != seal):
                 return None
-            if (
-                not isinstance(execution, list) or len(execution) != 2 or not isinstance(execution[0], str)
-                or slot != safe_dumps([execution[0], _stamp(r)])
-                or not r.request_digest or not r.cooperation_attempt or not r.cooperation_control_source
-                or r.cooperation != self.plan
-                or r.spider_name != self.entry or self.plan.identity(r.spider_name, r.parameters) != self._identity
-                or r.seed_generation != state.generation or r.seed_dataset != state.dataset
-                or not r.seed_complete or r.seed_cursor != self.plan.seed_count or r.seed_intent is not None
-                or r.status != RunStatus.SUCCEEDED or r.exit_code != 0 or not r.exit_proof
-                or not r.can_finalize_exit(0) or receipt.get("owner_epoch") != r.owner_epoch
-                or receipt.get("status") != "succeeded" or receipt.get("exit_code") != 0
-            ):
-                return None
-            result = receipt.get("run_result")
-            if not isinstance(result, dict) or not isinstance(result.get("cooperation_seal"), str):
-                return None
-            if "succeeded" in result:
-                reported = result["succeeded"]
-                if type(reported) is not int or reported < 0:
-                    return None
-                # 成员可能观察到同一成功。只用于发现矛盾，不能累加或替代 ACK。
-                minimum = max(minimum, reported)
-            seals.add(result["cooperation_seal"])
+            seal, reported = result
+            # 成员可能观察到同一成功。只用于发现矛盾，不能累加或替代 ACK。
+            minimum = max(minimum, reported)
         from strider.diagnostics import queue_inventory
 
-        if len(seals) != 1:
-            return None
         inventory = queue_inventory(self._queue, expected_cooperation_seal=expected_cooperation_seal)
         if (
             "cooperative_acks" in inventory.missing or inventory.scope.index_generation != state.generation
             or inventory.require("cooperative_acks") < minimum
             or inventory.scope.runtime_run_id != self.plan.runtime_run_id
-            or not inventory.scope.cooperation_seal or inventory.scope.cooperation_seal not in seals
+            or not seal or inventory.scope.cooperation_seal != seal
         ):
             return None
         frozen = CooperationInventory(

@@ -3,7 +3,7 @@ local group, header, refs, seeds, outcomes = unpack(KEYS)
 local h = ack_header(group, header, refs, seeds)
 if not h then return {'ack_evidence_incomplete'} end
 if h.seal == '' then return {'ack_unsealed'} end
-if (ARGV[2] == '' and ARGV[1] ~= h.source) or (ARGV[2] ~= '' and h.seal ~= ARGV[2]) then
+if (ARGV[2] == '' and (redis_primary() ~= h.source or ARGV[1] ~= process)) or (ARGV[2] ~= '' and h.seal ~= ARGV[2]) then
     return {'ack_continuity_missing'}
 end
 if h.seal ~= ack_seal(h, group, seeds, outcomes) then return {'ack_seal_mismatch'} end

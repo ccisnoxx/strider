@@ -70,6 +70,7 @@ from strider.pipelines.progress import (
 )
 from strider.pipelines.receipt import (
     IdempotentPipelineWrapper,
+    ReceiptWriteUnconfirmed,
     SinkReceiptStore,
     StaleFencingTokenError,
     TransactionalPipeline,
@@ -79,6 +80,7 @@ from strider.queue.base import Lease, QueueBackend, UncertaintyRecord as Uncerta
 from strider.utils.item_serialization import dumps_item_payload as dumps_item_payload
 from strider.utils.log import log
 from strider.utils.redact import redact_exception, redact_text
+from strider.utils.tail_thread import thread_launched
 
 
 __all__ = [
@@ -263,7 +265,7 @@ class _PerSinkWorker:
         self._closed = False
         self._draining = False
         self._output_refs = 0
-        self._exited = False
+        self._exited = threading.Event()
         self._active_pipeline_closed = False
         self._overrides: Dict[int, BasePipeline] = {}
         self.close_failed = False
@@ -277,7 +279,12 @@ class _PerSinkWorker:
                 name=self._thread_name,
                 daemon=False,
             )
-            self._thread.start()
+            try:
+                self._thread.start()
+            except BaseException:
+                if not thread_launched(self._thread):
+                    self._thread = None
+                raise
 
     def _close_single_pipeline(self, pipe: Optional[BasePipeline]) -> None:
         if pipe is None:
@@ -451,6 +458,10 @@ class _PerSinkWorker:
                 last_exc = None
                 if ok:
                     break
+            except ReceiptWriteUnconfirmed as exc:
+                error = redact_exception(exc)
+                self._settle_breaker(job, "failure", error)
+                return _mk_result(SinkCommitStatus.COMMITTED_BUT_PROGRESS_UNKNOWN, error=error)
             except StaleFencingTokenError:
                 self._settle_breaker(job, "release")
                 raise
@@ -602,14 +613,15 @@ class _PerSinkWorker:
             # 这些调用会收到已关闭错误，不能在资源已关闭后继续提交。
             with self._cond:
                 self._cond.wait_for(lambda: self._output_refs == 0)
-            self._close_pipeline_once()
-            if self._on_exit is not None:
-                try:
-                    self._on_exit(self)
-                except Exception:
-                    self._exited = True
-            else:
-                self._exited = True
+            try:
+                self._close_pipeline_once()
+                if self._on_exit is not None:
+                    try:
+                        self._on_exit(self)
+                    except Exception as exc:
+                        log.warning("Sink %s 退出回调失败: %s", self.sink_id, redact_exception(exc))
+            finally:
+                self._exited.set()
 
     def execute_chunk_result(
         self,
@@ -906,11 +918,11 @@ class _PerSinkWorker:
             for old_p in pending_retire:
                 self._close_single_pipeline(old_p)
             self._close_pipeline_once()
-            self._exited = True
+            self._exited.set()
         return thread
 
     def is_live_thread(self) -> bool:
-        return self._thread is not None and not self._exited
+        return self._thread is not None and not self._exited.is_set()
 
     def health(self) -> Dict[str, Any]:
         snap = self._breaker.snapshot()
@@ -1923,12 +1935,14 @@ class _SinkRouter:
         return not any(thread and thread.is_alive() for thread in threads)
 
     def wait_closed(self) -> None:
-        # A callback on the last worker itself would still see a live thread.
+        # 首次 close 可能被中断，补发关闭请求，并以管线退出信号确认资源已交还。
         with self._lock:
+            self._closing = True
             workers = self._all_workers_locked()
-        for worker in workers:
-            thread = worker._thread
+        threads = [worker.begin_close() for worker in workers]
+        for worker, thread in zip(workers, threads):
             if thread is not None:
+                worker._exited.wait()
                 thread.join()
 
 

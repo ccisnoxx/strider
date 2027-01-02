@@ -4,13 +4,16 @@
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from enum import Enum
+import json
 import re
 import threading
 import time
 from typing import Any, Dict, Optional
 import uuid
 
+from strider.control.checkpoints import RecoveryCheckpoint
 from strider.control.recovery import CooperationMember, CooperationPlan, RecoveryRejectedError, RunContext
+from strider.core.serialization import safe_dumps
 from strider.utils.redact import redact_text, redact_value
 
 
@@ -179,6 +182,21 @@ class RunRecord:
     cooperation_attempt: Optional[str] = field(default=None, repr=False)
     cooperation_control_source: Optional[str] = field(default=None, repr=False)
     _unverified_cooperation: Optional[Dict[str, Any]] = field(default=None, repr=False)
+    # 恢复时只核对目标地址摘要，不持久化可能含敏感参数的原始 URL。
+    agent_endpoint_digest: Optional[str] = field(default=None, repr=False)
+    seed_control_source: Optional[str] = field(default=None, repr=False)
+    # 已确认的业务执行身份和唯一待核换代。未绑定即退出的后继原样传递这两个值。
+    seed_binding: Optional[tuple[str, str]] = field(default=None, repr=False)
+    seed_revoked: bool = field(default=False, repr=False)
+    seed_prefix: Optional[str] = field(default=None, repr=False)
+    recovery_checkpoint: Optional[str] = field(default=None, repr=False)
+    witness_revision: Optional[str] = field(default=None, repr=False)
+    # 未领取就确定启动失败时，STOPPING 只表示还在等待撤销确认。
+    pending_start_failure: bool = field(default=False, repr=False)
+
+    @property
+    def witnessed(self) -> bool:
+        return bool(self.recovery_checkpoint and self.recovery_checkpoint.startswith("v2:w:"))
 
     @property
     def has_seed_plan(self) -> bool:
@@ -191,6 +209,60 @@ class RunRecord:
     @property
     def has_recovery(self) -> bool:
         return self.run_context is not None or self._unverified_context is not None
+
+    def seed_owner_stamp(self, source: str, *, dataset: Optional[str] = None) -> str:
+        """绑定与撤销共用完全相同的执行身份。业务主库及逻辑库由实际连接提供。"""
+        identity: list[Any] = [
+            self.seed_generation, dataset or self.seed_dataset, self.run_id, self.owner_epoch, source, self.seed_control_source,
+        ]
+        if self.witnessed:
+            if not self.witness_revision:
+                raise RecoveryRejectedError("缺少业务绑定的见证序号")
+            identity.append(self.witness_revision)
+        return safe_dumps(identity)
+
+    def checked_seed_binding(self) -> tuple[str, str, Optional[str]]:
+        """只在接续或绑定时验证两份原始 CAS 值。历史缺证仍可读取和收尾。"""
+        binding = self.seed_binding
+        pattern = "[0-9a-f]{40}" if self.seed_verified else ""
+        if not isinstance(self.seed_prefix, str) or not re.fullmatch(pattern, self.seed_prefix):
+            raise RecoveryRejectedError("恢复链缺少已确认的投种摘要")
+        if binding is None or bool(self.seed_dataset) != any(binding):
+            raise RecoveryRejectedError("控制端缺少业务换代记录")
+        pending_id = None
+        for slot, stamp in enumerate(binding):
+            if not stamp:
+                continue
+            try:
+                owner = json.loads(stamp)
+            except ValueError as exc:
+                raise RecoveryRejectedError("业务执行身份格式无效") from exc
+            if (not isinstance(owner, list) or len(owner) not in (6, 7)
+                    or (len(owner) == 7 and (not isinstance(owner[6], str) or not re.fullmatch("[0-9a-f]{32}", owner[6])))
+                    or owner[:2] != [self.seed_generation, self.seed_dataset]
+                    or not isinstance(owner[2], str) or not owner[2]
+                    or type(owner[3]) is not int or owner[3] <= 0
+                    or not all(isinstance(source, str) for source in owner[4:])):
+                raise RecoveryRejectedError("恢复换代证据不匹配")
+            if slot == 1:
+                pending_id = owner[2]
+        return binding[0], binding[1], pending_id
+
+    def pending_recovery_seal(self, observed: str) -> Optional[str]:
+        """接管确认前始终重验原封存，包括本代换代已落地、回包丢失的情况。"""
+        if self.recovery_checkpoint is None:
+            return None
+        checkpoint = RecoveryCheckpoint.parse(self.recovery_checkpoint)
+        base, pending, pending_id = self.checked_seed_binding()
+        if not base and not pending:
+            raise RecoveryRejectedError("检查点缺少前序执行身份")
+        if not pending and json.loads(base)[2] == self.run_id:
+            return None
+        # 唯一允许的新活动身份是本代已经提交、尚未确认的换代。
+        own_handoff = pending_id == self.run_id and observed.removeprefix("!") == pending
+        if not own_handoff and not checkpoint.matches_owner(observed):
+            raise RecoveryRejectedError("待核执行身份与检查点不一致")
+        return checkpoint.seal
 
     def _seed_fields(self) -> Dict[str, Any]:
         if not self.has_seed_plan:
@@ -269,6 +341,14 @@ class RunRecord:
         """Full internal persistence representation (includes activation_token & raw parameters)."""
         return {
             **self._seed_fields(),
+            **({"pending_start_failure": True} if self.pending_start_failure else {}),
+            **({"seed_revoked": True} if self.seed_revoked else {}),
+            **({"witness_revision": self.witness_revision} if self.witness_revision is not None else {}),
+            **({"recovery_checkpoint": self.recovery_checkpoint} if self.recovery_checkpoint is not None else {}),
+            **({"seed_prefix": self.seed_prefix} if self.seed_prefix is not None else {}),
+            **({"seed_binding": list(self.seed_binding)} if self.seed_binding is not None else {}),
+            **({"seed_control_source": self.seed_control_source} if self.seed_control_source is not None else {}),
+            **({"agent_endpoint_digest": self.agent_endpoint_digest} if self.agent_endpoint_digest is not None else {}),
             **({"exit_proof": asdict(self.exit_proof)} if self.exit_proof is not None else {}),
             **({"request_digest": self.request_digest} if self.request_digest is not None else {}),
             "run_id": self.run_id,
@@ -390,11 +470,34 @@ class RunRecord:
                 context = RunContext.from_dict(raw_context)
                 if "seed_cursor" not in data or "seed_complete" not in data:
                     raise RecoveryRejectedError("缺失投种确认状态")
+                if "seed_verified" not in data or "seed_intent" not in data or (
+                    type(data["seed_verified"]) is int and type(data["seed_cursor"]) is int
+                    and data["seed_verified"] < data["seed_cursor"]
+                ):
+                    legacy, context = raw_context, None
         elif raw_cooperation is not None:
             if legacy_group is None and ("seed_cursor" not in data or "seed_complete" not in data):
                 raise ValueError("缺失协作进度")
-        elif "seed_verified" in data or data.get("successor_run_id") is not None:
+            # 缺证成员仅供审计，构造器不能把未核实的前缀补成当前游标。空组也须显式为零。
+            if isinstance(raw_cooperation, dict) and (
+                "seed_intent" not in data or data.get("seed_verified") != data.get("seed_cursor")
+                or (data.get("status") == RunStatus.SUCCEEDED.value and (
+                    "owner_lease_expires_at" not in data or data.get("launch_pending") is not False
+                    or data.get("termination_unverified") is not False
+                ))
+            ):
+                legacy_group = raw_cooperation
+        elif "seed_verified" in data or any(data.get(key) is not None for key in (
+            "seed_generation", "seed_dataset", "seed_intent", "successor_run_id",
+        )):
             raise RecoveryRejectedError("缺失冻结恢复上下文")
+        binding = None
+        if "seed_binding" in data:
+            owners = data["seed_binding"]
+            if (not isinstance(owners, list) or len(owners) != 2
+                    or not all(isinstance(owner, str) for owner in owners)):
+                raise RecoveryRejectedError("恢复换代证据不完整")
+            binding = (owners[0], owners[1])
         return cls(
             run_id=str(data["run_id"]),
             spider_name=str(data["spider_name"]),
@@ -417,6 +520,12 @@ class RunRecord:
             terminal_receipt=dict(raw_receipt) if isinstance(raw_receipt, dict) else None,
             execution_backend=str(data.get("execution_backend") or "local_process"),
             execution_ref=data.get("execution_ref"),
+            agent_endpoint_digest=data.get("agent_endpoint_digest"),
+            seed_control_source=data.get("seed_control_source"),
+            witness_revision=data.get("witness_revision"),
+            pending_start_failure=data.get("pending_start_failure") is True,
+            recovery_checkpoint=data.get("recovery_checkpoint"), seed_prefix=data.get("seed_prefix"),
+            seed_binding=binding, seed_revoked=data.get("seed_revoked") is True,
             termination_unverified=bool(data.get("termination_unverified", False)),
             activation_stage=str(
                 data.get("activation_stage") or ActivationStage.UNCLAIMED.value

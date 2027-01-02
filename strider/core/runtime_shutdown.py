@@ -1,11 +1,21 @@
 """执行器线程退出、延迟关闭和最终回调。"""
 
+import threading
 import time
 from dataclasses import replace
+from enum import Enum, auto
 from typing import Callable, List
 
 from strider.utils.log import log
 from strider.utils.redact import redact_exception
+from strider.utils.tail_thread import thread_launched
+
+
+class _ShutdownPhase(Enum):
+    OPEN = auto()
+    WAITING_FOR_WORKERS = auto()
+    CLOSING = auto()
+    FINALIZED = auto()
 
 
 class _ExecutorShutdown:
@@ -13,14 +23,16 @@ class _ExecutorShutdown:
 
     def _init_shutdown(self) -> None:
         self._remaining_workers = 0
-        self._seed_thread_active = False
-        self._reaper_thread_active = False
-        self._deferred_close_armed = False
-        self._finalized = False
-        self._finalizing = False
+        self._workers_done = threading.Condition(self._state_lock)
+        self._maintenance_stop = threading.Event()
+        self._maintenance_threads: List[threading.Thread] = []
+        self._shutdown_phase = _ShutdownPhase.OPEN
         self._on_finalized_callbacks: List[Callable[[], None]] = []
         self.shutdown_incomplete = False
 
+    @property
+    def _finalized(self) -> bool:
+        return self._shutdown_phase is _ShutdownPhase.FINALIZED
 
     def add_finalized_callback(self, fn: Callable[[], None]) -> None:
         with self._state_lock:
@@ -30,9 +42,8 @@ class _ExecutorShutdown:
         if already:
             try:
                 fn()
-            except Exception:
-                pass
-
+            except Exception as exc:
+                log.warning("Finalized callback failed: %s", redact_exception(exc))
 
     def _finish_and_close_parsers(self) -> None:
         """Run finish()/end_callback() for started parsers and close all run/shared parsers."""
@@ -105,35 +116,47 @@ class _ExecutorShutdown:
         Order: drain event outbox -> close render downloaders -> end_callback/finish & close parsers -> close context.
         """
         with self._state_lock:
-            if self._finalized or self._finalizing:
+            if self._remaining_workers or self._shutdown_phase in (
+                _ShutdownPhase.CLOSING, _ShutdownPhase.FINALIZED,
+            ):
                 return
-            self._finalizing = True
+            self._shutdown_phase = _ShutdownPhase.CLOSING
         dispatcher = self._event_dispatcher
-        if dispatcher is not None:
-            try:
-                if dispatcher.is_alive():
-                    dispatcher.stop(
-                        drain_timeout=self.context.config.event_outbox_drain_timeout_seconds
-                    )
-            except Exception as exc:
-                self.shutdown_incomplete = True
-                log.warning("EventOutboxDispatcher stop error: %s", redact_exception(exc))
+        if dispatcher is None:
+            self._close_after_dispatcher(ignore_active_tasks)
+            return
+        try:
+            if dispatcher.is_alive():
+                dispatcher.stop(
+                    drain_timeout=self.context.config.event_outbox_drain_timeout_seconds
+                )
+        except Exception as exc:
+            self.shutdown_incomplete = True
+            log.warning("EventOutboxDispatcher stop error: %s", redact_exception(exc))
+        except BaseException as exc:
+            self.shutdown_incomplete = True
+            self._record_failure(exc)
+            raise
+        finally:
             if dispatcher.is_alive():
                 self.shutdown_incomplete = True
-                self._capture_run_result(finalized=False, ignore_active_tasks=ignore_active_tasks)
-                with self._state_lock:
-                    self._finalizing = False
-                dispatcher.add_stopped_callback(
-                    lambda: self._finalize_run_resources(ignore_active_tasks=ignore_active_tasks)
-                )
-                return
+                try:
+                    self._capture_run_result(finalized=False, ignore_active_tasks=ignore_active_tasks)
+                finally:
+                    dispatcher.add_stopped_callback(
+                        lambda: self._close_after_dispatcher(ignore_active_tasks)
+                    )
+            else:
+                self._close_after_dispatcher(ignore_active_tasks)
+
+    def _close_after_dispatcher(self, ignore_active_tasks: bool) -> None:
         self._event_dispatcher = None
         self.context._on_events_staged = None
         try:
-            self.context.close_render_downloaders()
-        except Exception as exc:
-            log.warning("close_render_downloaders error: %s", redact_exception(exc))
-        try:
+            try:
+                self.context.close_render_downloaders()
+            except Exception as exc:
+                log.warning("close_render_downloaders error: %s", redact_exception(exc))
             # Task seed parsers may share state with handlers, but must close
             # before RunParser.finish tears down their run_state.
             if self._close_seed_parsers is not None:
@@ -152,10 +175,7 @@ class _ExecutorShutdown:
                 self.shutdown_incomplete = True
                 delivery = "failed" if self._result.execution_status == "failed" else "incomplete"
                 self._result = replace(self._result, delivery_status=delivery, shutdown_incomplete=True)
-                if self._status not in ("failed", "stopped"):
-                    self._status = "incomplete"
-            self._finalized = True
-            self._finalizing = False
+            self._shutdown_phase = _ShutdownPhase.FINALIZED
             cbs = list(self._on_finalized_callbacks)
             self._on_finalized_callbacks.clear()
         for cb in cbs:
@@ -164,77 +184,84 @@ class _ExecutorShutdown:
             except Exception as exc:
                 log.warning("Finalized callback failed: %s", redact_exception(exc))
 
-
-    def _has_live_owned_threads_locked(self) -> bool:
-        return (
-            self._remaining_workers > 0
-            or self._seed_thread_active
-            or self._reaper_thread_active
-        )
-
-    def _mark_owned_thread_exited(self, kind: str) -> None:
-        should_finalize = False
+    def _retain_worker(self) -> None:
         with self._state_lock:
-            if kind == "worker":
-                self._remaining_workers = max(0, self._remaining_workers - 1)
-            elif kind == "seed":
-                self._seed_thread_active = False
-            elif kind == "reaper":
-                self._reaper_thread_active = False
-            if self._deferred_close_armed and not self._has_live_owned_threads_locked():
-                self._deferred_close_armed = False
-                should_finalize = True
-        if should_finalize:
-            self._finalize_run_resources()
+            self._remaining_workers += 1
 
     def _on_worker_exit(self) -> None:
-        self._mark_owned_thread_exited("worker")
+        with self._state_lock:
+            self._remaining_workers -= 1
+            if not self._remaining_workers:
+                self._workers_done.notify_all()
+            finalize = not self._remaining_workers and self._shutdown_phase is _ShutdownPhase.WAITING_FOR_WORKERS
+        if finalize:
+            self._finalize_run_resources()
 
+    def _start_worker(self, worker: threading.Thread) -> None:
+        # 先计入所有者，再启动线程。即使线程在 start 返回前退出也只释放一次。
+        self._retain_worker()
+        try:
+            worker.start()
+        except BaseException:
+            if not thread_launched(worker):
+                self._on_worker_exit()
+            raise
+
+    def _start_auxiliary(
+        self, target: Callable[[], None], suffix: str, *, maintenance: bool = False,
+    ) -> threading.Thread:
+        def run() -> None:
+            try:
+                target()
+            finally:
+                self._on_worker_exit()
+
+        thread = threading.Thread(
+            target=run, name=f"{self.context.config.spider_name}-{suffix}", daemon=False,
+        )
+        self._start_worker(thread)
+        if maintenance:
+            with self._state_lock:
+                self._maintenance_threads.append(thread)
+        return thread
 
     def _join_owned_threads(self, timeout: float = 10.0) -> bool:
         deadline = time.monotonic() + max(0.01, timeout)
-        for worker in self._workers:
-            remaining = max(0.0, deadline - time.monotonic())
-            if worker.is_alive() and remaining > 0:
-                worker.join(timeout=remaining)
-        if self._reaper_thread is not None and self._reaper_thread.is_alive():
-            remaining = max(0.0, deadline - time.monotonic())
-            if remaining > 0:
-                self._reaper_thread.join(timeout=remaining)
-        if self._seed_thread is not None and self._seed_thread.is_alive():
-            remaining = max(0.0, deadline - time.monotonic())
-            if remaining > 0:
-                self._seed_thread.join(timeout=remaining)
-        workers_dead = all(not w.is_alive() for w in self._workers)
-        seed_dead = self._seed_thread is None or not self._seed_thread.is_alive()
-        reaper_dead = self._reaper_thread is None or not self._reaper_thread.is_alive()
-        return workers_dead and seed_dead and reaper_dead
-
+        for thread in (*self._workers, self._reaper_thread, self._seed_thread):
+            if thread is not None and thread.is_alive():
+                thread.join(timeout=max(0.0, deadline - time.monotonic()))
+        # 请求排空期间保持任务续租。超时后仍由每个实际所有者的退出回调负责释放。
+        self._maintenance_stop.set()
+        with self._state_lock:
+            maintenance = tuple(self._maintenance_threads)
+        for thread in maintenance:
+            thread.join(timeout=max(0.0, deadline - time.monotonic()))
+        with self._workers_done:
+            return self._workers_done.wait_for(
+                lambda: not self._remaining_workers, timeout=max(0.0, deadline - time.monotonic()),
+            )
 
     def _finish_after_join(self, all_workers_exited: bool) -> None:
         with self._state_lock:
-            finalize_now = all_workers_exited or not self._has_live_owned_threads_locked()
-            if not finalize_now:
+            finalize_now = not self._remaining_workers
+            if not all_workers_exited:
                 self.shutdown_incomplete = True
         if finalize_now:
             self._finalize_run_resources()
             return
 
         # 先取临时结果再允许退出回调关闭资源。两次加锁之间最后一个线程可能已退出。
-        self._capture_run_result(finalized=False)
-        with self._state_lock:
-            self._deferred_close_armed = self._has_live_owned_threads_locked()
-            finalize_now = not self._deferred_close_armed
-        if finalize_now:
-            self._finalize_run_resources()
-            return
-        still_alive = [w.worker_id for w in self._workers if w.is_alive()]
-        if self._seed_thread is not None and self._seed_thread.is_alive():
-            still_alive.append(self._seed_thread.name)
-        if self._reaper_thread is not None and self._reaper_thread.is_alive():
-            still_alive.append(self._reaper_thread.name)
-        log.error(
-            "RuntimeExecutor shutdown grace period expired with live owned threads %s; "
-            "deferring end_callback and close of shared parsers/pipelines/queue until threads exit",
-            still_alive,
-        )
+        try:
+            self._capture_run_result(finalized=False)
+        except BaseException as exc:
+            self._record_failure(exc)
+            raise
+        finally:
+            with self._state_lock:
+                remaining = self._remaining_workers
+                if remaining:
+                    self._shutdown_phase = _ShutdownPhase.WAITING_FOR_WORKERS
+            if not remaining:
+                self._finalize_run_resources()
+            else:
+                log.error("RuntimeExecutor 仍有 %s 个资源使用者，延后关闭", remaining)

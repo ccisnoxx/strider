@@ -1,6 +1,7 @@
 """Redis 任务源。领取、续租与结算在同槽脚本中完成。"""
 
 import json
+import math
 import uuid
 import warnings
 from collections.abc import Iterable, Mapping
@@ -32,21 +33,42 @@ local score = tonumber(ARGV[1]) or 0
 local retain_seed = tonumber(ARGV[2]) or 0
 local entries = cjson.decode(ARGV[3])
 
+-- 先核对整个输入块。Redis 脚本返回错误不会回滚已经完成的命令。
+if not next_batch then
+    for i, item in ipairs(entries) do
+        local tid = item[1]
+        local leased = redis.call('ZSCORE', KEYS[6], tid)
+        local retry = redis.call('ZSCORE', pending_key, tid)
+            and redis.call('HEXISTS', KEYS[9], tid) == 1
+        if leased or retry then
+            if redis.call('HGET', payloads_key, tid) ~= item[2] then return -i end
+            item.skip = true
+        end
+    end
+elseif retain_seed ~= 1 then
+    return redis.error_reply('Task batch is sealed; next-batch staging requires retain_seed')
+end
+
 local added = 0
 for _, item in ipairs(entries) do
-    local tid = item[1]
-    local payload = item[2]
-    if next_batch then
-        if retain_seed ~= 1 then
-            return redis.error_reply('Task batch is sealed; next-batch staging requires retain_seed')
+    if not item.skip then
+        local tid, payload = item[1], item[2]
+        if not next_batch then
+            -- 主动重新添加终态任务时只替换库存，保留原运行的结算回执。
+            local replaced = redis.call('ZREM', KEYS[7], tid) + redis.call('HDEL', KEYS[8], tid)
+            if replaced > 0 then redis.call('HDEL', KEYS[9], tid) end
+            redis.call('HSET', payloads_key, tid, payload)
+            local inserted = redis.call('ZADD', pending_key, score, tid)
+            -- 不保留种子时 done 可先于派发收据淘汰，新准入不能根据 done 是否存在推断身份。
+            if replaced > 0 or (inserted == 1 and retain_seed == 0) then
+                redis.call('HSET', KEYS[10], tid, ARGV[4])
+            end
+            added = added + inserted
         end
-        added = added + tonumber(redis.call('HSET', seed_key, tid, cjson.encode({payload = payload, score = score})))
-    else
-        redis.call('HSET', payloads_key, tid, payload)
-        added = added + tonumber(redis.call('ZADD', pending_key, score, tid))
-    end
-    if not next_batch and retain_seed == 1 then
-        redis.call('HSET', seed_key, tid, cjson.encode({payload = payload, score = score}))
+        if retain_seed == 1 then
+            local n = redis.call('HSET', seed_key, tid, cjson.encode({payload = payload, score = score}))
+            if next_batch then added = added + n end
+        end
     end
 end
 return added
@@ -122,6 +144,7 @@ for i = 1, #popped, 2 do
     table.insert(out, tostring(attempt))
     table.insert(out, tostring(now))
     table.insert(out, tostring(expires_at))
+    table.insert(out, redis.call('HGET', KEYS[7], tid) or '')
 end
 return out
 """
@@ -250,6 +273,7 @@ local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
 redis.call('ZREM', leased_key, tid)
 redis.call('HDEL', meta_key, tid)
 redis.call('HDEL', attempt_key, tid)
+redis.call('HDEL', KEYS[11], tid)
 redis.call('ZADD', done_key, now, tid)
 settle(KEYS[10], meta, tid, 'ok')
 
@@ -332,6 +356,13 @@ elseif claim_token ~= '' and meta and meta.claim_token ~= claim_token then
     return 0
 end
 
+if ARGV[11] and ARGV[11] ~= '' then
+    local raw = redis.call('HGET', KEYS[9], ARGV[11])
+    if not raw then return 0 end
+    local disp = cjson.decode(raw)
+    if disp.task_id ~= tid or disp.claim_token ~= claim_token or
+        (disp.status ~= 'STAGED' and disp.status ~= 'PUBLISHING') then return 0 end
+end
 local t = redis.call('TIME')
 local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
 local score = (meta and tonumber(meta.score)) or 0
@@ -432,29 +463,29 @@ local seed_key = KEYS[8]
 local epoch_key = KEYS[9] or ''
 
 local requested_epoch = tonumber(ARGV[1])
-if epoch_key ~= '' then
-    local cur_epoch = tonumber(redis.call('GET', epoch_key)) or 0
-    local target_epoch = (requested_epoch and requested_epoch >= 0) and requested_epoch or (cur_epoch + 1)
-    if target_epoch < cur_epoch then
-        return -1
-    end
-    redis.call('SET', epoch_key, tostring(target_epoch))
-end
+local cur_epoch = tonumber(redis.call('GET', epoch_key)) or 0
+local target_epoch = requested_epoch >= 0 and requested_epoch or (cur_epoch + 1)
+if target_epoch <= cur_epoch then return 0 end
 
-redis.call('DEL', pending_key, payloads_key, leased_key, meta_key, done_key, dead_key, attempt_key)
-
+-- 在切换代次和清空旧库存前完成所有可能失败的种子解码。
 local seeds = redis.call('HGETALL', seed_key)
-local restored = 0
-for i = 1, #seeds, 2 do
-    local tid = seeds[i]
-    local seed_obj = cjson.decode(seeds[i + 1])
-    local payload = seed_obj.payload or ''
-    local score = tonumber(seed_obj.score) or 0
-    redis.call('HSET', payloads_key, tid, payload)
-    redis.call('ZADD', pending_key, score, tid)
-    restored = restored + 1
+for i = 2, #seeds, 2 do
+    local seed = cjson.decode(seeds[i])
+    local score = tonumber(seed.score or 0)
+    if type(seed.payload) ~= 'string' or not score or score ~= score or math.abs(score) == math.huge then
+        return redis.error_reply('Invalid batch seed')
+    end
+    seed.score = score
+    seeds[i] = seed
 end
-return restored
+redis.call('DEL', pending_key, payloads_key, leased_key, meta_key, done_key, dead_key, attempt_key, KEYS[10])
+for i = 1, #seeds, 2 do
+    local tid, seed = seeds[i], seeds[i + 1]
+    redis.call('HSET', payloads_key, tid, seed.payload)
+    redis.call('ZADD', pending_key, seed.score, tid)
+end
+redis.call('SET', epoch_key, tostring(target_epoch))
+return #seeds / 2
 """
 
 
@@ -500,6 +531,7 @@ class RedisTaskSource(TaskSource):
         self._dead_key = f"{slot_prefix}:{self._task_key}:dead"
         self._attempt_key = f"{slot_prefix}:{self._task_key}:attempt"
         self._seed_key = f"{slot_prefix}:{self._task_key}:seed"
+        self._admissions_key = f"{slot_prefix}:{self._task_key}:admissions"
         self._epoch_key = f"{slot_prefix}:{self._task_key}:batch_epoch"
         self._sealed_key = f"{slot_prefix}:{self._task_key}:sealed_epoch"
         # Only final, token-fenced transitions contribute. Retries and explicit
@@ -550,42 +582,40 @@ class RedisTaskSource(TaskSource):
         raw = self._redis.get(self._epoch_key)
         return int(raw) if raw is not None else 0
 
+    def _claim_attempt(self, task_id: str, lease_token: str) -> int:
+        raw = self._redis.hget(self._meta_key, task_id)
+        if not raw:
+            return 0
+        meta = json.loads(raw)
+        return int(meta["attempt"]) if meta["claim_token"] == lease_token else 0
+
     def get_task_lease_state(
         self, task_id: str
     ) -> Optional[Tuple[int, str, Optional[int]]]:
-        tid = str(task_id)
-        pipe = self._redis.pipeline(transaction=False)
-        pipe.zscore(self._leased_key, tid)
-        pipe.hget(self._meta_key, tid)
-        pipe.get(self._epoch_key)
-        pipe.zscore(self._zset_key, tid)
-        pipe.hexists(self._dead_key, tid)
-        pipe.zscore(self._done_key, tid)
-        leased_score, meta_raw, epoch_raw, todo_score, is_dead, done_score = (
-            pipe.execute()
+        # 结算依据必须来自同一时刻，不能把接管前的租约和接管后的令牌拼接起来。
+        state, token, epoch = self._redis.eval(
+            """
+            local tid = ARGV[1]
+            local epoch = redis.call('GET', KEYS[3]) or '0'
+            if redis.call('ZSCORE', KEYS[1], tid) then
+                local raw = redis.call('HGET', KEYS[2], tid)
+                local meta = raw and cjson.decode(raw)
+                if not meta or type(meta.claim_token) ~= 'string' or meta.claim_token == '' then
+                    return redis.error_reply('Missing task claim token')
+                end
+                return {2, meta.claim_token, epoch}
+            end
+            if redis.call('HEXISTS', KEYS[5], tid) == 1 then return {-1, '', epoch} end
+            if redis.call('ZSCORE', KEYS[6], tid) then return {1, '', epoch} end
+            if redis.call('ZSCORE', KEYS[4], tid) then return {0, '', epoch} end
+            return {false, '', epoch}
+            """,
+            6, self._leased_key, self._meta_key, self._epoch_key, self._zset_key,
+            self._dead_key, self._done_key, str(task_id),
         )
-        cur_epoch = int(epoch_raw) if epoch_raw is not None else 0
-        if leased_score is not None:
-            tok = ""
-            if meta_raw:
-                try:
-                    raw_s = (
-                        meta_raw.decode("utf-8")
-                        if isinstance(meta_raw, bytes)
-                        else str(meta_raw)
-                    )
-                    meta = json.loads(raw_s)
-                    tok = str(meta.get("claim_token") or "")
-                except Exception:
-                    tok = ""
-            return 2, tok, cur_epoch
-        if is_dead:
-            return -1, "", cur_epoch
-        if done_score is not None:
-            return 1, "", cur_epoch
-        if todo_score is not None:
-            return 0, "", cur_epoch
-        return None
+        if state is None:
+            return None
+        return int(state), token.decode() if isinstance(token, bytes) else token, int(epoch)
 
     def add_tasks(self, tasks: Iterable[Mapping[str, Any]], *, score: float = 0.0) -> int:
         entries: List[Tuple[str, str]] = []
@@ -603,20 +633,26 @@ class RedisTaskSource(TaskSource):
             return 0
 
         score_val = float(score)
+        if not math.isfinite(score_val):
+            raise ValueError("Task score must be finite")
         added = 0
         chunk_size = 500
         for start in range(0, len(entries), chunk_size):
             batch = [[tid, payload] for tid, payload in entries[start : start + chunk_size]]
             res = self._script_add(
                 keys=[self._zset_key, self._payloads_key, self._seed_key,
-                      self._sealed_key, self._epoch_key],
+                      self._sealed_key, self._epoch_key, self._leased_key, self._done_key,
+                      self._dead_key, self._attempt_key, self._admissions_key],
                 args=[
                     score_val,
                     1 if self._retain_seed else 0,
-                    json.dumps(batch, separators=(",", ":")),
+                    json.dumps(batch, separators=(",", ":")), uuid.uuid4().hex,
                 ],
             )
-            added += int(res or 0)
+            if int(res) < 0:
+                tid = batch[-int(res) - 1][0]
+                raise ValueError(f"任务 {tid!r} 已领取或等待重试，不能替换输入")
+            added += int(res)
         return added
 
     def claim_tasks(
@@ -647,11 +683,12 @@ class RedisTaskSource(TaskSource):
                 self._meta_key,
                 self._attempt_key,
                 self._epoch_key,
+                self._admissions_key,
             ],
             args=[cap, token_prefix, eff_owner, eff_lease, expected_epoch_arg],
         )
         records: List[TaskRecord] = []
-        for idx in range(0, len(raw), 6):
+        for idx in range(0, len(raw), 7):
             tid = raw[idx].decode("utf-8") if isinstance(raw[idx], bytes) else str(raw[idx])
             payload = (
                 raw[idx + 1].decode("utf-8")
@@ -686,6 +723,9 @@ class RedisTaskSource(TaskSource):
             data.setdefault("id", tid)
             pname = data.get("parser_name")
             stable_key = redis_task_key(payload, stable=True)
+            admission = raw[idx + 6]
+            if admission:
+                stable_key += ":" + (admission.decode() if isinstance(admission, bytes) else admission)
             records.append(
                 TaskRecord(
                     task_id=tid,
@@ -753,6 +793,7 @@ class RedisTaskSource(TaskSource):
                 self._attempt_key,
                 self._epoch_key,
                 self._results_key,
+                self._admissions_key,
             ],
             args=[
                 str(task_id),
@@ -777,6 +818,7 @@ class RedisTaskSource(TaskSource):
         batch_epoch: Optional[int] = None,
         _advance: Optional[_RoundAdvance] = None,
         _return_claim: bool = False,
+        _return_dispatch: Optional[Tuple[RedisTaskDispatchStore, str]] = None,
     ) -> bool:
         if not lease_token:
             if not allow_unguarded:
@@ -789,11 +831,15 @@ class RedisTaskSource(TaskSource):
             )
         cleaned_err = redact_text(error, max_len=MAX_ERROR_MESSAGE_LENGTH) if error else ""
         expected_epoch_arg = int(batch_epoch) if batch_epoch is not None else -1
-        round_keys, round_args = [], []
-        if _advance:
+        extra_keys, round_args = [], []
+        return_id = ""
+        if _return_dispatch is not None:
+            store, return_id = _return_dispatch
+            extra_keys = [store._dispatches_key]
+        elif _advance:
             assert isinstance(_advance.store, RedisTaskDispatchStore)
             key, scope, target = _advance.store.requeue_target(_advance.dispatch)
-            round_keys = [key]
+            extra_keys = [key]
             round_args = [scope, target]
         res = self._script_nack(
             keys=[
@@ -805,7 +851,7 @@ class RedisTaskSource(TaskSource):
                 self._attempt_key,
                 self._epoch_key,
                 self._results_key,
-                *round_keys,
+                *extra_keys,
             ],
             args=[
                 str(task_id),
@@ -816,7 +862,7 @@ class RedisTaskSource(TaskSource):
                 1 if allow_unguarded else 0,
                 expected_epoch_arg,
                 *(round_args or ["", 0]),
-                int(_return_claim),
+                int(_return_claim), return_id,
             ],
         )
         return int(res or 0) in (1, 2)
@@ -859,49 +905,39 @@ class RedisTaskSource(TaskSource):
                 self._attempt_key,
                 self._seed_key,
                 self._epoch_key,
+                self._admissions_key,
             ],
             args=[req_epoch],
         )
-        val = int(res or 0)
-        return 0 if val < 0 else val
+        return int(res)
 
     def seal_batch(self, batch_epoch: int) -> Dict[str, int]:
-        # One Lua operation orders new task admission against the final inventory.
-        vals = self._redis.eval(
-            """
-            if redis.call('GET', KEYS[1]) ~= ARGV[1] then return {0, 0, 0, 0, 0} end
-            local todo = redis.call('ZCARD', KEYS[3])
-            local doing = redis.call('ZCARD', KEYS[4])
-            local total = redis.call('HLEN', KEYS[7])
-            if todo == 0 and doing == 0 then
-                redis.call('SET', KEYS[2], ARGV[1])
-            end
-            return {todo, doing, redis.call('ZCARD', KEYS[5]), redis.call('HLEN', KEYS[6]), total}
-            """,
-            7, self._epoch_key, self._sealed_key, self._zset_key, self._leased_key,
-            self._done_key, self._dead_key, self._payloads_key, batch_epoch,
-        )
-        return self._counts_from_values(vals)
+        return self._batch_counts(batch_epoch, seal=True)
 
     def task_counts(self, *, batch_epoch: Optional[int] = None) -> Dict[str, int]:
-        if batch_epoch is not None and self.current_batch_epoch() != int(batch_epoch):
-            return {
-                "total": 0,
-                "done": 0,
-                "succeeded": 0,
-                "failed": 0,
-                "doing": 0,
-                "todo": 0,
-            }
-        pipe = self._redis.pipeline(transaction=False)
-        pipe.zcard(self._zset_key)
-        pipe.zcard(self._leased_key)
-        pipe.zcard(self._done_key)
-        pipe.hlen(self._dead_key)
-        if self._retain_seed:
-            # Sealed batches may already have seeds waiting for the next epoch.
-            pipe.hlen(self._payloads_key)
-        return self._counts_from_values(pipe.execute())
+        return self._batch_counts(batch_epoch, seal=False)
+
+    def _batch_counts(self, batch_epoch: Optional[int], *, seal: bool) -> Dict[str, int]:
+        # 核对代次、读取库存和可选封批共用一个原子快照。
+        vals = self._redis.eval(
+            """
+            local epoch = redis.call('GET', KEYS[1]) or '0'
+            if ARGV[1] ~= '' and epoch ~= ARGV[1] then return {0, 0, 0, 0, 0} end
+            local todo = redis.call('ZCARD', KEYS[3])
+            local doing = redis.call('ZCARD', KEYS[4])
+            local done = redis.call('ZCARD', KEYS[5])
+            local dead = redis.call('HLEN', KEYS[6])
+            local total = redis.call('HLEN', KEYS[7])
+            if ARGV[2] == '1' and todo == 0 and doing == 0 then
+                redis.call('SET', KEYS[2], epoch)
+            end
+            return {todo, doing, done, dead, total}
+            """,
+            7, self._epoch_key, self._sealed_key, self._zset_key, self._leased_key,
+            self._done_key, self._dead_key, self._payloads_key,
+            "" if batch_epoch is None else int(batch_epoch), int(seal),
+        )
+        return self._counts_from_values(vals)
 
     def has_run_receipts(self, owner_id: str, task_ids: Set[str]) -> bool:
         fields = [f"task:{owner_id}\0{tid}" for tid in task_ids]

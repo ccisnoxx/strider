@@ -517,7 +517,8 @@ def test_exhaustion_during_concurrent_membership_check(queue_redis, monkeypatch)
         report = a._report
 
         def interleave(*args, **kwargs):
-            if kwargs.get("check_member"):
+            # 只挂起保活线程的首次查权，耗尽线程也会独立查权。
+            if kwargs.get("check_member") and not paused.is_set():
                 paused.set()
                 assert resume.wait(5)
             return report(*args, **kwargs)

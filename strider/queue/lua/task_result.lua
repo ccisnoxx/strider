@@ -15,17 +15,8 @@ local mode = ARGV[1]
 local request_id = ARGV[2]
 local supplied_token = ARGV[3] or ""
 
-local lease_obj
-if supplied_token ~= "" or mode == "read" or mode == "selection" then
-    local lease_raw = redis.call("HGET", lease_key, request_id)
-    if not lease_raw then
-        return { "stale", "" }
-    end
-    lease_obj = cjson.decode(lease_raw)
-    if lease_obj.lease_token ~= supplied_token then
-        return { "stale", "" }
-    end
-end
+local lease_obj = worker_lease(lease_key, request_id, supplied_token, (mode == 'save' or mode == 'reset') and 'optional')
+if lease_obj == false then return { "stale", "" } end
 
 if mode == "read" or mode == "selection" then
     -- 一次取齐同代证据。分开读取结果和进度可能跨过 TTL。

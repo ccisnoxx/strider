@@ -1,43 +1,27 @@
--- 与 F04 的组头和投种头同槽。集合只保存已有运行结果引用，来源沿用 run_results。
-local function ack_server()
-    return string.match(redis.call('INFO', 'server'), 'run_id:([%w]+)')
-end
-
-local function ack_header(group, header, refs, seeds)
-    local generation, dataset, identity, state, arrivals = unpack(redis.call('HMGET', group,
-        'generation', 'dataset', 'identity', 'state', 'arrivals'))
-    local gen, ds, frozen, runtime, size, total, source, count, tail, digest, seal = unpack(
-        redis.call('HMGET', header, 'generation', 'dataset', 'identity', 'runtime', 'size', 'total',
-                   'source', 'count', 'tail', 'digest', 'seal'))
-    local n = tonumber(count)
-    local roots = tonumber(redis.call('HGET', header, 'roots'))
-    if not generation or generation ~= gen or not dataset or dataset ~= ds or not identity or identity ~= frozen
-        or not runtime or not source or not tail or not digest or not seal or not total
-        or not tonumber(size) or tonumber(size) < 2 or size ~= arrivals or not roots
-        or redis.call('HLEN', group) ~= 6 + 3 * tonumber(size)
-        or (state ~= 'open' and state ~= 'seeded') or not n
-        or redis.call('HGET', seeds, 'generation') ~= gen or redis.call('HGET', seeds, 'dataset') ~= ds
-        or redis.call('HEXISTS', header, 'pending') == 1 or redis.call('SCARD', refs) ~= n
-        or redis.call('PTTL', group) ~= -1 or redis.call('PTTL', header) ~= -1
-        or redis.call('PTTL', seeds) ~= -1 or (n > 0 and redis.call('PTTL', refs) ~= -1) then return nil end
-    return {generation=gen, dataset=ds, identity=frozen, runtime=runtime, size=tonumber(size),
-            total=total, source=source, count=n, roots=roots, tail=tail, digest=digest, seal=seal, state=state}
-end
-
 -- 未绑定的普通队列不能替协作成员领取或确认。异库每次查权，只兑现本次未过期授权。
+-- 顺序由 RedisLeaseQueue._membership_keys 定义。租约操作共用后缀，封存从首键开始。
+local membership_width = 9
 local function ack_member(first, grant, now)
     local group, header, refs, seeds = KEYS[first], KEYS[first+1], KEYS[first+2], KEYS[first+3]
     if not grant or grant == '' then
-        if redis.call('EXISTS', group, header, refs) ~= 0 then return false end
+        if redis.call('EXISTS', group, header, refs, seeds, KEYS[first+5]) ~= 0 then return false end
         return nil
     end
     local proof = cjson.decode(grant)
+    if proof.deadline <= now then return false end
+    if proof.owner then
+        if redis.call('EXISTS', group, header, refs) ~= 0
+            or not recovery_authorized(seeds, KEYS[first+5], KEYS[first+4],
+                KEYS[first+6], KEYS[first+7], KEYS[first+8], proof.owner, now, proof) then return false end
+        return nil, proof.owner
+    end
     local h = ack_header(group, header, refs, seeds)
-    if not h or h.source ~= ack_server() or proof.deadline <= now
+    if not h or h.source ~= redis_primary()
         or h.identity ~= proof.identity or h.generation ~= proof.generation or h.dataset ~= proof.dataset
+        or (h.state == 'open' and (tonumber(redis.call('HGET', group, 'until:' .. proof.index)) or 0) <= now)
         or redis.call('HGET', group, 'member:' .. proof.index) ~= proof.slot then return false end
     local key, member = unpack(cjson.decode(proof.slot))
-    if key ~= '' and (KEYS[first+4] ~= key or not active_cooperation_member(key, member, proof, now)) then
+    if key ~= '' and (KEYS[first+4] ~= key or not active_cooperation_member(key, KEYS[first+6], KEYS[first+7], member, proof, now)) then
         return false
     end
     h.index = proof.index
