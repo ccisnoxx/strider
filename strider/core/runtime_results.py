@@ -267,16 +267,15 @@ def compute_run_result(
         source_failed=source_failed,
     )
 
-    if execution_status in ("failed", "stopped"):
-        resolved_status = execution_status
-    elif delivery_status == "complete":
-        resolved_status = "succeeded"
-    elif (
-        delivery_status == "partial_failure"
-        and not missing_evidence
-        and bool(context.config.allow_partial_success)
-    ):
-        resolved_status = "partial_success"
-    else:
-        resolved_status = delivery_status
-    return res, resolved_status
+    return res, resolve_run_status(res, allow_partial_success=context.config.allow_partial_success)
+
+
+def resolve_run_status(result: RunResult, *, allow_partial_success: bool) -> str:
+    """由同一份执行及交付结果推导公开状态，包含关闭阶段的结果修正。"""
+    if result.execution_status in ("failed", "stopped"):
+        return result.execution_status
+    if result.delivery_status == "complete":
+        return "succeeded"
+    if result.delivery_status == "partial_failure" and not result.missing_evidence and allow_partial_success:
+        return "partial_success"
+    return result.delivery_status

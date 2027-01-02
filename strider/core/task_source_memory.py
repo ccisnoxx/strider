@@ -13,7 +13,7 @@ from strider.core.schema_limits import (
     MAX_TASK_ID_LENGTH,
     validate_bounded_identifier,
 )
-from strider.core.task_dispatch import InMemoryTaskDispatchStore, TaskDispatchRecord
+from strider.core.task_dispatch import InMemoryTaskDispatchStore, TaskDispatchRecord, TaskDispatchStatus
 from strider.core.task_identity import make_bounded_stable_key
 from strider.core.task_source import TaskRecord, TaskSource, _RoundAdvance
 from strider.utils.redact import redact_text
@@ -69,13 +69,26 @@ class InMemoryTaskSource(TaskSource):
         validate_bounded_identifier(tid, "task_id", MAX_TASK_ID_LENGTH)
         payload.setdefault("id", tid)
         pname = parser_name or payload.get("parser_name")
+        pname = str(pname) if pname else None
         with self._lock:
-            if tid not in self._tasks:
+            previous = self._tasks.get(tid)
+            if previous is None:
                 self._order.append(tid)
+            elif previous["state"] == 2 or (previous["state"] == 0 and previous["claimed_at"] is not None):
+                # 已领取或等待重试的输入仍属于原任务。重复投递不能替换令牌或清空预算。
+                if previous["data"] != payload or previous["parser_name"] != pname:
+                    raise ValueError(f"任务 {tid!r} 已领取或等待重试，不能替换输入")
+                return tid
+            stable_key = make_bounded_stable_key("mem", tid)
+            if previous is not None:
+                # 终态后显式再投是一次新输入，不能复用之前的种子收据或请求树。
+                stable_key = (previous["stable_key"] if previous["state"] == 0
+                              else make_bounded_stable_key("mem-new", tid, uuid.uuid4().hex))
             self._tasks[tid] = {
                 "task_id": tid,
+                "stable_key": stable_key,
                 "data": payload,
-                "parser_name": str(pname) if pname else None,
+                "parser_name": pname,
                 "state": 0,
                 "lease_token": "",
                 "claim_owner": "",
@@ -134,10 +147,10 @@ class InMemoryTaskSource(TaskSource):
         eff_owner = validate_bounded_identifier(
             owner_id or self._owner_id, "claim_owner", MAX_CLAIM_OWNER_LENGTH
         )
-        now = float(self._clock())
-        expires_at = now + eff_lease
         claimed: List[TaskRecord] = []
         with self._lock:
+            now = float(self._clock())
+            expires_at = now + eff_lease
             for tid in self._order:
                 if len(claimed) >= cap:
                     break
@@ -163,7 +176,7 @@ class InMemoryTaskSource(TaskSource):
                         parser_name=entry["parser_name"],
                         lease_token=token,
                         attempt=entry["attempt"],
-                        stable_key=make_bounded_stable_key("mem", tid),
+                        stable_key=entry["stable_key"],
                         claim_owner=eff_owner,
                         claimed_at=now,
                         lease_expires_at=expires_at,
@@ -172,6 +185,11 @@ class InMemoryTaskSource(TaskSource):
                     )
                 )
         return claimed
+
+    def _claim_attempt(self, task_id: str, lease_token: str) -> int:
+        with self._lock:
+            entry = self._tasks.get(task_id)
+            return entry["attempt"] if entry and entry["lease_token"] == lease_token else 0
 
     def _has_live_claim(self, task_id: str, token: str, epoch: Optional[int]) -> bool:
         with self._lock:
@@ -264,6 +282,7 @@ class InMemoryTaskSource(TaskSource):
         batch_epoch: Optional[int] = None,
         _advance: Optional[_RoundAdvance] = None,
         _return_claim: bool = False,
+        _return_dispatch: Optional[Tuple[InMemoryTaskDispatchStore, str]] = None,
     ) -> bool:
         tid = str(task_id)
         if not lease_token:
@@ -286,6 +305,13 @@ class InMemoryTaskSource(TaskSource):
                     return False
             elif lease_token and entry["lease_token"] != lease_token:
                 return False
+            if _return_dispatch is not None:
+                store, dispatch_id = _return_dispatch
+                # 与 mark_published 使用相同的源锁 → 派发锁顺序。
+                dispatch = store.get_dispatch(dispatch_id)
+                if (not dispatch or dispatch.claim_token != lease_token or dispatch.task_id != tid
+                        or dispatch.status not in (TaskDispatchStatus.STAGED, TaskDispatchStatus.PUBLISHING)):
+                    return False
             if _return_claim:
                 entry["attempt"] = max(0, entry["attempt"] - 1)
             if _advance and not permanent and entry["attempt"] <= self._max_retries:
@@ -304,11 +330,11 @@ class InMemoryTaskSource(TaskSource):
         cap = max(0, int(limit))
         if cap == 0:
             return 0, 0
-        now = float(self._clock())
         requeued = 0
         dead = 0
         owned_dead = 0
         with self._lock:
+            now = float(self._clock())
             for tid in self._order:
                 if requeued + dead >= cap:
                     break
@@ -340,7 +366,7 @@ class InMemoryTaskSource(TaskSource):
                 if batch_epoch is not None
                 else (self._current_batch_epoch + 1)
             )
-            if target_epoch < self._current_batch_epoch:
+            if target_epoch <= self._current_batch_epoch:
                 return 0
             self._current_batch_epoch = target_epoch
             for entry in self._tasks.values():

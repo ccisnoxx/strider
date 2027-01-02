@@ -128,6 +128,10 @@ class TaskSource(ABC):
         """Return the current batch epoch stored on this task source (0 if unbatched)."""
         return 0
 
+    def _claim_attempt(self, task_id: str, lease_token: str) -> int:
+        """恢复发布失败时读取原领取次数。没有持久化次数的旧源沿用进程内预算。"""
+        return 1
+
     def get_task_lease_state(
         self, task_id: str
     ) -> Optional[Tuple[int, str, Optional[int]]]:

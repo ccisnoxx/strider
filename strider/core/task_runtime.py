@@ -206,7 +206,6 @@ class TaskBatchRunner(_TaskLeases, _TaskPublisher, _TaskSettlement, _TaskRecover
         self._custom_clock = clock
         self._clock: Callable[[], float] = clock if clock is not None else time.time
         self._stop_event = threading.Event()
-        self._bg_stop_event = threading.Event()
 
         if dispatch_store is not None:
             self.dispatch_store: TaskDispatchStore = dispatch_store
@@ -284,61 +283,66 @@ class TaskBatchRunner(_TaskLeases, _TaskPublisher, _TaskSettlement, _TaskRecover
             keep_alive=True,
             allow_non_durable_callbacks=self._allow_non_durable_callbacks,
         )
-        self.context = RuntimeContext(
-            exec_cfg,
-            queue=queue,
-            queue_factory=queue_factory,
-            parser_registry=parser_registry,
-            pipelines=pipelines,
-            pipeline_factory=pipeline_factory,
-            pipeline_routes=pipeline_routes,
-            downloader_factory=downloader_factory,
-            render_downloader_factory=render_downloader_factory,
-            receipt_store=receipt_store,
-            item_dedup=item_dedup,
-            run_id=run_id,
-            field_encryptor=field_encryptor,
-            hook_event_sink=hook_event_sink,
-            event_outbox=event_outbox,
-            event_handlers=event_handlers,
-            event_handler_registry=event_handler_registry,
-            on_child_enqueuing=self._on_child_enqueuing,
-            on_child_enqueue_aborted=self._on_child_enqueue_aborted,
-            on_child_enqueued=self._on_child_enqueued,
-            on_task_finished=self._on_request_finished,
-            resolve_task_context=self._resolve_task_context,
-            on_task_state_intent=self._stage_task_intent,
-            on_task_state_event_committed=self._on_task_state_event_committed,
-            on_task_state_event_rollback=self._on_task_state_event_rollback,
-        )
-        self.context.uses_task_source = True
-        self.context.task_child_binding = getattr(self.dispatch_store, "child_binding", None)
-        self.context.confirm_deferred_child = getattr(self.dispatch_store, "confirm_deferred_child", None)
-        if TASK_STATE_EVENT_HANDLER not in self.context.event_handlers:
-            self.context.register_event_handler(
-                TASK_STATE_EVENT_HANDLER, self._handle_task_state_event
+        try:
+            self.context = RuntimeContext(
+                exec_cfg,
+                queue=queue,
+                queue_factory=queue_factory,
+                parser_registry=parser_registry,
+                pipelines=pipelines,
+                pipeline_factory=pipeline_factory,
+                pipeline_routes=pipeline_routes,
+                downloader_factory=downloader_factory,
+                render_downloader_factory=render_downloader_factory,
+                receipt_store=receipt_store,
+                item_dedup=item_dedup,
+                run_id=run_id,
+                field_encryptor=field_encryptor,
+                hook_event_sink=hook_event_sink,
+                event_outbox=event_outbox,
+                event_handlers=event_handlers,
+                event_handler_registry=event_handler_registry,
+                on_child_enqueuing=self._on_child_enqueuing,
+                on_child_enqueue_aborted=self._on_child_enqueue_aborted,
+                on_child_enqueued=self._on_child_enqueued,
+                on_task_finished=self._on_request_finished,
+                resolve_task_context=self._resolve_task_context,
+                on_task_state_intent=self._stage_task_intent,
+                on_task_state_event_committed=self._on_task_state_event_committed,
+                on_task_state_event_rollback=self._on_task_state_event_rollback,
             )
-        self._owner_id = validate_bounded_identifier(
-            f"{self.context.run_id}:runner", "claim_owner", MAX_CLAIM_OWNER_LENGTH
-        )
-        self._supports_intent = _supports_kwarg(
-            self.dispatch_store.mark_explicit_updated, "state_intent"
-        )
-        self._legacy_intents_checked = False
-        self._legacy_result_ids: Set[str] = set()
-        self._atomic_requeue = self._can_advance_during_nack()
-        self.executor = RuntimeExecutor(self.context, close_seed_parsers=self._close_seed_parsers)
-        self._user_stop_requested = False
-        self._early_result: Optional[RunResult] = None
+            self.context.uses_task_source = True
+            self.context.task_child_binding = getattr(self.dispatch_store, "child_binding", None)
+            self.context.confirm_deferred_child = getattr(self.dispatch_store, "confirm_deferred_child", None)
+            if TASK_STATE_EVENT_HANDLER not in self.context.event_handlers:
+                self.context.register_event_handler(
+                    TASK_STATE_EVENT_HANDLER, self._handle_task_state_event
+                )
+            self._owner_id = validate_bounded_identifier(
+                f"{self.context.run_id}:runner", "claim_owner", MAX_CLAIM_OWNER_LENGTH
+            )
+            self._supports_intent = _supports_kwarg(
+                self.dispatch_store.mark_explicit_updated, "state_intent"
+            )
+            self._legacy_intents_checked = False
+            self._legacy_result_ids: Set[str] = set()
+            self._atomic_requeue = self._can_advance_during_nack()
+            self.executor = RuntimeExecutor(self.context, close_seed_parsers=self._close_seed_parsers)
+        except BaseException:
+            if hasattr(self, "context"):
+                self.context._close_after_sinks(finalized=self._close_owned_dispatch_store)
+            else:
+                self._close_owned_dispatch_store()
+            raise
+        self._bg_stop_event = self.executor._maintenance_stop
+        self.executor.add_finalized_callback(self._close_owned_dispatch_store)
         self.completed_batches: List[BatchInfo] = []
         self.batches_run = 0
         self.tasks_claimed = 0
 
     @property
     def result(self) -> Optional[RunResult]:
-        if self.executor.result is not None:
-            return self.executor.result
-        return self._early_result
+        return self.executor.result
 
 
     @property
@@ -523,9 +527,11 @@ class TaskBatchRunner(_TaskLeases, _TaskPublisher, _TaskSettlement, _TaskRecover
             if batch is not None and int(batch.batch_epoch) > 0
             else None
         )
-        self._active_batch_id = batch_id
-        self._active_batch_epoch = batch_epoch
         with self._track_lock:
+            if (batch_id, batch_epoch) != (self._active_batch_id, self._active_batch_epoch):
+                self._dispatch_failures.clear()
+            self._active_batch_epoch = batch_epoch
+            self._active_batch_id = batch_id
             self._explicitly_updated_tasks.clear()
             self._explicitly_batch_updated_tasks.clear()
             self._explicit_staging_refs.clear()
@@ -569,6 +575,8 @@ class TaskBatchRunner(_TaskLeases, _TaskPublisher, _TaskSettlement, _TaskRecover
                         claimed_ids.update(rec.task_id for rec in claimed)
                     self._publish_claimed_batch(claimed, batch_id=batch_id, batch_epoch=batch_epoch)
 
+            if self._stop_event.is_set():
+                break
             if batch is not None and self.batch_coordinator is not None:
                 tc = self.task_source.task_counts(
                     **self._ts_kwargs_with_epoch("task_counts", batch_epoch)
@@ -580,64 +588,47 @@ class TaskBatchRunner(_TaskLeases, _TaskPublisher, _TaskSettlement, _TaskRecover
                     fail_count=tc.get("failed", 0),
                 )
 
-            if attempted_claim and not claimed:
-                has_deferred = self.context.has_pending_deferred_children(
-                    include_outbox=True, fail_closed=True
-                )
-                if has_deferred:
-                    self.context.wake_event_outbox()
-                stats_after = self.context.queue.stats()
-                if (
-                    stats_after.active == 0
-                    and not has_deferred
-                    and self._workers_all_idle()
-                ):
-                    self._reconcile_orphaned_tracked_requests()
-                    if self.context.missing_source_settlement:
-                        self._stop_event.set()
+            if attempted_claim and not claimed and self._cycle_drained(batch_epoch):
+                if batch is not None:
+                    if self._finish_batch(batch, batch_epoch):
                         break
-                    # A recovery pass is bounded; other pages may still hold
-                    # staged inputs even when the physical shards look empty.
-                    if self.context.has_unfinished_publications():
-                        self._stop_event.wait(self._check_task_interval)
-                        continue
-                try:
-                    active_dispatches = self.dispatch_store.count_active_dispatches(
-                        self.context.run_id, batch_epoch=batch_epoch
-                    )
-                except TypeError:
-                    active_dispatches = self.dispatch_store.count_active_dispatches(
-                        self.context.run_id
-                    )
-                if (
-                    stats_after.active == 0
-                    and not has_deferred
-                    and not self.context.has_pending_deferred_children(
-                        include_outbox=True, fail_closed=True
-                    )
-                    and active_dispatches == 0
-                    and self._workers_all_idle()
-                ):
-                    tc_check = self.task_source.task_counts(
-                        **self._ts_kwargs_with_epoch("task_counts", batch_epoch)
-                    )
-                    if int(tc_check.get("doing", 0)) > 0:
-                        self._reap_source()
-                        tc_check = self.task_source.task_counts(
-                            **self._ts_kwargs_with_epoch("task_counts", batch_epoch)
-                        )
-                    if (
-                        int(tc_check.get("todo", 0)) == 0
-                        and int(tc_check.get("doing", 0)) == 0
-                    ):
-                        if batch is not None:
-                            if self._finish_batch(batch, batch_epoch):
-                                break
-                        elif not self.config.keep_alive:
-                            self._collect_run_results(claimed_ids)
-                            break
+                elif not self.config.keep_alive:
+                    self._collect_run_results(claimed_ids)
+                    break
 
             self._stop_event.wait(self._check_task_interval)
+
+    def _queue_idle(self) -> bool:
+        if self.context.has_pending_deferred_children(include_outbox=True, fail_closed=True):
+            self.context.wake_event_outbox()
+            return False
+        return self.context.queue.stats().active == 0 and self._workers_all_idle()
+
+    def _cycle_drained(self, batch_epoch: Optional[int]) -> bool:
+        if not self._queue_idle():
+            return False
+        try:
+            self._reconcile_orphaned_tracked_requests()
+        except QueueConnectionError as exc:
+            log.warning("Queue recovery will retry: %s", redact_exception(exc))
+            return False
+        if self.context.missing_source_settlement:
+            self._stop_event.set()
+            return False
+        # 恢复可能重新发布任务，也可能只处理了一页，不能沿用恢复前的空队列快照。
+        if self._stop_event.is_set() or self.context.has_unfinished_publications() or not self._queue_idle():
+            return False
+        count = self.dispatch_store.count_active_dispatches
+        options = {"batch_epoch": batch_epoch} if _supports_kwarg(count, "batch_epoch") else {}
+        if count(self.context.run_id, **options) != 0:
+            return False
+        kwargs = self._ts_kwargs_with_epoch("task_counts", batch_epoch)
+        counts = self.task_source.task_counts(**kwargs)
+        if int(counts.get("doing", 0)) > 0:
+            self._reap_source()
+            counts = self.task_source.task_counts(**kwargs)
+        return (not self._stop_event.is_set() and not int(counts.get("todo", 0))
+                and not int(counts.get("doing", 0)))
 
     def _collect_run_results(self, claimed_ids: Optional[Set[str]]) -> None:
         """An unknown result is not a zero count, even if all requests finished."""
@@ -745,184 +736,126 @@ class TaskBatchRunner(_TaskLeases, _TaskPublisher, _TaskSettlement, _TaskRecover
 
     def _close_owned_dispatch_store(self) -> None:
         if self._owns_dispatch_store:
-            try:
-                self.dispatch_store.close()
-            except Exception:
-                pass
+            self.dispatch_store.close()
+
+    def _run_batches(self, initial_batch: Optional[BatchInfo], initial_reset_done: bool) -> None:
+        batch = initial_batch
+        reset_done = initial_reset_done
+        while not self._stop_event.is_set():
+            if batch is None:
+                batch, reset_done = self._open_batch_atomic()
+            if batch is None:
+                if not self.config.keep_alive:
+                    break
+                next_at = self.batch_coordinator.next_batch_at(
+                    now=self._batch_now_arg()
+                )
+                wait_s = (
+                    min(
+                        self._check_task_interval,
+                        max(0.01, next_at - self._clock()),
+                    )
+                    if next_at is not None
+                    else self._check_task_interval
+                )
+                self._stop_event.wait(wait_s)
+                continue
+
+            self._run_single_cycle(batch, batch_reset_done=reset_done)
+            if self._stop_event.is_set() or self.context.missing_batch_settlement:
+                break
+            batch = None
+            reset_done = False
+            if self._max_batches is not None and self.batches_run >= self._max_batches:
+                break
+            if not self._auto_start_next_batch and not self.config.keep_alive:
+                break
+            next_at = self.batch_coordinator.next_batch_at(
+                now=self._batch_now_arg()
+            )
+            if next_at is not None and not self.config.keep_alive:
+                break
+
+    def _drain_executor(self, handle) -> None:
+        timeout = max(5.0, self.config.grace_period_seconds + 2.0)
+        try:
+            if self.executor._stop_requested or self.executor.error is not None:
+                self.executor.stop()
+            else:
+                self.executor.finish_input()
+            handle.join(timeout=timeout)
+            if handle.is_alive():
+                self.executor.stop()
+                handle.join(timeout=max(2.0, self.config.grace_period_seconds))
+        finally:
+            if handle.is_alive():
+                self.executor.stop()
+            self._bg_stop_event.set()
 
     def run_blocking(self) -> None:
-        initial_batch: Optional[BatchInfo] = None
+        # 在 add_task、批次重置和任何任务领取之前取得本次执行的独占权。
+        self.executor._claim_run()
+        handle = None
+        initial_batch = None
         initial_reset_done = False
         try:
-            # Must precede add_task hooks, batch reset, Outbox delivery and all claims.
+            if self._stop_event.is_set():
+                return
             self._prepare_legacy_intents()
             claimed_ids = self._prepare_run_settlement() if self.batch_coordinator is None else None
             self._bind_parsers_v2_state(None)
-            # Invoke shared-parser add_task hooks before opening the initial batch
-            # (preserves legacy contract where add_task() populates task_source first).
             self._invoke_add_task_hooks(include_shared=True, include_non_shared=False)
-
+            if self._stop_event.is_set():
+                return
             if self.batch_coordinator is not None:
                 initial_batch, initial_reset_done = self._open_batch_atomic()
                 if initial_batch is None and not self.config.keep_alive:
-                    self._early_result = RunResult(
-                        execution_status=(
-                            "stopped" if self._user_stop_requested else "succeeded"
-                        ),
-                        delivery_status=(
-                            "incomplete" if self._user_stop_requested else "complete"
-                        ),
-                    )
-                    self._close_seed_parsers()
-                    self.context._close_after_sinks(finalized=self._close_owned_dispatch_store)
-                    if self.context.sink_shutdown_incomplete or self.context.resource_close_failed:
-                        self._early_result = replace(
-                            self._early_result, delivery_status="incomplete", shutdown_incomplete=True,
-                        )
                     return
                 if initial_batch is not None:
                     self._bind_parsers_v2_state(initial_batch.batch_date)
 
-            # Start run-level parsers (RunParser.start / factory start_callback / shared
-            # start_callback) strictly AFTER batch_date is bound and BEFORE any seed/worker
-            # parser executes so `run_state` and `_v2_batch_date` are both initialized.
+            # 批次日期和运行状态必须先于工厂解析器的 add_task 可见。
+            if self._stop_event.is_set():
+                return
             self.executor.ensure_parsers_started()
+            if self._stop_event.is_set():
+                return
             self._invoke_add_task_hooks(include_shared=False, include_non_shared=True)
-        except BaseException as exc:
-            with self.executor._state_lock:
-                if isinstance(exc, Exception):
-                    if self.executor.error is None:
-                        self.executor.error = exc
-                    self.executor._execution_status = "failed"
-                else:
-                    self.executor._stop_requested = True
-                    self.executor._execution_status = "stopped"
-            try:
-                self._close_seed_parsers()
-            finally:
-                try:
-                    self.executor._finalize_run_resources()
-                finally:
-                    self._close_owned_dispatch_store()
-            raise
+            if self._stop_event.is_set():
+                return
 
-        handle = None
-        runner_failed = False
-        try:
-            handle = self.executor.start_run(seed=False)
-            # Wait briefly until executor workers are up (or failed during start_callback)
-            self.executor.wait_started(timeout=5.0)
-
-            self._task_renewer_thread = threading.Thread(
-                target=self._task_lease_renewer_loop,
-                name=f"{self.config.spider_name}-task-lease-renewer",
-                daemon=True,
-            )
-            self._task_reaper_thread = threading.Thread(
-                target=self._task_source_reaper_loop,
-                name=f"{self.config.spider_name}-task-source-reaper",
-                daemon=True,
-            )
-            self._task_renewer_thread.start()
-            self._task_reaper_thread.start()
-
+            handle = self.executor._start_task_run(self._stop_event)
+            # 启动尚未完成时不能进入恢复和领取。慢启动仍可由 stop 中断。
+            while not self.executor.wait_started(timeout=0.1):
+                if self._stop_event.is_set():
+                    return
             if self.executor.error is not None:
                 raise self.executor.error
-
+            if self._stop_event.is_set() or not handle.is_alive():
+                return
+            self._task_renewer_thread = self.executor._start_auxiliary(
+                self._task_lease_renewer_loop, "task-lease-renewer", maintenance=True,
+            )
+            self._task_reaper_thread = self.executor._start_auxiliary(
+                self._task_source_reaper_loop, "task-source-reaper", maintenance=True,
+            )
             if self.batch_coordinator is None:
                 self._run_single_cycle(None, claimed_ids=claimed_ids)
             else:
-                batch = initial_batch
-                reset_done = initial_reset_done
-                while not self._stop_event.is_set():
-                    if batch is None:
-                        batch, reset_done = self._open_batch_atomic()
-                    if batch is None:
-                        if not self.config.keep_alive:
-                            break
-                        next_at = self.batch_coordinator.next_batch_at(
-                            now=self._batch_now_arg()
-                        )
-                        wait_s = (
-                            min(
-                                self._check_task_interval,
-                                max(0.01, next_at - self._clock()),
-                            )
-                            if next_at is not None
-                            else self._check_task_interval
-                        )
-                        self._stop_event.wait(wait_s)
-                        continue
-
-                    self._run_single_cycle(batch, batch_reset_done=reset_done)
-                    if self.context.missing_batch_settlement:
-                        break
-                    batch = None
-                    reset_done = False
-                    if self._max_batches is not None and self.batches_run >= self._max_batches:
-                        break
-                    if not self._auto_start_next_batch and not self.config.keep_alive:
-                        break
-                    next_at = self.batch_coordinator.next_batch_at(
-                        now=self._batch_now_arg()
-                    )
-                    if next_at is not None and not self.config.keep_alive:
-                        break
+                self._run_batches(initial_batch, initial_reset_done)
         except BaseException as exc:
-            runner_failed = True
-            with self.executor._state_lock:
-                if isinstance(exc, Exception):
-                    if self.executor.error is None:
-                        self.executor.error = exc
-                    if handle is None:
-                        self.executor._execution_status = "failed"
-                else:
-                    self.executor._stop_requested = True
-                    if handle is None:
-                        self.executor._execution_status = "stopped"
+            self.executor._record_failure(exc)
+            self.executor.stop()
             raise
         finally:
             self._stop_event.set()
-            try:
-                # Keep _task_renewer_thread alive while executor gracefully drains in-flight requests!
-                if handle is not None:
-                    join_timeout = max(5.0, self.config.grace_period_seconds + 2.0)
-                    if (
-                        not self._user_stop_requested
-                        and not runner_failed
-                        and self.executor.error is None
-                    ):
-                        # C1: Signal normal input exhaustion rather than cancellation so
-                        # clean TaskBatchRunner completion produces `succeeded`/`complete`.
-                        self.executor.finish_input()
-                        handle.join(timeout=join_timeout)
-                        if handle.is_alive():
-                            self.executor.stop(graceful=True)
-                            handle.join(timeout=max(2.0, self.config.grace_period_seconds))
-                    else:
-                        self.executor.stop(graceful=True)
-                        handle.join(timeout=join_timeout)
-                else:
-                    self.executor._finalize_run_resources()
-            finally:
-                if handle is not None and handle.is_alive():
-                    try:
-                        self.executor.stop(graceful=True)
-                    except Exception:
-                        pass
-                self._bg_stop_event.set()
-                try:
-                    for t in (self._task_renewer_thread, self._task_reaper_thread):
-                        if t is not None and t.is_alive():
-                            t.join(timeout=2.0)
-                finally:
-                    # A joined executor can still have an in-flight Outbox callback.
-                    self.executor.add_finalized_callback(self._close_owned_dispatch_store)
+            self.executor._finish_task_producer()
+            if handle is not None:
+                self._drain_executor(handle)
 
         if self.executor.error is not None:
             raise self.executor.error
 
     def stop(self, *, graceful: bool = True) -> None:
-        self._user_stop_requested = True
         self._stop_event.set()
         self.executor.stop(graceful=graceful)

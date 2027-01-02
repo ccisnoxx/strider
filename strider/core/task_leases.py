@@ -3,10 +3,11 @@
 from time import monotonic
 from typing import Any, Dict, Optional, Sequence
 
-from strider.core.task_dispatch import RedisTaskDispatchStore, TaskDispatchStatus
+from strider.core.task_dispatch import InMemoryTaskDispatchStore, RedisTaskDispatchStore, TaskDispatchStatus
 from strider.core.task_source import TaskRecord, TaskSource, _supports_kwarg
 from strider.core.task_source_memory import InMemoryTaskSource
 from strider.core.task_source_mysql import MysqlTaskSource
+from strider.core.task_source_redis import RedisTaskSource
 from strider.utils.log import log
 from strider.utils.redact import redact_exception
 
@@ -29,6 +30,11 @@ class _TaskLeases:
                 kwargs["batch_epoch"] = int(batch_epoch)
         return kwargs
 
+    def _dispatch_epoch_delta(self, epoch: Optional[int]) -> int:
+        """正值表示未来批次，不得续租或结算。缺少代次的旧任务沿用令牌校验。"""
+        active = self._active_batch_epoch
+        return int(epoch) - int(active) if epoch is not None and active is not None else 0
+
     def _resolve_task_epoch(self, task_id: str) -> Optional[int]:
         with self._track_lock:
             ep = self._task_epochs.get(task_id)
@@ -45,25 +51,54 @@ class _TaskLeases:
                  if rec.batch_epoch is not None else batch_epoch) for rec in claimed]
         with self._track_lock:
             self._preparing.update(key for key in keys if key[1])
+        entries = iter(zip(claimed, keys))
         try:
-            for rec, key in zip(claimed, keys):
+            for rec, key in entries:
                 if self._stop_event.is_set():
                     self._return_unpublished(*key)
-                    continue
-                self._dispatch_task_record(rec, batch_id=batch_id)
+                else:
+                    self._dispatch_task_record(rec, batch_id=batch_id)
                 with self._track_lock:
                     self._preparing.discard(key)
+        except BaseException:
+            # 当前项可能已经写入派发或队列。只有尚未开始的领取能无损退回。
+            for _, key in entries:
+                try:
+                    self._return_unpublished(*key)
+                except Exception as exc:
+                    log.warning("Cannot return claim for %s: %s", key[0], redact_exception(exc))
+            raise
         finally:
             with self._track_lock:
                 self._preparing.difference_update(keys)
 
-    def _return_unpublished(self, task_id: str, token: str, epoch: Optional[int]) -> None:
-        # A voluntary stop is neither a business failure nor an explicit requeue.
-        nack = self.task_source.nack_task
-        if token and _supports_kwarg(nack, "_return_claim"):
-            nack(task_id, **self._ts_kwargs_with_epoch(
-                "nack_task", epoch, lease_token=token, _return_claim=True,
-            ))
+    def _return_unpublished(
+        self, task_id: str, token: str, epoch: Optional[int], *, dispatch_id: str = "",
+    ) -> None:
+        """归还未开始的领取。已登记时必须与另一发布者的提交互斥。"""
+        source, store = self.task_source, self.dispatch_store
+        nack = source.nack_task
+        if not token or not _supports_kwarg(nack, "_return_claim"):
+            return
+        options = self._ts_kwargs_with_epoch("nack_task", epoch, lease_token=token, _return_claim=True)
+        if dispatch_id:
+            paired = (
+                isinstance(store, InMemoryTaskDispatchStore) and store._source is source
+                or isinstance(source, RedisTaskSource) and isinstance(store, RedisTaskDispatchStore)
+                and store._task_meta_key == source._meta_key and store.shares_slot(source._redis, source._slot_prefix)
+            )
+            if paired and _supports_kwarg(nack, "_return_dispatch"):
+                options["_return_dispatch"] = (store, dispatch_id)
+            else:
+                # 无法共用原子操作时先撤销发布权。保留种子游标和在途节点供下一位持有者接管。
+                abort = store.abort_dispatch
+                if not _supports_kwarg(abort, "_publishing_only"):
+                    return
+                if not store.mark_publishing(dispatch_id, claim_token=token) or not abort(
+                    dispatch_id, claim_token=token, reason="publisher stopped", _publishing_only=True,
+                ):
+                    return
+        nack(task_id, **options)
 
     def _renew_claim(
         self, task_id: str, token: str, epoch: Optional[int], *, background: bool = False
@@ -114,6 +149,8 @@ class _TaskLeases:
         delay = interval
         while not self._bg_stop_event.wait(delay):
             delay = interval
+            if self.batch_coordinator is not None and self._active_batch_id is None:
+                continue
             started = monotonic()
             try:
                 # Snapshot before the durable list: a claim removed during this scan
@@ -141,18 +178,10 @@ class _TaskLeases:
                         break
                     if not disp.claim_token:
                         continue
-                    # B2: Never renew, abort, or settle a dispatch belonging to a NEWER batch epoch.
-                    # Strictly older superseded batch epochs are checked via their own batch_epoch
-                    # and cleaned up if no longer valid so they cannot permanently deadlock newer batches.
-                    is_superseded_epoch = False
-                    if (
-                        self._active_batch_epoch is not None
-                        and disp.batch_epoch is not None
-                    ):
-                        if int(disp.batch_epoch) > int(self._active_batch_epoch):
-                            continue
-                        if int(disp.batch_epoch) < int(self._active_batch_epoch):
-                            is_superseded_epoch = True
+                    delta = self._dispatch_epoch_delta(disp.batch_epoch)
+                    if delta > 0:
+                        continue
+                    is_superseded_epoch = delta < 0
                     disp_epoch = (
                         disp.batch_epoch
                         if disp.batch_epoch is not None
@@ -239,6 +268,8 @@ class _TaskLeases:
 
     def _task_source_reaper_loop(self) -> None:
         while not self._bg_stop_event.wait(self._task_reap_interval_seconds):
+            if self.batch_coordinator is not None and self._active_batch_id is None:
+                continue
             try:
                 self._reap_source()
                 if self.dispatch_store.count_unsettled_dispatches(self.context.run_id) > 0:

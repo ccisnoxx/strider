@@ -10,7 +10,7 @@ from itertools import islice
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 import strider.utils.tools as tools
-from strider.core.event_identity import deferred_child_identity
+from strider.core.event_identity import deferred_child_identity, event_receipt_signature
 from strider.core.events import (
     DEFERRED_CHILD_PUBLISH_HANDLER,
     EventBackpressureRetryError,
@@ -18,6 +18,7 @@ from strider.core.events import (
     EventOutboxStore,
     EventStatus,
     InMemoryEventOutboxStore,
+    OutboxEventRecord,
     RedisEventOutboxStore,
     RuntimeEvent,
 )
@@ -51,6 +52,7 @@ from strider.queue.base import (
 from strider.queue.root_ack import RootAckChanged
 from strider.utils.log import log
 from strider.utils.redact import QueueFieldEncryptor, redact_exception, redact_text
+from strider.utils.tail_thread import thread_launched
 
 
 class _InMemoryItemDedup:
@@ -114,7 +116,7 @@ class RuntimeContext:
         resolve_task_context: Optional[Callable[[str], Optional[Any]]] = None,
         on_task_state_event_staged: Optional[Callable[[str, str, int], Any]] = None,
         on_task_state_intent: Optional[
-            Callable[[RuntimeEvent], bool | Tuple[RuntimeEvent, str, bool]]
+            Callable[[RuntimeEvent], bool | RuntimeEvent | Tuple[RuntimeEvent, str, bool]]
         ] = None,
         on_task_state_event_committed: Optional[Callable[[str, str], None]] = None,
         on_task_state_event_rollback: Optional[Callable[[str, str], None]] = None,
@@ -968,6 +970,13 @@ class RuntimeContext:
     ) -> str:
         return self.event_handlers.register(name, handler)
 
+    def _has_task_event(self, event: RuntimeEvent) -> bool:
+        record = self.event_outbox.get_event(event.event_id)
+        if record and event_receipt_signature(record.event.to_dict()) == event_receipt_signature(event.to_dict()):
+            return True
+        # 终态正文可能已清理，或 event_id 已被新事件复用。
+        return self.event_outbox.get_task_state_outcome(event) is not None
+
     def stage_runtime_events(
         self,
         events: Sequence[RuntimeEvent],
@@ -984,65 +993,63 @@ class RuntimeContext:
         ts_cb = self._on_task_state_event_staged
         commit_cb = self._on_task_state_event_committed
         rollback_cb = self._on_task_state_event_rollback
-        entered_task_state: List[Tuple[str, str]] = []
-        marked_for_rollback: List[Tuple[str, str]] = []
+        marks: List[Tuple[str, str, RuntimeEvent, bool]] = []
+        attempted = False
+        completed = False
         try:
-            if self._on_task_state_intent or ts_cb:
-                for event_index, ev in enumerate(events):
-                    if ev.event_type == "task_state":
-                        pl = ev.payload or {}
-                        tid = str(pl.get("task_id") or "")
-                        disp_id = str(pl.get("dispatch_id") or "")
-                        if tid and disp_id:
-                            if disp_id in pre_marked:
-                                continue
-                            if self._on_task_state_intent:
-                                newly_marked = self._on_task_state_intent(ev)
-                                if isinstance(newly_marked, tuple):
-                                    canonical, disp_id, newly_marked = newly_marked
-                                    events[event_index] = canonical
-                            else:
-                                assert ts_cb is not None
-                                newly_marked = ts_cb(tid, disp_id, int(pl.get("state", 1)))
-                            entered_task_state.append((tid, disp_id))
-                            if newly_marked is not False:
-                                marked_for_rollback.append((tid, disp_id))
-            newly, eids = self.event_outbox.stage_events(events)
-        except Exception:
-            if callable(rollback_cb) and entered_task_state:
-                rollback_targets = (
-                    entered_task_state
-                    if callable(commit_cb)
-                    else marked_for_rollback
-                )
-                for tid, disp_id in reversed(rollback_targets):
-                    try:
-                        rollback_cb(tid, disp_id)
-                    except Exception as rb_exc:
-                        log.warning(
-                            "on_task_state_event_rollback error task_id=%s dispatch_id=%s: %s",
-                            tid,
-                            disp_id,
-                            redact_exception(rb_exc),
-                        )
-            raise
-        if callable(commit_cb) and entered_task_state:
-            for tid, disp_id in entered_task_state:
-                try:
-                    commit_cb(tid, disp_id)
-                except Exception as cm_exc:
-                    log.warning(
-                        "on_task_state_event_committed error task_id=%s dispatch_id=%s: %s",
-                        tid,
-                        disp_id,
-                        redact_exception(cm_exc),
+            for index, ev in enumerate(events):
+                if ev.event_type != "task_state":
+                    continue
+                # 直接调用也在登记前固定完整身份，派发、重试与应用回执共用同一份正文。
+                if not ev.event_id or not ev.idempotency_key or not ev.run_id or ev.created_at <= 0:
+                    ev = events[index] = ev.bind_context(
+                        run_id=ev.run_id or self.run_id, request_id=ev.request_id,
+                        parser_name=ev.parser_name, scope="direct", logical_index=0,
                     )
-        wake_fn = self._on_events_staged
-        if callable(wake_fn):
-            try:
-                wake_fn()
-            except Exception:
-                pass
+                if not (self._on_task_state_intent or ts_cb):
+                    continue
+                tid = str(ev.payload.get("task_id") or "")
+                disp_id = str(ev.payload.get("dispatch_id") or "")
+                if not tid or not disp_id or disp_id in pre_marked:
+                    continue
+                if self._on_task_state_intent:
+                    mark = self._on_task_state_intent(ev)
+                    if isinstance(mark, RuntimeEvent):
+                        events[index] = mark
+                        continue
+                    if isinstance(mark, tuple):
+                        events[index], disp_id, mark = mark
+                else:
+                    assert ts_cb is not None
+                    mark = ts_cb(tid, disp_id, int(ev.payload.get("state", 1)))
+                marks.append((tid, disp_id, events[index], mark is not False))
+            attempted = True
+            newly, eids = self.event_outbox.stage_events(events)
+            if newly < len(events):
+                # 普通事件可按幂等键复用首份正文，任务状态不能借用别的意图。
+                for ev in events:
+                    if ev.event_type == "task_state" and ev.event_id and not self._has_task_event(ev):
+                        raise ValueError(f"Outbox task state identity conflict for event {ev.event_id!r}")
+            completed = True
+        finally:
+            for tid, disp_id, event, new in reversed(marks):
+                keep = completed
+                if attempted and not completed:
+                    try:
+                        keep = self._has_task_event(event)
+                    except Exception as exc:
+                        # 失去回包且无法读回时保留持久意图，阻止请求树自动确认。
+                        keep = True
+                        log.warning("无法核实任务状态事件 event_id=%s: %s",
+                                    event.event_id, redact_exception(exc))
+                callback = commit_cb if keep else rollback_cb
+                if callback and (keep or commit_cb or new):
+                    try:
+                        callback(tid, disp_id)
+                    except Exception as exc:
+                        log.warning("任务状态登记回调失败 dispatch_id=%s keep=%s: %s",
+                                    disp_id, keep, redact_exception(exc))
+        self.wake_event_outbox()
         return newly, eids
 
     def sink_health(self) -> List[Dict[str, Any]]:
@@ -1100,7 +1107,12 @@ class RuntimeContext:
                 canon_eid = str(eid or pre_eid)
                 if not all_newly_staged or (canon_eid and canon_eid != pre_eid):
                     rec = None
-                    if canon_eid:
+                    identity = str(ev.payload.get("child_identity") or "")
+                    if identity:
+                        rec = self.deferred_child_record(cid, identity)
+                        if not rec or rec.event.event_id != canon_eid or rec.event.request_id != ev.request_id:
+                            raise ValueError(f"Outbox deferred child identity conflict for event {canon_eid!r}")
+                    elif canon_eid:
                         try:
                             rec = self.event_outbox.get_event(canon_eid)
                         except Exception:
@@ -1131,10 +1143,9 @@ class RuntimeContext:
                 if not keep and pre_eid:
                     try:
                         rec = self.event_outbox.get_event(pre_eid)
-                        if rec is not None and rec.status in (
-                            EventStatus.PENDING,
-                            EventStatus.LEASED,
-                        ):
+                        if (rec and rec.event.event_type == "deferred_child"
+                                and rec.event.payload.get("child_id") == cid
+                                and rec.status in (EventStatus.PENDING, EventStatus.LEASED)):
                             keep = True
                     except Exception:
                         keep = False
@@ -1190,8 +1201,16 @@ class RuntimeContext:
                 resolved[eid] = ("dead", error, "")
             elif status is None:
                 # The event and the child's dead payload can both have expired.
-                state = self.queue.get_request_state(cid)
-                receipt = self.get_queue_delivery_receipt(cid) if state is None else None
+                binding = self.task_child_binding(self.run_id, cid) if self.task_child_binding else None
+                identity = binding[2] if binding else ""
+                inspect_root = getattr(self.queue, "inspect_task_root", None)
+                if identity and callable(inspect_root):
+                    state, actual = inspect_root(cid)
+                    if actual != identity:
+                        state = None
+                else:
+                    state = self.queue.get_request_state(cid)
+                receipt = self.get_queue_delivery_receipt(cid, identity) if state is None else None
                 if receipt is not None:
                     state = receipt.state
                 if state in (QueueState.DEAD, QueueState.UNCERTAIN):
@@ -1224,9 +1243,9 @@ class RuntimeContext:
                 self._pending_deferred_child_ids.discard(cid)
                 self._deferred_stage_seq += 1
                 if failure:
-                    failures.append((cid, failure))
-        for cid, (outcome, error, token) in failures:
-            self.notify_task_finished(cid, outcome, error, lease_token=token)
+                    failures.append((eid, cid, failure))
+        for eid, cid, (outcome, error, token) in failures:
+            self.notify_task_finished(cid, outcome, error, lease_token=token, deferred_event_id=eid)
 
     def _inspect_pending_deferred_children(
         self,
@@ -1283,6 +1302,22 @@ class RuntimeContext:
         binding = self.task_child_binding(self.run_id, child_id) if self.task_child_binding else None
         return deferred_child_identity(self.run_id, child_id, binding[2] if binding else "")[1]
 
+    def deferred_child_record(self, child_id: str, identity: Optional[str] = None) -> Optional[OutboxEventRecord]:
+        if identity is None:
+            binding = self.task_child_binding(self.run_id, child_id) if self.task_child_binding else None
+            identity = binding[2] if binding else ""
+        key, eid = deferred_child_identity(self.run_id, child_id, identity)
+        record = self.event_outbox.get_event(eid)
+        if not record or not identity:
+            return record
+        ev = record.event
+        if (ev.event_type != "deferred_child" or ev.handler_name != DEFERRED_CHILD_PUBLISH_HANDLER
+                or ev.idempotency_key != key or ev.event_id != eid or ev.run_id != self.run_id
+                or not ev.request_id or ev.payload.get("parent_request_id") != ev.request_id
+                or ev.payload.get("child_id") != child_id or ev.payload.get("child_identity") != identity):
+            return None
+        return record
+
     def is_deferred_child_pending(self, child_id: str) -> bool:
         cid = str(child_id or "")
         if not cid:
@@ -1293,23 +1328,18 @@ class RuntimeContext:
                 or self._staging_deferred_child_counts.get(cid, 0) > 0
             ):
                 return True
-        ev_id = self._deferred_event_id(cid)
         try:
-            rec = self.event_outbox.get_event(ev_id)
+            record = self.deferred_child_record(cid)
+            return record is not None and record.status in (EventStatus.PENDING, EventStatus.LEASED)
         except Exception:
             # A failed read is not evidence that a durable dependency vanished.
             return True
-        return rec is not None and rec.status in (
-            EventStatus.PENDING,
-            EventStatus.LEASED,
-        )
 
     def get_deferred_child_event_status(self, child_id: str) -> Optional[EventStatus]:
         cid = str(child_id or "")
         if not cid:
             return None
-        ev_id = self._deferred_event_id(cid)
-        rec = self.event_outbox.get_event(ev_id)
+        rec = self.deferred_child_record(cid)
         return rec.status if rec is not None else None
 
     def _handle_deferred_child_publish(self, ev: RuntimeEvent) -> None:
@@ -1506,9 +1536,16 @@ class RuntimeContext:
                     self.resource_close_failed = True
                     log.warning("Failed closing %s: %s", type(resource).__name__, redact_exception(exc))
 
-    def _set_executor_owns_close(self, owns_close: bool) -> None:
+    def _claim_execution(self) -> None:
+        # 与 close 在同一把锁下决定资源归属，两个执行器也不能共享一次运行。
         with self._stats_lock:
-            self._executor_owns_close = owns_close
+            if self._closed or self._executor_owns_close:
+                raise RuntimeError("RuntimeContext 已启动或已关闭，不能重复运行")
+            self._executor_owns_close = True
+
+    def _release_execution(self) -> None:
+        with self._stats_lock:
+            self._executor_owns_close = False
 
     def close(self) -> None:
         self._close_after_sinks()
@@ -1522,10 +1559,8 @@ class RuntimeContext:
             if self._closed or (self._executor_owns_close and capture is None):
                 return
             self._closed = True
-        self.close_render_downloaders()
         router = self._sink_router
-        exited = router.close(timeout=self.config.pipeline.sink_close_timeout_seconds)
-        self.sink_shutdown_incomplete = not exited or router.close_failed
+        exited = False
 
         def release() -> None:
             if not exited:
@@ -1534,13 +1569,32 @@ class RuntimeContext:
             if finalized:
                 finalized()
 
-        # A concurrent exit cannot release the queue before the result snapshot.
         try:
-            if capture:
-                capture()
+            self.close_render_downloaders()
+            exited = router.close(timeout=self.config.pipeline.sink_close_timeout_seconds)
         finally:
-            if exited:
-                release()
-            else:
-                log.error("Sink shutdown timed out. Deferring release until all sink threads exit")
-                threading.Thread(target=release, name="strider-sink-finalizer", daemon=False).start()
+            # 即使等待被中断也要安排清理。先取快照，防止队列被提前关闭。
+            self.sink_shutdown_incomplete = not exited or router.close_failed
+            try:
+                if capture:
+                    capture()
+            finally:
+                if exited:
+                    release()
+                else:
+                    self._defer_sink_release(release)
+
+    @staticmethod
+    def _defer_sink_release(release: Callable[[], None]) -> None:
+        log.error("Sink 尚未全部退出，延后释放队列")
+        thread = threading.Thread(target=release, name="strider-sink-finalizer", daemon=False)
+        try:
+            thread.start()
+        except BaseException as exc:
+            if thread_launched(thread):
+                raise
+            # 无法再创建线程时，只能由当前调用者等候剩余写入并完成释放。
+            log.error("无法启动 Sink 清理线程，转为同步关闭: %s", redact_exception(exc))
+            release()
+            if not isinstance(exc, RuntimeError):
+                raise

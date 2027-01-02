@@ -427,9 +427,9 @@ class TaskDispatchStore(ABC):
 
     @abstractmethod
     def mark_dispatch_failed(
-        self, dispatch_id: str, *, claim_token: str, error: str = ""
+        self, dispatch_id: str, *, claim_token: str, error: str = "", _publishing_only: bool = False,
     ) -> bool:
-        """Mark a non-published dispatch FAILED and abort its pending nodes."""
+        """发布失败仅允许从 PUBLISHING 转入 FAILED，任务源拒绝须单独确认。"""
 
     @abstractmethod
     def abort_dispatch(
@@ -439,6 +439,7 @@ class TaskDispatchStore(ABC):
         claim_token: str,
         reason: str = "",
         abort_pending_nodes: bool = False,
+        _publishing_only: bool = False,
     ) -> bool:
         """
         Mark an active dispatch ABORTED (e.g. after lease loss), revoking publisher
@@ -723,9 +724,9 @@ class InMemoryTaskDispatchStore(TaskDispatchStore):
             task_stable_key=d["task_stable_key"],
             claim_token=d["claim_token"],
             status=d["status"],
-            request_events=tuple(d["request_events"]),
+            request_events=tuple(deepcopy(d["request_events"])),
             item_events=tuple(deepcopy(d["item_events"])),
-            event_events=tuple(d.get("event_events") or ()),
+            event_events=tuple(deepcopy(d["event_events"])),
             seed_items_committed=bool(d["seed_items_committed"]),
             seed_cursor=int(d.get("seed_cursor", 0)),
             explicit_updated=bool(d["explicit_updated"]),
@@ -867,9 +868,9 @@ class InMemoryTaskDispatchStore(TaskDispatchStore):
                 "task_stable_key": record.task_stable_key,
                 "claim_token": record.claim_token,
                 "status": TaskDispatchStatus.STAGED,
-                "request_events": [dict(ev) for ev in record.request_events],
+                "request_events": deepcopy(list(record.request_events)),
                 "item_events": deepcopy(list(record.item_events)),
-                "event_events": [dict(ev) for ev in record.event_events],
+                "event_events": deepcopy(list(record.event_events)),
                 "seed_items_committed": inherited_seed_committed,
                 "seed_cursor": record.seed_cursor,
                 "explicit_updated": bool(record.explicit_updated or intent),
@@ -981,18 +982,23 @@ class InMemoryTaskDispatchStore(TaskDispatchStore):
             d["updated_at"] = float(self._clock())
             return True
 
+    @contextmanager
+    def _locked_publisher(self, dispatch_id: str, claim_token: str, *, check_source: bool):
+        """源锁先于派发锁。主动退还与发布成功、失败只能有一方取得原令牌。"""
+        source = self._source if check_source and claim_token else None
+        with source._lock if source is not None else nullcontext(), self._lock:
+            d = self._dispatches.get(dispatch_id)
+            if d and source is not None:
+                entry = source._tasks.get(d["task_id"])
+                if not entry or entry["state"] != 2 or entry["lease_token"] != claim_token:
+                    d = None
+            yield d
+
     def mark_published(
         self, dispatch_id: str, *, claim_token: str
     ) -> TreeCompletionDecision:
-        with self._lock:
-            d = self._dispatches.get(dispatch_id)
-            if d is None or d["claim_token"] != claim_token:
-                return TreeCompletionDecision()
-            if d["status"] not in (
-                TaskDispatchStatus.STAGED,
-                TaskDispatchStatus.PUBLISHING,
-                TaskDispatchStatus.PUBLISHED,
-            ):
+        with self._locked_publisher(dispatch_id, claim_token, check_source=True) as d:
+            if not d or d["claim_token"] != claim_token or not d["status"].is_active:
                 return TreeCompletionDecision()
             d["status"] = TaskDispatchStatus.PUBLISHED
             d["updated_at"] = float(self._clock())
@@ -1024,17 +1030,21 @@ class InMemoryTaskDispatchStore(TaskDispatchStore):
             return True
 
     def mark_dispatch_failed(
-        self, dispatch_id: str, *, claim_token: str, error: str = ""
+        self, dispatch_id: str, *, claim_token: str, error: str = "", _publishing_only: bool = False,
     ) -> bool:
-        with self._lock:
-            d = self._dispatches.get(dispatch_id)
+        with self._locked_publisher(dispatch_id, claim_token, check_source=_publishing_only) as d:
             if d is None or d["claim_token"] != claim_token:
                 return False
             if not d["status"].is_active:
                 return False
+            if _publishing_only and d["status"] != TaskDispatchStatus.PUBLISHING:
+                return False
             now = float(self._clock())
             d["status"] = TaskDispatchStatus.FAILED
-            d["source_settled"] = True
+            d["source_settled"] = not _publishing_only
+            if _publishing_only:
+                # 种子中的状态意图仍留作证据，此次发布失败只允许恢复永久拒绝。
+                d["explicit_updated"] = d["batch_explicit_updated"] = False
             d["last_error"] = (
                 redact_text(error, max_len=MAX_ERROR_MESSAGE_LENGTH) if error else None
             )
@@ -1053,12 +1063,14 @@ class InMemoryTaskDispatchStore(TaskDispatchStore):
         claim_token: str,
         reason: str = "",
         abort_pending_nodes: bool = False,
+        _publishing_only: bool = False,
     ) -> bool:
-        with self._lock:
-            d = self._dispatches.get(dispatch_id)
+        with self._locked_publisher(dispatch_id, claim_token, check_source=_publishing_only) as d:
             if d is None or (claim_token and d["claim_token"] != claim_token):
                 return False
             if not d["status"].is_active:
+                return False
+            if _publishing_only and (d["status"] != TaskDispatchStatus.PUBLISHING or d["claim_token"] != claim_token):
                 return False
             now = float(self._clock())
             d["status"] = TaskDispatchStatus.ABORTED
@@ -2441,20 +2453,23 @@ class MysqlTaskDispatchStore(TaskDispatchStore):
         return bool(self._run_tx(_op))
 
     def mark_dispatch_failed(
-        self, dispatch_id: str, *, claim_token: str, error: str = ""
+        self, dispatch_id: str, *, claim_token: str, error: str = "", _publishing_only: bool = False,
     ) -> bool:
         self._ensure_runtime_schema()
         now = time.time()
         err = redact_text(error, max_len=MAX_ERROR_MESSAGE_LENGTH) if error else None
 
+        predicate = "`status` = 'PUBLISHING'" if _publishing_only else "`status` IN ('STAGED', 'PUBLISHING', 'PUBLISHED')"
+        reset_intent = "`explicit_updated` = 0, `batch_explicit_updated` = 0, " if _publishing_only else ""
+
         def _op(conn: Any, cursor: Any) -> bool:
             # Strict lock order: dispatch_table FIRST, then tree_table
             affected = cursor.execute(
                 f"UPDATE `{self._dispatch_table}` "
-                "SET `status` = 'FAILED', `source_settled` = 1, `last_error` = %s, `updated_at` = %s "
+                f"SET `status` = 'FAILED', {reset_intent}`source_settled` = %s, `last_error` = %s, `updated_at` = %s "
                 f"WHERE `dispatch_id` = {_EXACT_ID} AND `claim_token` = {_EXACT_ID} "
-                "AND `status` IN ('STAGED', 'PUBLISHING', 'PUBLISHED')",
-                (err, now, dispatch_id, claim_token),
+                f"AND {predicate}",
+                (int(not _publishing_only), err, now, dispatch_id, claim_token),
             )
             if affected:
                 cursor.execute(
@@ -2473,30 +2488,23 @@ class MysqlTaskDispatchStore(TaskDispatchStore):
         claim_token: str,
         reason: str = "",
         abort_pending_nodes: bool = False,
+        _publishing_only: bool = False,
     ) -> bool:
         self._ensure_runtime_schema()
         now = time.time()
         err = redact_text(reason, max_len=MAX_ERROR_MESSAGE_LENGTH) if reason else None
 
         def _op(conn: Any, cursor: Any) -> bool:
-            if claim_token:
-                affected = cursor.execute(
-                    f"UPDATE `{self._dispatch_table}` "
-                    "SET `status` = 'ABORTED', `source_settled` = %s, "
-                    "`last_error` = COALESCE(%s, `last_error`), `updated_at` = %s "
-                    f"WHERE `dispatch_id` = {_EXACT_ID} AND `claim_token` = {_EXACT_ID} "
-                    "AND `status` IN ('STAGED', 'PUBLISHING', 'PUBLISHED')",
-                    (int(abort_pending_nodes), err, now, dispatch_id, claim_token),
-                )
-            else:
-                affected = cursor.execute(
-                    f"UPDATE `{self._dispatch_table}` "
-                    "SET `status` = 'ABORTED', `source_settled` = %s, "
-                    "`last_error` = COALESCE(%s, `last_error`), `updated_at` = %s "
-                    f"WHERE `dispatch_id` = {_EXACT_ID} "
-                    "AND `status` IN ('STAGED', 'PUBLISHING', 'PUBLISHED')",
-                    (int(abort_pending_nodes), err, now, dispatch_id),
-                )
+            fence = f" AND `claim_token` = {_EXACT_ID}" if claim_token or _publishing_only else ""
+            predicate = "`status` = 'PUBLISHING'" if _publishing_only else "`status` IN ('STAGED', 'PUBLISHING', 'PUBLISHED')"
+            params = (int(abort_pending_nodes), err, now, dispatch_id)
+            affected = cursor.execute(
+                f"UPDATE `{self._dispatch_table}` "
+                "SET `status` = 'ABORTED', `source_settled` = %s, "
+                "`last_error` = COALESCE(%s, `last_error`), `updated_at` = %s "
+                f"WHERE `dispatch_id` = {_EXACT_ID}{fence} AND {predicate}",
+                (*params, claim_token) if fence else params,
+            )
             if affected and abort_pending_nodes:
                 cursor.execute(
                     f"UPDATE `{self._tree_table}` SET `status` = 'ABORTED', `updated_at` = %s "
@@ -3790,6 +3798,15 @@ local rec = cjson.decode(raw)
 local t = redis.call('TIME')
 local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
 
+-- 与任务源归还脚本互斥，发布成功和失败都必须仍然持有原令牌。
+if KEYS[9] and claim_token ~= '' and (mode == 'published' or mode == 'failed' or mode == 'aborted') then
+    local meta = redis.call('HGET', KEYS[9], rec.task_id)
+    if not meta or cjson.decode(meta).claim_token ~= claim_token
+            or not redis.call('ZSCORE', KEYS[10], rec.task_id) then
+        return {'0'}
+    end
+end
+
 local function is_active(st)
     return st == 'STAGED' or st == 'PUBLISHING' or st == 'PUBLISHED'
 end
@@ -3950,7 +3967,9 @@ elseif mode == 'clear_explicit' then
     end
     return {'0'}
 elseif mode == 'failed' or mode == 'aborted' then
-    if claim_token ~= '' and rec.claim_token ~= claim_token then
+    local publishing_only = ARGV[7] == '1'
+    if publishing_only and rec.status ~= 'PUBLISHING' then return {'0'} end
+    if (publishing_only or claim_token ~= '') and rec.claim_token ~= claim_token then
         return {'0'}
     end
     if not is_active(rec.status) then
@@ -3958,7 +3977,11 @@ elseif mode == 'failed' or mode == 'aborted' then
     end
     ensure_v2_tree(dispatch_id, rec, req_nodes_key, tree_nodes_key, pending_nodes_key, dnodes_key)
     rec.status = (mode == 'failed') and 'FAILED' or 'ABORTED'
-    rec.source_settled = (mode == 'failed' or abort_pending == 1)
+    rec.source_settled = (mode == 'failed' and not publishing_only) or abort_pending == 1
+    if mode == 'failed' and publishing_only then
+        rec.explicit_updated = false
+        rec.batch_explicit_updated = false
+    end
     if extra ~= '' then
         rec.last_error = extra
     end
@@ -3983,7 +4006,11 @@ elseif mode == 'failed' or mode == 'aborted' then
     end
     redis.call('HSET', dispatches_key, dispatch_id, cjson.encode(rec))
     redis.call('SREM', active_set_key, dispatch_id)
-    redis.call('SREM', unsettled_set_key, dispatch_id)
+    if mode == 'failed' and publishing_only then
+        redis.call('SADD', unsettled_set_key, dispatch_id)
+    else
+        redis.call('SREM', unsettled_set_key, dispatch_id)
+    end
     if settled_key ~= '' and rec.source_settled then
         redis.call('ZADD', settled_key, now, dispatch_id)
     end
@@ -4599,8 +4626,8 @@ class RedisTaskDispatchStore(TaskDispatchStore):
         stored = self._decode_dispatch(res[1], res[2])
         return status, stored
 
-    def _transition_keys(self, run_id: str) -> List[str]:
-        return [
+    def _transition_keys(self, run_id: str, *, check_source: bool = False) -> List[str]:
+        keys = [
             self._dispatches_key,
             self._active_key(run_id),
             self._unsettled_key(run_id),
@@ -4610,6 +4637,9 @@ class RedisTaskDispatchStore(TaskDispatchStore):
             self._pending_nodes_key(run_id),
             self._dnodes_key(run_id),
         ]
+        if check_source and self._fenced_with_task_source:
+            keys.extend((self._task_meta_key, self._task_leased_key))
+        return keys
 
     def _node_keys(self, run_id: str) -> List[str]:
         return [
@@ -4669,7 +4699,7 @@ class RedisTaskDispatchStore(TaskDispatchStore):
         if not run_id:
             return TreeCompletionDecision()
         res = self._script_transition(
-            keys=self._transition_keys(run_id),
+            keys=self._transition_keys(run_id, check_source=True),
             args=["published", dispatch_id, claim_token, ""],
         )
         return _parse_redis_decision(res)
@@ -4709,15 +4739,15 @@ class RedisTaskDispatchStore(TaskDispatchStore):
         return ok
 
     def mark_dispatch_failed(
-        self, dispatch_id: str, *, claim_token: str, error: str = ""
+        self, dispatch_id: str, *, claim_token: str, error: str = "", _publishing_only: bool = False,
     ) -> bool:
         run_id = self._resolve_run_id_for_dispatch(dispatch_id)
         if not run_id:
             return False
         cleaned = redact_text(error, max_len=MAX_ERROR_MESSAGE_LENGTH) if error else ""
         res = self._script_transition(
-            keys=self._transition_keys(run_id),
-            args=["failed", dispatch_id, claim_token, cleaned],
+            keys=self._transition_keys(run_id, check_source=_publishing_only),
+            args=["failed", dispatch_id, claim_token, cleaned, 0, "", int(_publishing_only)],
         )
         ok = bool(res and _decode_str(res[0]) == "1")
         if ok:
@@ -4731,19 +4761,20 @@ class RedisTaskDispatchStore(TaskDispatchStore):
         claim_token: str,
         reason: str = "",
         abort_pending_nodes: bool = False,
+        _publishing_only: bool = False,
     ) -> bool:
         run_id = self._resolve_run_id_for_dispatch(dispatch_id)
         if not run_id:
             return False
         cleaned = redact_text(reason, max_len=MAX_ERROR_MESSAGE_LENGTH) if reason else ""
         res = self._script_transition(
-            keys=self._transition_keys(run_id),
+            keys=self._transition_keys(run_id, check_source=_publishing_only),
             args=[
                 "aborted",
                 dispatch_id,
                 claim_token or "",
                 cleaned,
-                "1" if abort_pending_nodes else "0",
+                int(abort_pending_nodes), "", int(_publishing_only),
             ],
         )
         ok = bool(res and _decode_str(res[0]) == "1")

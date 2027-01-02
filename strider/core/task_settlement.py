@@ -117,11 +117,11 @@ class _TaskSettlement:
             if receipt is not None and receipt.root_identity == identity:
                 return True
             if state is None and identity.startswith("child1:"):
-                eid = deferred_child_identity(self.context.run_id, request_id, identity)[1]
-                rec = self.context.event_outbox.get_event(eid)
-                # 已投递的事件缺失全部队列依据时按交付缺失失败，绝不能据此确认成功。
-                return bool(rec and rec.status in (EventStatus.DEAD, EventStatus.SUCCEEDED)
-                            and rec.event.payload.get("child_identity") == identity)
+                parent = self.dispatch_store.get_node_parent(self.context.run_id, request_id)
+                rec = self.context.deferred_child_record(request_id, identity)
+                # 事件只能证明原父节点曾发布，缺失实际交付证据时按失败处理。
+                return bool(parent and rec and rec.status in (EventStatus.DEAD, EventStatus.SUCCEEDED)
+                            and rec.event.request_id == parent)
             return False
         return actual == identity and state == expected
 
@@ -168,6 +168,10 @@ class _TaskSettlement:
         if lease_state is None:
             return True
         cur_state, cur_token, cur_epoch = lease_state
+        if (target_state == -1 and cur_state in (0, 2)
+                and (expected_epoch is None or cur_epoch is None or expected_epoch == cur_epoch)):
+            # 回收或重新领取不等于永久拒绝已经生效，交给同轮的新持有者补交。
+            return False
         if cur_state == 2 and claim_token and cur_token == claim_token:
             log.warning(
                 "Refusing to mark dispatch settled for task_id=%s: active lease_token still valid "
@@ -187,12 +191,12 @@ class _TaskSettlement:
             if self._task_tokens.get(decision.task_id, decision.claim_token) != decision.claim_token:
                 # A late completion may retire its own receipt, never the new claim's mirror.
                 local_epoch, local_explicit, local_batch_explicit = None, False, False
-                fail_key = ""
             else:
                 local_epoch = self._task_epochs.get(decision.task_id)
                 fail_key, local_explicit, local_batch_explicit = (
                     self._clear_local_tracking_locked(decision.task_id)
                 )
+                self._dispatch_failures.pop(fail_key, None)
         task_epoch = (
             decision.batch_epoch
             if decision.batch_epoch is not None
@@ -200,7 +204,6 @@ class _TaskSettlement:
                 local_epoch if local_epoch is not None else self._active_batch_epoch
             )
         )
-        self._dispatch_failures.pop(fail_key, None)
         is_explicit = decision.explicit_updated or local_explicit
         is_batch_explicit = decision.batch_explicit_updated or local_batch_explicit
 
@@ -248,7 +251,11 @@ class _TaskSettlement:
                         ) == prior.requeue_epoch
                     ):
                         candidate = RuntimeEvent.from_dict(safe_loads(prior.state_intent))
-                        if int(candidate.payload.get("state", 1)) == cur_state:
+                        intended = int(candidate.payload.get("state", 1))
+                        if (intended == cur_state or (
+                            intended == 0 and cur_state == -1 and prior.explicit_updated
+                            and prior.status in (TaskDispatchStatus.COMPLETED, TaskDispatchStatus.FAILED)
+                        )):
                             applied_intent = candidate
         elif decision.action == "nack_dead":
             ok = bool(
@@ -551,26 +558,23 @@ class _TaskSettlement:
 
     def _stage_task_intent(
         self, event: RuntimeEvent
-    ) -> bool | Tuple[RuntimeEvent, str, bool]:
+    ) -> bool | RuntimeEvent:
         if event.run_id != self.context.run_id:
             raise RuntimeError("TaskStateEvent belongs to another run")
         payload = event.payload
         if self._supports_intent and payload.get("lease_token") and self.dispatch_store.get_node_owner(
             event.run_id, event.request_id
         ) is not None:
-            dispatch, newly = self.dispatch_store.mark_request_intent(
+            dispatch, _ = self.dispatch_store.mark_request_intent(
                 event.run_id, event.request_id,
                 dispatch_id=str(payload["dispatch_id"]),
                 task_id=str(payload["task_id"]),
                 claim_token=str(payload["lease_token"]),
                 state_intent=safe_dumps(event.to_dict()),
             )
-            canonical = RuntimeEvent.from_dict(safe_loads(dispatch.state_intent))
-            self._on_task_state_event_staged(
-                dispatch.task_id, dispatch.dispatch_id, int(payload.get("state", 1)),
-                state_intent=dispatch.state_intent, persisted_mark=newly,
-            )
-            return canonical, dispatch.dispatch_id, newly
+            # 派发存储已核验请求归属并原子登记。同轮的其他进程可以
+            # 立即接管这份意图，进程内引用计数没有权限再撤销它。
+            return RuntimeEvent.from_dict(safe_loads(dispatch.state_intent))
         return self._on_task_state_event_staged(
             str(payload["task_id"]), str(payload["dispatch_id"]), int(payload.get("state", 1)),
             state_intent=safe_dumps(event.to_dict()),
@@ -578,7 +582,6 @@ class _TaskSettlement:
 
     def _on_task_state_event_staged(
         self, task_id: str, dispatch_id: str, state: int, *, state_intent: str = "",
-        persisted_mark: Optional[bool] = None,
     ) -> bool:
         """
         Synchronously mark a dispatch as explicitly managed BEFORE caller ACKs/finalizes
@@ -588,7 +591,7 @@ class _TaskSettlement:
             with self._explicit_dispatch_guard(dispatch_id):
                 newly_marked = self._mark_explicit_task(
                     task_id, dispatch_id=dispatch_id, state_intent=state_intent
-                ) if persisted_mark is None else persisted_mark
+                )
                 with self._track_lock:
                     self._explicit_staging_refs[dispatch_id] = (
                         self._explicit_staging_refs.get(dispatch_id, 0) + 1
@@ -732,6 +735,21 @@ class _TaskSettlement:
             if not self.dispatch_store.has_applied_intent(intent):
                 raise RuntimeError("TaskStateEvent settlement receipt was not persisted")
 
+    @staticmethod
+    def _check_intent_outcome(disp: Optional[TaskDispatchRecord], state: int) -> None:
+        # 发布失败的永久拒绝不能解释为重排耗尽，也不能由迟到的成功意图覆盖。
+        if disp and disp.status == TaskDispatchStatus.FAILED and not disp.explicit_updated and state in (0, 1):
+            raise RuntimeError("TaskStateEvent cannot override a dispatch whose publication failed")
+
+    def _confirm_exhausted_requeue(self, event: RuntimeEvent, intent_json: str) -> None:
+        # 源的 -1 也可能来自发布失败。读完源再核对同一意图的未结终态，覆盖期间发生的接管。
+        for owner in self._recovery_dispatches(unsettled=True):
+            if owner.explicit_updated and self._owns_intent(owner, event):
+                self._settle_state_intent(owner.dispatch_id, event)
+                return
+        if not self.dispatch_store.has_applied_intent(intent_json):
+            raise RuntimeError("Missing terminal dispatch for exhausted requeue")
+
     def _handle_task_state_event(self, event: RuntimeEvent) -> None:
         """Built-in durable Event Outbox handler for `TaskStateEvent` transitions."""
         if event.run_id != self.context.run_id:
@@ -778,6 +796,7 @@ class _TaskSettlement:
         advance_kwargs: Dict[str, Any] = {}
         if dispatch_id:
             disp = self.dispatch_store.get_dispatch(dispatch_id)
+            self._check_intent_outcome(disp, state)
             if (state == 0 and self._atomic_requeue and disp and self._owns_intent(disp, event)
                     and self.dispatch_store.get_requeue_epoch(
                         disp.run_id, disp.batch_id, disp.task_stable_key
@@ -799,18 +818,14 @@ class _TaskSettlement:
                         if disp and self._owns_intent(disp, event):
                             raise EventBackpressureRetryError("Waiting for task lease handoff")
                         raise RuntimeError("Unrelated task lease cannot adopt this event")
-                    # 接管派发在发布完成前仍需续租。提前执行旧拒绝会撤销新租约，
-                    # 使发布者无法写入 PUBLISHED，派发也就无法收敛。
-                    if state == -1 and successor.status in (
-                        TaskDispatchStatus.STAGED, TaskDispatchStatus.PUBLISHING,
-                    ):
-                        raise EventBackpressureRetryError("Waiting for task handoff publication")
                     disp = successor
+                    self._check_intent_outcome(disp, state)
                     dispatch_id, lease_token = disp.dispatch_id, disp.claim_token
                 elif actual != 2:
-                    if disp and self._owns_intent(disp, event) and (
-                        (state != 0 and actual == state) or (state == 0 and actual == -1)
-                    ):
+                    if state == 0 and actual == -1:
+                        self._confirm_exhausted_requeue(event, intent_json)
+                        return
+                    if state != 0 and actual == state and disp and self._owns_intent(disp, event):
                         # The source committed, but the reply or Outbox ACK was lost.
                         self._settle_state_intent(dispatch_id, event)
                         return
@@ -821,6 +836,9 @@ class _TaskSettlement:
                 raise RuntimeError("TaskStateEvent has no matching dispatch")
             if disp.claim_token != lease_token or (disp.state_intent and not self._owns_intent(disp, event)):
                 raise RuntimeError("TaskStateEvent does not own the current dispatch")
+            if disp.status in (TaskDispatchStatus.STAGED, TaskDispatchStatus.PUBLISHING, TaskDispatchStatus.ABORTED):
+                # 旧持有者和接管方都要等发布生效，提前结算会撤销仍在发布的源租约。
+                raise EventBackpressureRetryError("Waiting for task publication or handoff")
             if disp.state_intent and disp.status.is_active and state in (0, 1):
                 raise EventBackpressureRetryError("Waiting for the request tree to drain")
             if self._supports_intent and not disp.state_intent:

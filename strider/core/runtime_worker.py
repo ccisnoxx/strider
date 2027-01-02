@@ -10,7 +10,7 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from strider.core.delivery import ResponseTracker, TaskResultManager
 from strider.core.delivery_commit import ChildRequestPublisher, CommitCoordinator
 from strider.core.events import RuntimeEvent
-from strider.core.exceptions import MigrationError, RequestExecutionError, TaskResultConflictError
+from strider.core.exceptions import MigrationError, RecoveryRejectedError, RequestExecutionError, TaskResultConflictError
 from strider.core.lease_processor import LeaseFailureHandler, LeaseRequestLoader
 from strider.core.runtime_context import RuntimeContext
 from strider.network.downloader.base import Downloader
@@ -38,6 +38,8 @@ class ParserWorker(threading.Thread):
         *,
         poll_interval: float = 0.05,
         on_exit: Optional[Callable[[], None]] = None,
+        on_rejected: Optional[Callable[[BaseException], None]] = None,
+        start_renewer: Optional[Callable[[Callable[[], None], str], threading.Thread]] = None,
     ):
         super().__init__(name=worker_id, daemon=False)
         self.worker_id = worker_id
@@ -45,6 +47,8 @@ class ParserWorker(threading.Thread):
         self._stop_event = stop_event
         self._poll_interval = poll_interval
         self._on_exit = on_exit
+        self._on_rejected = on_rejected
+        self._start_renewer = start_renewer
         self._downloader: Optional[Downloader] = None
         self._session_downloader: Optional[Downloader] = None
         self._render_downloader: Optional[Downloader] = None
@@ -207,6 +211,13 @@ class ParserWorker(threading.Thread):
     ) -> bool:
         if not items and not buckets:
             return True
+        queue = self.context.queue
+
+        def verify_before_write() -> None:
+            # 续租响应可能仍在途中。等待 Sink 或读取收据期间，另一进程可能已经接管。
+            if not queue.verify_lease(request_id, lease_token):
+                raise StaleFencingTokenError(f"请求租约已失效，停止写入 request_id={request_id}")
+
         return self.context.commit_items(
             items,
             request_id=request_id,
@@ -216,6 +227,7 @@ class ParserWorker(threading.Thread):
             stop_event=self._stop_event,
             buckets=buckets,
             result_digest=result_digest,
+            before_write=verify_before_write if lease is not None and queue.capabilities.fencing else None,
             invoke_pre_to_db=invoke_pre_to_db,
         )
 
@@ -434,6 +446,7 @@ class ParserWorker(threading.Thread):
             lease,
             lease_seconds=cfg.retry.lease_seconds,
             interval_seconds=cfg.retry.renew_interval_seconds,
+            start_thread=self._start_renewer,
         )
         task_ctx = None
         task_ctx_mgr = None
@@ -497,6 +510,13 @@ class ParserWorker(threading.Thread):
                         lease_seconds=cfg.retry.lease_seconds,
                         count=1,
                     )
+                except RecoveryRejectedError as exc:
+                    # 查权明确失败不能当成短暂断连重试，否则队列有积压时主线程永远等不到排空。
+                    if self._on_rejected is not None:
+                        self._on_rejected(exc)
+                    else:
+                        log.error("Worker %s 领取失权: %s", self.worker_id, redact_exception(exc))
+                    return
                 except QueueConnectionError as exc:
                     log.warning(
                         "Worker %s queue claim connection error: %s",
@@ -535,9 +555,8 @@ class ParserWorker(threading.Thread):
                 self.is_idle = True
         finally:
             self.is_idle = True
-            self._close_owned_resources()
-            if self._on_exit is not None:
-                try:
+            try:
+                self._close_owned_resources()
+            finally:
+                if self._on_exit is not None:
                     self._on_exit()
-                except Exception:
-                    pass
