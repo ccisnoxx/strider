@@ -4,6 +4,7 @@ import uuid
 
 import pytest
 
+from fixtures_kubernetes import job_transport
 from test_phase2_control_plane import local_redis_p2  # noqa: F401
 from strider.control.execution import KubernetesJobExecutionBackend
 from strider.control.models import RunRecord, RunStatus
@@ -43,7 +44,7 @@ def start_job(store, *, stop_during_spawn=False):
         field = "succeeded" if state["phase"] == "finished" else "active"
         return 200, {"status": {field: 1}}
 
-    backend = KubernetesJobExecutionBackend("unused-image", api_transport=transport)
+    backend = KubernetesJobExecutionBackend("unused-image", api_transport=job_transport(transport))
     supervisor = WorkerSupervisor(
         store, queue, {"example": "example:target"}, host_id="same-host",
         execution_backend=backend, owner_lease_seconds=2, grace_period_seconds=0,

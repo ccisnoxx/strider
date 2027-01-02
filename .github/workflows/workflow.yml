@@ -258,7 +258,7 @@ jobs:
           pkg_lua = pkg_dir / 'queue' / 'lua'
           lua_files = sorted(p.name for p in pkg_lua.glob('*.lua'))
           expected = sorted(p.name for p in src_lua.glob('*.lua'))
-          assert len(expected) == 15 and lua_files == expected, f'Lua inventory: {expected=}, {lua_files=}'
+          assert len(expected) == 19 and lua_files == expected, f'Lua inventory: {expected=}, {lua_files=}'
           for name in lua_files:
               assert (pkg_lua / name).read_bytes() == (src_lua / name).read_bytes(), f'Lua content differs: {name}'
           js_files = sorted(p.name for p in (pkg_dir / 'utils' / 'js').glob('*'))
@@ -300,7 +300,7 @@ jobs:
           pkg_lua = pkg_dir / 'queue' / 'lua'
           lua_files = sorted(p.name for p in pkg_lua.glob('*.lua'))
           expected = sorted(p.name for p in src_lua.glob('*.lua'))
-          assert len(expected) == 15 and lua_files == expected, f'Lua inventory: {expected=}, {lua_files=}'
+          assert len(expected) == 19 and lua_files == expected, f'Lua inventory: {expected=}, {lua_files=}'
           for name in lua_files:
               assert (pkg_lua / name).read_bytes() == (src_lua / name).read_bytes(), f'Lua content differs: {name}'
           assert (pkg_dir / 'templates' / 'project_template' / 'setting.py').is_file()

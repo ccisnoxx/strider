@@ -25,18 +25,8 @@ local error_msg = ARGV[4] or ""
 local force_dead = ARGV[5] == "1"
 local dead_ttl = tonumber(ARGV[6]) or 0
 
-local lease_raw = redis.call("HGET", lease_key, request_id)
-if not lease_raw then
-    return 0
-end
-
-local lease_obj = cjson.decode(lease_raw)
-if lease_obj.lease_token ~= supplied_token then
-    return 0
-end
-
-local t = redis.call("TIME")
-local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
+local lease, _, now = worker_lease(lease_key, request_id, supplied_token)
+if not lease then return 0 end
 
 redis.call("ZREM", processing_key, request_id)
 redis.call("HDEL", lease_key, request_id)

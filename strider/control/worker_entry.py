@@ -14,6 +14,7 @@ Each OS process runs strictly one Spider Run:
 """
 
 import argparse
+from contextlib import ExitStack
 import importlib
 import json
 import os
@@ -24,6 +25,7 @@ import threading
 import time
 from typing import Any, Callable, Dict, Optional, Tuple
 
+from strider.control.cooperation import cooperative_delivery_complete
 from strider.control.models import RunStatus
 from strider.control.process_identity import get_process_birth_time
 from strider.control.recovery import (
@@ -88,6 +90,8 @@ def connect_worker_store(store_config: Optional[Dict[str, Any]]):
         return None, None
     try:
         import redis
+        from strider.control.history import RecoveryHistory, receipt_paths_from_environment
+        from strider.control.receipt_registry import REGISTRY_URLS, registry_from_environment, registry_options
         from strider.control.store import RedisRunStore
 
         conn_kwargs: Dict[str, Any] = {
@@ -110,6 +114,7 @@ def connect_worker_store(store_config: Optional[Dict[str, Any]]):
         ):
             if key in store_config and store_config[key] is not None:
                 conn_kwargs[key] = store_config[key]
+        client: redis.Redis | redis.RedisCluster
         if store_config.get("cluster_nodes"):
             from redis.cluster import ClusterNode, RedisCluster
 
@@ -134,7 +139,50 @@ def connect_worker_store(store_config: Optional[Dict[str, Any]]):
         else:
             client = redis.Redis(**conn_kwargs)
         namespace = str(store_config.get("namespace") or "sc")
-        return RedisRunStore(client, namespace=namespace), client
+        # 见证地址只由 Worker 所在环境配置，不从激活信封读取或回传连接参数。
+        witness_url = os.environ.get("STRIDER_RECOVERY_WITNESS_URL")
+        history_path = os.environ.get("STRIDER_RECOVERY_HISTORY_PATH")
+        anchor_path = os.environ.get("STRIDER_RECOVERY_ANCHOR_PATH") or None
+        minimum = os.environ.get("STRIDER_RECOVERY_HISTORY_CHECKPOINT")
+        checkpoint_path = os.environ.get("STRIDER_RECOVERY_CHECKPOINT_PATH")
+        floor_path: str | tuple[str, ...] | None = os.environ.get("STRIDER_RECOVERY_FLOOR_PATH")
+        floor_paths = os.environ.get("STRIDER_RECOVERY_FLOOR_PATHS")
+        receipt_paths = receipt_paths_from_environment()
+        roles = [role for role, url in REGISTRY_URLS.items() if url in os.environ]
+        inherited = store_config.get("recovery_history_checkpoint")
+        if "recovery_history_checkpoint" in store_config and (not isinstance(inherited, str) or not inherited):
+            client.close()
+            raise ValueError("Worker 继承的历史检查点无效")
+        needs_history = bool(roles or receipt_paths) or any(value is not None for value in (
+            anchor_path, minimum, checkpoint_path, inherited, floor_path, floor_paths,
+        ))
+        if not witness_url and not history_path and not needs_history:
+            return RedisRunStore(client, namespace=namespace), client
+        with ExitStack() as clients:
+            clients.callback(client.close)
+            if not witness_url or (needs_history and not history_path):
+                raise ValueError("Worker 库外历史、链头和见证配置不完整")
+            if floor_paths is not None:
+                paths = json.loads(floor_paths)
+                if floor_path is not None or not isinstance(paths, list):
+                    raise ValueError("Worker 可信下限路径配置冲突或格式无效")
+                floor_path = tuple(paths)
+            try:
+                witness = redis.Redis.from_url(
+                    witness_url, decode_responses=True, socket_timeout=3.0, socket_connect_timeout=3.0,
+                )
+            except (TypeError, ValueError):
+                raise ValueError("Worker 见证库连接配置无效") from None
+            clients.callback(witness.close)
+            registries = {role: clients.enter_context(registry_from_environment(role)) for role in roles}
+            store = RedisRunStore(
+                client, namespace=namespace, recovery_witness=witness,
+                recovery_history=RecoveryHistory(
+                    history_path, anchor_path=anchor_path, minimum_checkpoint=minimum, checkpoint_path=checkpoint_path,
+                    inherited_checkpoint=inherited, floor_path=floor_path, **receipt_paths, **registry_options(registries),
+                ) if history_path else None,
+            )
+            return store, clients.pop_all()
     except Exception as exc:
         log.warning(
             "Worker failed to connect to RunStore for heartbeat/receipt: %s",
@@ -215,14 +263,23 @@ def _extract_result_and_executor(obj: Any) -> Tuple[Optional[Dict[str, Any]], An
     return run_result_dict, exec_ref
 
 
+def _abort_recovery(recovery: RecoverySeedStream) -> None:
+    try:
+        recovery.abort()
+    except Exception as exc:
+        log.warning("Worker 取消传播未确认，需按本次执行身份对账: %s", redact_exception(exc))
+
+
 def _execute_worker_detailed(
     target_spec: str,
     run_id: str,
     parameters: Dict[str, Any],
     *, recovery: Optional[RecoverySeedStream] = None,
+    authority_lost: Optional[threading.Event] = None,
 ) -> Tuple[int, RunStatus, Optional[str], Optional[Dict[str, Any]]]:
     stop_event = threading.Event()
     signal_received = [False]
+    stop_confirmed = False
     active_executor: Dict[str, Optional[Any]] = {"obj": None}
     relay_done = threading.Event()
 
@@ -230,23 +287,36 @@ def _execute_worker_detailed(
         # Strictly async-signal-safe: lock-free flag only (no logging I/O, no Event/Lock calls)
         signal_received[0] = True
 
+    def stopping() -> bool:
+        return stop_confirmed or signal_received[0] or (authority_lost is not None and authority_lost.is_set())
+
+    def rejected_by_stop(exc: Exception) -> bool:
+        if recovery is None or not isinstance(exc, RecoveryRejectedError):
+            return False
+        if stopping():
+            return True
+        try:
+            return recovery.stopped_by_control(recovery.store.get(run_id))
+        except Exception as query_error:
+            log.warning("无法确认本代停止请求 run_id=%s: %s", run_id, redact_exception(query_error))
+            return False
+
     def _signal_relay_loop() -> None:
-        stopped_obj_id: Optional[int] = None
         while not relay_done.wait(0.02):
-            if signal_received[0]:
-                if not stop_event.is_set():
-                    stop_event.set()
-                obj_ref = active_executor.get("obj")
-                if (
-                    obj_ref is not None
-                    and id(obj_ref) != stopped_obj_id
-                    and hasattr(obj_ref, "stop")
-                ):
-                    stopped_obj_id = id(obj_ref)
-                    try:
-                        obj_ref.stop()
-                    except Exception:
-                        pass
+            if stopping():
+                stop_event.set()
+                if recovery is not None:
+                    recovery.cancel()
+                obj_ref = active_executor["obj"]
+                if obj_ref is not None:
+                    if hasattr(obj_ref, "stop"):
+                        try:
+                            obj_ref.stop()
+                        except Exception as exc:
+                            log.warning("Worker 停止异常 run_id=%s: %s", run_id, redact_exception(exc))
+                    if recovery is not None:
+                        _abort_recovery(recovery)
+                    return
 
     installed_signals = []
     if threading.current_thread() is threading.main_thread():
@@ -270,7 +340,7 @@ def _execute_worker_detailed(
     run_result_dict: Optional[Dict[str, Any]] = None
     exec_ref: Any = None
     try:
-        if stop_event.is_set() or signal_received[0]:
+        if stop_event.is_set() or stopping():
             stop_event.set()
             return 0, RunStatus.STOPPED, None, None
         target = _load_target(target_spec)
@@ -305,17 +375,17 @@ def _execute_worker_detailed(
                 stop_event=stop_event, run_context=context,
             )
             recovery.bind(obj)
-        active_executor["obj"] = obj
-
-        if stop_event.is_set() or signal_received[0]:
+        # 发布对象前由当前线程负责停止，发布后只由 relay 调用 stop()。
+        if stop_event.is_set() or stopping():
             stop_event.set()
             if obj is not None and hasattr(obj, "stop"):
                 obj.stop()
             return 0, RunStatus.STOPPED, None, None
 
+        active_executor["obj"] = obj
         if recovery is not None:
             obj.run_blocking(seed=recovery.context.should_seed)
-            if not recovery.complete and not signal_received[0]:
+            if not recovery.complete and not stopping():
                 raise RecoveryRejectedError("Worker 未确认投种完成")
         elif isinstance(obj, RuntimeExecutor):
             obj.run_blocking()
@@ -329,10 +399,12 @@ def _execute_worker_detailed(
         exit_code = exc.exit_code
         error_msg = redacted
     except Exception as exc:
-        redacted = redact_exception(exc)
-        log.error("Worker fatal error for run_id=%s: %s", run_id, redacted)
-        exit_code = 1
-        error_msg = redacted
+        stop_confirmed = rejected_by_stop(exc)
+        if not stop_confirmed:
+            redacted = redact_exception(exc)
+            log.error("Worker fatal error for run_id=%s: %s", run_id, redacted)
+            exit_code = 1
+            error_msg = redacted
     finally:
         relay_done.set()
         relay_thread.join(timeout=0.5)
@@ -356,19 +428,26 @@ def _execute_worker_detailed(
             if exec_ref is None:
                 exec_ref = post_exec
 
-    if signal_received[0]:
+    if stopping():
         return exit_code, RunStatus.STOPPED, error_msg, run_result_dict
     if exit_code == 0:
         if recovery is not None and run_result_dict is None:
             return 1, RunStatus.FAILED, "恢复执行缺少运行结果", None
         if run_result_dict is not None:
+            if recovery is not None:
+                try:
+                    if recovery.group:
+                        if not cooperative_delivery_complete(run_result_dict):
+                            return 1, RunStatus.FAILED, "协作成员缺少完整交付证据", run_result_dict
+                        run_result_dict["cooperation_seal"] = recovery.seal_acks()
+                        return 0, RunStatus.SUCCEEDED, None, run_result_dict
+                    recovery.verify_completion()
+                except Exception as exc:
+                    if rejected_by_stop(exc):
+                        return 0, RunStatus.STOPPED, None, run_result_dict
+                    return 1, RunStatus.FAILED, redact_exception(exc), run_result_dict
             delivery_status = str(run_result_dict.get("delivery_status") or "complete")
             if delivery_status == "complete" and not run_result_dict.get("pending_events"):
-                if recovery is not None and recovery.group:
-                    try:
-                        run_result_dict["cooperation_seal"] = recovery.seal_acks()
-                    except Exception as exc:
-                        return 1, RunStatus.FAILED, redact_exception(exc), run_result_dict
                 return 0, RunStatus.SUCCEEDED, None, run_result_dict
             allow_partial = bool(
                 getattr(
@@ -475,7 +554,11 @@ def _perform_activation_handshake(
         or int(activate_msg.get("owner_epoch", -1)) != owner_epoch
     ):
         return None
-
+    if "recovery_history_checkpoint" in activate_msg:
+        config = envelope.get("store_config")
+        if not isinstance(config, dict) or "recovery_history_checkpoint" in config:
+            return None
+        config["recovery_history_checkpoint"] = activate_msg["recovery_history_checkpoint"]
     return envelope
 
 
@@ -552,7 +635,7 @@ def main(argv=None) -> None:
 
     worker_store, redis_client = _connect_worker_store(store_config)
     if args.docker_activation is not None:
-        if worker_store is None or not activation_token or not docker_ref:
+        if worker_store is None or envelope is None or not activation_token or not docker_ref:
             sys.exit(2)
         try:
             plan_kind = next((name for name in ("run_context", "cooperation") if name in envelope), "")
@@ -573,6 +656,19 @@ def main(argv=None) -> None:
         except BaseException:
             redis_client.close()
             raise
+    local_activation = bool(envelope and envelope.get("local_activation") and not docker_ref)
+    if local_activation:
+        try:
+            if (worker_store is None or not activation_token or not worker_store._begin_local_worker(
+                args.run_id, activation_token, owner_epoch, os.getpid(),
+            )):
+                sys.exit(2)
+        except BaseException:
+            if redis_client is not None:
+                redis_client.close()
+            raise
+
+    authority_lost = threading.Event()
     hb_stop = threading.Event()
     hb_thread: Optional[threading.Thread] = None
 
@@ -580,15 +676,19 @@ def main(argv=None) -> None:
         def _heartbeat_loop() -> None:
             while not hb_stop.wait(heartbeat_interval):
                 try:
-                    worker_store.record_worker_heartbeat(
+                    accepted = worker_store.record_worker_heartbeat(
                         args.run_id,
                         activation_token=activation_token,
                         owner_epoch=owner_epoch, execution_ref=docker_ref,
                     )
-                except Exception:
-                    pass
+                except Exception as exc:
+                    log.warning("Worker 心跳暂未确认 run_id=%s: %s", args.run_id, redact_exception(exc))
+                    continue
+                if not accepted:
+                    authority_lost.set()
+                    return
 
-        if docker_ref is None:
+        if docker_ref is None and not local_activation:
             try:
                 worker_store.record_worker_heartbeat(
                     args.run_id,
@@ -605,8 +705,8 @@ def main(argv=None) -> None:
         hb_thread.start()
 
     exit_code = 1
-    # SystemExit 等可能以其它退出码离开。Docker 未取得实际结果时只保留 inspect 证据。
-    terminal_status = None if docker_ref else RunStatus.FAILED
+    # SystemExit 等可能以其它退出码离开，只有真正返回的结果才能生成业务回执。
+    terminal_status = None
     terminal_error: Optional[str] = None
     run_result_dict: Optional[Dict[str, Any]] = None
     try:
@@ -625,14 +725,13 @@ def main(argv=None) -> None:
                 worker_store, context, owner_epoch, activation_token, parameters, execution_ref=docker_ref,
             )
         exit_code, terminal_status, terminal_error, run_result_dict = (
-            _execute_worker_detailed(args.target, args.run_id, parameters, recovery=recovery)
+            _execute_worker_detailed(
+                args.target, args.run_id, parameters, recovery=recovery, authority_lost=authority_lost,
+            )
         )
     finally:
         if recovery is not None and terminal_status != RunStatus.SUCCEEDED:
-            try:
-                recovery.abort()
-            except Exception as exc:
-                log.warning("协作中断未确认，需按成员和代次核对: %s", redact_exception(exc))
+            _abort_recovery(recovery)
         hb_stop.set()
         if hb_thread is not None and hb_thread.is_alive():
             hb_thread.join(timeout=1.0)
@@ -641,7 +740,7 @@ def main(argv=None) -> None:
         # recovers true exit_code, SUCCEEDED/STOPPED/FAILED status, and delivery RunResult.
         if worker_store is not None and activation_token and terminal_status is not None:
             try:
-                _, accepted = worker_store.record_worker_terminal(
+                current, accepted = worker_store.record_worker_terminal(
                     args.run_id,
                     activation_token=activation_token,
                     owner_epoch=owner_epoch,
@@ -653,6 +752,14 @@ def main(argv=None) -> None:
                 )
                 if not accepted:
                     log.warning("Worker 终态回执未获确认 run_id=%s", args.run_id)
+                    if recovery is not None and terminal_status == RunStatus.SUCCEEDED:
+                        # STOP 可能在业务结束和终态写入之间先提交。明确拒绝后不能再用文件补签成功。
+                        _abort_recovery(recovery)
+                        if recovery.stopped_by_control(current):
+                            terminal_status = RunStatus.STOPPED
+                        else:
+                            terminal_status, exit_code = RunStatus.FAILED, 1
+                            terminal_error = "控制端已拒绝本次执行的成功回执"
             except Exception as exc:
                 log.warning(
                     "Worker failed to persist terminal receipt to RunStore for run_id=%s: %s",

@@ -18,6 +18,7 @@ from strider.control.flask_app import (
     RedisSlidingWindowRateLimiter,
     create_control_app,
 )
+from strider.control.history import RecoveryHistory
 from strider.control.models import (
     ActivationStage,
     AdminRunView,
@@ -88,6 +89,7 @@ __all__ = [
     "ProcessIdentity",
     "PublicRunView",
     "QuotaExceededError",
+    "RecoveryHistory",
     "RecoveryPlan",
     "RunContext",
     "RecoveryRejectedError",

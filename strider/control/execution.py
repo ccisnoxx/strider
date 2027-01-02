@@ -7,8 +7,8 @@ local-host subprocesses so deployments can run workers under:
 - `LocalProcessExecutionBackend`: local OS subprocess with two-phase activation
   handshake and OS birth-time PID verification (default, zero behavior regression).
 - `DockerExecutionBackend`: isolated Docker containers (`supports_remote_termination=True`).
-- `KubernetesJobExecutionBackend`: Kubernetes `batch/v1` Jobs with cascading
-  background deletion (`supports_remote_termination=True`).
+- `KubernetesJobExecutionBackend`: Kubernetes `batch/v1` Jobs with UID-bound
+  cascading deletion (`supports_remote_termination=True`).
 - `HostAgentExecutionBackend`: HMAC-SHA256 signed HTTP protocol for remote bare-metal
   / VM host agents with timestamp & nonce replay protection
   (`supports_remote_termination=True`).
@@ -88,6 +88,7 @@ class SpawnedExecution:
     ready_file: Optional[str] = None
     receipt_file: Optional[str] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
+    history_checkpoint: Optional[str] = field(default=None, repr=False)
 
 
 class ExecutionState(str, Enum):
@@ -112,6 +113,10 @@ class ExecutionProbeResult:
     state: Optional[ExecutionState] = None
     container_id: Optional[str] = None
     finished_at: Optional[str] = None
+    execution_ref: Optional[str] = None
+    pid: Optional[int] = None
+    process_birth_time: Optional[float] = None
+    unreachable: bool = False
 
     @property
     def resolved_state(self) -> ExecutionState:
@@ -133,6 +138,7 @@ class TerminateResult:
     terminated: bool
     verified: bool
     reason: str = ""
+    unreachable: bool = False
 
 
 class ExecutionBackend(ABC):
@@ -242,16 +248,7 @@ class ExecutionBackend(ABC):
         grace_period_seconds: float = 5.0,
     ) -> TerminateResult:
         """Terminate a locally tracked SpawnedExecution handle."""
-        synthetic = RunRecord(
-            run_id=run_id or str(execution.metadata.get("run_id") or ""),
-            spider_name="",
-            pid=execution.pid,
-            host_id=execution.metadata.get("host_id"),
-            process_birth_time=execution.process_birth_time,
-            execution_backend=execution.execution_backend,
-            execution_ref=execution.execution_ref,
-        )
-        return self.terminate(synthetic, grace_period_seconds=grace_period_seconds)
+        return self.terminate(_execution_record(execution, run_id), grace_period_seconds=grace_period_seconds)
 
     def cleanup(self, execution: SpawnedExecution) -> None:
         """Release temporary local files/resources associated with `execution`."""
@@ -495,16 +492,10 @@ class LocalProcessExecutionBackend(ExecutionBackend):
         proc = execution.proc
         if proc is None:
             return
-        activate_line = (
-            safe_dumps(
-                {
-                    "action": "ACTIVATE",
-                    "activation_token": activation_token,
-                    "owner_epoch": owner_epoch,
-                }
-            )
-            + "\n"
-        ).encode("utf-8")
+        message: Dict[str, Any] = dict(action="ACTIVATE", activation_token=activation_token, owner_epoch=owner_epoch)
+        if execution.history_checkpoint is not None:
+            message["recovery_history_checkpoint"] = execution.history_checkpoint
+        activate_line = (safe_dumps(message) + "\n").encode("utf-8")
         try:
             if proc.stdin is not None:
                 proc.stdin.write(activate_line)
@@ -691,13 +682,73 @@ def _default_command_runner(
     )
 
 
+class RemoteLaunchRejected(RuntimeError):
+    """后端明确拒绝创建，未产生本代执行。超时或响应不明不能抛此异常。"""
+
+
+class RemoteLaunchPending(RuntimeError):
+    """异步受理返回了查找引用，实际创建仍未确认。"""
+
+    def __init__(self, execution: SpawnedExecution):
+        super().__init__("远端创建已受理，等待核实")
+        self.execution = execution
+
+
+def _execution_record(execution: SpawnedExecution, run_id: str = "") -> RunRecord:
+    return RunRecord(
+        run_id=run_id or str(execution.metadata.get("run_id") or ""),
+        spider_name="", host_id=execution.metadata.get("host_id"),
+        owner_epoch=int(execution.metadata.get("owner_epoch", 0)),
+        pid=execution.pid, process_birth_time=execution.process_birth_time,
+        execution_backend=execution.execution_backend, execution_ref=execution.execution_ref,
+    )
+
+
+def _unknown(reason: str) -> ExecutionProbeResult:
+    return ExecutionProbeResult(True, False, reason=reason, state=ExecutionState.UNKNOWN)
+
+
+def _output(value: Any) -> str:
+    if isinstance(value, (bytes, bytearray)):
+        return value.decode("utf-8", errors="replace").strip()
+    return str(value or "").strip()
+
+
+class _RemoteExecutionBackend(ExecutionBackend):
+    @property
+    def supports_remote_termination(self) -> bool:
+        return True
+
+    def _probe_handle(self, execution: SpawnedExecution) -> ExecutionProbeResult:
+        return self.probe(_execution_record(execution))
+
+    def poll_status(self, execution: SpawnedExecution) -> Optional[ExecutionProbeResult]:
+        result = self._probe_handle(execution)
+        if result.alive or not result.verified or result.resolved_state in (
+            ExecutionState.RUNNING, ExecutionState.UNKNOWN,
+        ):
+            return None
+        return result
+
+    def poll_local(self, execution: SpawnedExecution) -> Optional[int]:
+        result = self.poll_status(execution)
+        if result is None:
+            return None
+        return -1 if result.exit_code is None else result.exit_code
+
+
+def _container_missing(stderr: str) -> bool:
+    return bool(re.search(r"\bno such (?:container|object)\b", stderr, re.IGNORECASE))
+
+
 @dataclass
 class _DockerExecution(SpawnedExecution):
     activation_input: Optional[bytes] = field(default=None, repr=False)
-    activation_timeout: float = 0.0
+    activation_deadline: float = 0.0
+    activation_lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 
 
-class DockerExecutionBackend(ExecutionBackend):
+class DockerExecutionBackend(_RemoteExecutionBackend):
     """
     Docker execution with identity-bound inspection before container cleanup.
     """
@@ -724,10 +775,6 @@ class DockerExecutionBackend(ExecutionBackend):
     @property
     def backend_name(self) -> str:
         return "docker"
-
-    @property
-    def supports_remote_termination(self) -> bool:
-        return True
 
     def _explicit_container_name(self) -> Optional[str]:
         args = self.extra_run_args
@@ -809,31 +856,29 @@ class DockerExecutionBackend(ExecutionBackend):
         else:
             cmd.extend(["--params-json", safe_dumps(bootstrap_envelope.get("parameters") or {})])
         res = self._runner(cmd, None, self.command_timeout_seconds)
+        deadline = time.monotonic() + activation_timeout_seconds
         if res.returncode != 0:
-            err_txt = (
-                res.stderr.decode("utf-8", errors="replace")
-                if isinstance(res.stderr, (bytes, bytearray))
-                else str(res.stderr or "")
-            )
-            raise RuntimeError(f"docker run failed (rc={res.returncode}): {err_txt.strip()}")
-        out_txt = (
-            res.stdout.decode("utf-8", errors="replace")
-            if isinstance(res.stdout, (bytes, bytearray))
-            else str(res.stdout or "")
-        )
-        container_id = out_txt.strip().splitlines()[-1].strip() if out_txt.strip() else ""
-        if not container_id or ((managed or bootstrap_envelope.get("require_container_id"))
+            message = _output(res.stderr)
+            if not managed and not bootstrap_envelope.get("require_container_id") and (
+                message.lower() == "conflict" or "container name" in message.lower() and "already in use" in message.lower()
+            ):
+                raise RemoteLaunchRejected("Docker container name conflict")
+            raise RuntimeError(f"docker run failed (rc={res.returncode}): {message}")
+        out_txt = _output(res.stdout)
+        container_id = out_txt.splitlines()[-1].strip() if out_txt else ""
+        if not container_id or ((managed or self._runner is _default_command_runner
+                                 or bootstrap_envelope.get("require_container_id"))
                                 and not re.fullmatch(r"[0-9a-f]{64}", container_id)):
             raise RuntimeError("docker run did not return a valid container ID")
         ref = f"docker:{container_id}"
         payload = None
         if managed:
             # 返回值只是候选 ID，核对同代标签后才允许将它绑定到控制记录。
-            observed = self.probe(RunRecord(
+            observed = self._inspect(RunRecord(
                 run_id=run_id, spider_name="", owner_epoch=owner_epoch,
                 activation_token=activation_token, execution_backend=self.backend_name,
                 execution_ref=ref, launch_pending=True,
-            ))
+            ), timeout=min(self.command_timeout_seconds, activation_timeout_seconds))
             if not observed.verified or not observed.alive or observed.container_id != container_id:
                 raise RuntimeError("Docker 创建结果与本代启动意图不符或不可核实")
             # 业务参数只从 Worker 报到时核准的原控制记录取得。
@@ -848,50 +893,48 @@ class DockerExecutionBackend(ExecutionBackend):
         return _DockerExecution(
             execution_backend=self.backend_name, execution_ref=ref,
             metadata={"run_id": run_id, "owner_epoch": owner_epoch},
-            activation_input=payload, activation_timeout=activation_timeout_seconds,
+            activation_input=payload, activation_deadline=deadline,
         )
 
     def activate(self, execution: SpawnedExecution, *, activation_token: str, owner_epoch: int) -> None:
-        if not isinstance(execution, _DockerExecution) or execution.activation_input is None:
+        if not isinstance(execution, _DockerExecution):
             return
-        if execution.metadata["owner_epoch"] != owner_epoch or not execution.execution_ref:
-            raise ValueError("Docker 激活代次或执行引用不符")
-        payload, execution.activation_input = execution.activation_input, None
+        with execution.activation_lock:
+            payload = execution.activation_input
+            if payload is None:
+                return
+            envelope = json.loads(payload)
+            ref = envelope["execution_ref"]
+            if (type(owner_epoch) is not int or type(envelope["owner_epoch"]) is not int
+                    or owner_epoch != execution.metadata["owner_epoch"] or owner_epoch != envelope["owner_epoch"]
+                    or activation_token != envelope["activation_token"] or ref != execution.execution_ref
+                    or execution.metadata["run_id"] != envelope["run_id"]):
+                raise ValueError("Docker 激活身份与已核实的执行不符")
+            if execution.history_checkpoint is not None:
+                envelope["store_config"]["recovery_history_checkpoint"] = execution.history_checkpoint
+                payload = safe_dumps(envelope).encode("utf-8")
+            # 即使 exec 回执丢失，也不能让并发调用再次投递。
+            execution.activation_input = None
+        remaining = execution.activation_deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Docker 激活窗口已过期")
         cmd = [
-            self.docker_bin, "exec", "-i", execution.execution_ref[7:],
+            self.docker_bin, "exec", "-i", ref[7:],
             self.python_executable, "-m", "strider.control.docker_activation",
-            hashlib.sha256(activation_token.encode()).hexdigest(), str(execution.activation_timeout),
+            hashlib.sha256(activation_token.encode()).hexdigest(), str(remaining),
         ]
         try:
-            sent = self._runner(cmd, payload, min(self.command_timeout_seconds, execution.activation_timeout))
+            sent = self._runner(cmd, payload, min(self.command_timeout_seconds, remaining))
         except (OSError, subprocess.TimeoutExpired):
             sent = None
         if sent is None or sent.returncode != 0:
             # 交付后可能只丢失响应。原句柄已经登记，继续 inspect，不能重新启动或补发。
             log.warning("Docker 激活送达未确认，按原执行核对 %s", execution.execution_ref)
 
-    def poll_status(self, execution: SpawnedExecution) -> Optional[ExecutionProbeResult]:
-        probe_res = self.probe(
-            RunRecord(
-                run_id=str(execution.metadata.get("run_id") or ""),
-                spider_name="",
-                execution_backend=self.backend_name,
-                execution_ref=execution.execution_ref,
-                owner_epoch=int(execution.metadata.get("owner_epoch", 0)),
-            )
-        )
-        if not probe_res.alive and probe_res.verified:
-            return probe_res
-        return None
-
-    def poll_local(self, execution: SpawnedExecution) -> Optional[int]:
-        probe_res = self.poll_status(execution)
-        if probe_res is None:
-            return None
-        # Never fabricate exit code 0 when a container disappeared without an authoritative exit code
-        return -1 if probe_res.exit_code is None else probe_res.exit_code
-
     def probe(self, record: RunRecord) -> ExecutionProbeResult:
+        return self._inspect(record, timeout=self.command_timeout_seconds)
+
+    def _inspect(self, record: RunRecord, *, timeout: float) -> ExecutionProbeResult:
         cid = self._container_id_from_ref(record.execution_ref)
         if not cid:
             return ExecutionProbeResult(
@@ -911,40 +954,16 @@ class DockerExecutionBackend(ExecutionBackend):
                     cid,
                 ],
                 None,
-                self.command_timeout_seconds,
+                timeout,
             )
         except Exception as exc:
-            return ExecutionProbeResult(
-                alive=True,
-                verified=False,
-                reason=f"docker_error:{redact_exception(exc)}",
-                state=ExecutionState.UNKNOWN,
-            )
-        stderr_txt = (
-            res.stderr.decode("utf-8", errors="replace")
-            if isinstance(res.stderr, (bytes, bytearray))
-            else str(res.stderr or "")
-        )
+            return _unknown(f"docker_error:{redact_exception(exc)}")
         if res.returncode != 0:
-            if "no such" in stderr_txt.lower() or "not found" in stderr_txt.lower():
-                return ExecutionProbeResult(
-                    alive=False,
-                    verified=True,
-                    exit_code=None,
-                    reason="container_not_found",
-                    state=ExecutionState.LOST,
-                )
-            return ExecutionProbeResult(
-                alive=True,
-                verified=False,
-                reason=f"docker_inspect_failed:{stderr_txt.strip()}",
-                state=ExecutionState.UNKNOWN,
-            )
-        stdout_txt = (
-            res.stdout.decode("utf-8", errors="replace")
-            if isinstance(res.stdout, (bytes, bytearray))
-            else str(res.stdout or "")
-        ).strip()
+            stderr = _output(res.stderr)
+            if _container_missing(stderr):
+                return ExecutionProbeResult(False, True, reason="container_not_found", state=ExecutionState.LOST)
+            return _unknown(f"docker_inspect_failed:{stderr}")
+        stdout_txt = _output(res.stdout)
         # 旧 runner 的二字段输出只能说明存活，不能生成退出证明。
         if re.fullmatch(r"true\|-?[0-9]+", stdout_txt) and not record.launch_pending:
             return ExecutionProbeResult(True, True, reason="running")
@@ -966,7 +985,7 @@ class DockerExecutionBackend(ExecutionBackend):
                 return unknown
         elif cid != actual:
             return unknown
-        if running is True:
+        if running is True and status == "running":
             return ExecutionProbeResult(True, True, reason="running", container_id=actual)
         if (running is not False or status != "exited" or type(code) is not int
                 or not isinstance(finish, str)):
@@ -979,12 +998,16 @@ class DockerExecutionBackend(ExecutionBackend):
     def terminate(
         self, record: RunRecord, *, grace_period_seconds: float = 5.0
     ) -> TerminateResult:
+        if record.launch_pending:
+            return TerminateResult(False, False, "docker_launch_identity_pending")
         cid = self._container_id_from_ref(record.execution_ref)
         if not cid:
             return TerminateResult(
                 terminated=False, verified=False, reason="missing_container_ref"
             )
         grace_int = max(1, int(round(grace_period_seconds)))
+        if self._runner is _default_command_runner and not re.fullmatch(r"[0-9a-f]{64}", cid):
+            return TerminateResult(False, False, "docker_unbound_container_id")
         if re.fullmatch(r"[0-9a-f]{64}", cid):
             # 保留实际容器供 inspect。终止信号的结果不能代替退出观测。
             try:
@@ -1023,12 +1046,8 @@ class DockerExecutionBackend(ExecutionBackend):
                 verified=False,
                 reason=f"docker_error:{redact_exception(exc)}",
             )
-        stderr_txt = (
-            rm_res.stderr.decode("utf-8", errors="replace")
-            if isinstance(rm_res.stderr, (bytes, bytearray))
-            else str(rm_res.stderr or "")
-        )
-        if rm_res.returncode == 0 or "no such" in stderr_txt.lower() or "not found" in stderr_txt.lower():
+        stderr_txt = _output(rm_res.stderr)
+        if rm_res.returncode == 0 or _container_missing(stderr_txt):
             return TerminateResult(
                 terminated=True, verified=True, reason="docker_removed"
             )
@@ -1042,11 +1061,17 @@ class DockerExecutionBackend(ExecutionBackend):
         """只移除已完成持久化与释放的实际容器，不强制删除运行中的对象。"""
         if not re.fullmatch(r"[0-9a-f]{64}", container_id):
             raise ValueError("需要完整容器 ID")
-        result = self._runner(
-            [self.docker_bin, "rm", container_id], None, self.command_timeout_seconds,
-        )
-        if result.returncode:
-            log.warning("Docker 已退出容器清理未确认 id=%s", container_id)
+        # rm 回执可能丢失。只按已出证的完整 ID 重试一次，清理失败不回滚已释放的运行。
+        for _ in range(2):
+            try:
+                result = self._runner(
+                    [self.docker_bin, "rm", container_id], None, self.command_timeout_seconds,
+                )
+                if not result.returncode or _container_missing(_output(result.stderr)):
+                    return
+            except (OSError, subprocess.SubprocessError):
+                continue
+        log.warning("Docker 已退出容器清理未确认 id=%s", container_id)
 
 
 K8sApiTransport = Callable[
@@ -1055,17 +1080,51 @@ K8sApiTransport = Callable[
 
 
 def _sanitize_k8s_job_name(prefix: str, run_id: str, owner_epoch: int) -> str:
-    raw = f"{prefix}{run_id}-e{owner_epoch}".lower()
-    cleaned = re.sub(r"[^a-z0-9-]+", "-", raw).strip("-")
-    if not cleaned:
-        cleaned = f"strider-job-{owner_epoch}"
-    if len(cleaned) > 63:
-        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
-        cleaned = f"{cleaned[:54].rstrip('-')}-{digest}"
+    raw = f"{prefix}{run_id}-e{owner_epoch}"
+    cleaned = re.sub(r"[^a-z0-9-]+", "-", raw.lower()).strip("-")
+    if len(cleaned) > 63 or cleaned != raw:
+        digest = hashlib.sha256(raw.encode()).hexdigest()[:12]
+        cleaned = f"{cleaned[:50].rstrip('-')}-{digest}"
     return cleaned
 
 
-class KubernetesJobExecutionBackend(ExecutionBackend):
+def _job_label(run_id: str) -> str:
+    if re.fullmatch(r"[A-Za-z0-9](?:[-_.A-Za-z0-9]{0,61}[A-Za-z0-9])?", run_id):
+        return run_id
+    return hashlib.sha256(run_id.encode()).hexdigest()[:63]
+
+
+def _job_status(status: Any, ref: str) -> ExecutionProbeResult:
+    if not isinstance(status, dict):
+        return _unknown("invalid_job_status")
+    counts = [status.get(key, 0) for key in ("active", "terminating", "succeeded", "failed")]
+    if any(type(value) is not int or value < 0 for value in counts):
+        return _unknown("invalid_job_counts")
+    active, terminating = counts[:2]
+    conditions = status.get("conditions", [])
+    if not isinstance(conditions, list):
+        return _unknown("invalid_job_conditions")
+    terminal = set()
+    for condition in conditions:
+        if (not isinstance(condition, dict) or not isinstance(condition.get("type"), str)
+                or condition.get("status") not in ("True", "False", "Unknown")):
+            return _unknown("invalid_job_condition")
+        if condition["status"] == "True" and condition["type"] in ("Complete", "Failed"):
+            terminal.add(condition["type"])
+    if len(terminal) > 1:
+        return _unknown("conflicting_job_conditions")
+    # Pod 计数可与重试、终止交叠，只有 Job 终态条件可确认结果。
+    if terminal and not active and not terminating:
+        rc = 0 if "Complete" in terminal else 1
+        return ExecutionProbeResult(
+            False, True, rc, "job_succeeded" if not rc else "job_failed",
+            state=ExecutionState.FAILED if rc else ExecutionState.SUCCEEDED, execution_ref=ref,
+        )
+    return ExecutionProbeResult(True, True, reason="job_active" if active else "job_pending",
+                                state=ExecutionState.RUNNING, execution_ref=ref)
+
+
+class KubernetesJobExecutionBackend(_RemoteExecutionBackend):
     """
     Kubernetes `batch/v1` Job execution backend supporting either injectable REST
     `api_transport` or `kubectl` CLI runner with cascading Pod deletion.
@@ -1102,10 +1161,6 @@ class KubernetesJobExecutionBackend(ExecutionBackend):
     def backend_name(self) -> str:
         return "kubernetes_job"
 
-    @property
-    def supports_remote_termination(self) -> bool:
-        return True
-
     def prepare_execution_ref(
         self,
         *,
@@ -1116,14 +1171,16 @@ class KubernetesJobExecutionBackend(ExecutionBackend):
         job_name = _sanitize_k8s_job_name(self.job_name_prefix, run_id, owner_epoch)
         return f"k8s:{self.namespace}/{job_name}"
 
-    def _parse_ref(self, ref: Optional[str]) -> Tuple[str, Optional[str]]:
-        if not ref:
-            return self.namespace, None
-        body = ref[4:] if ref.startswith("k8s:") else ref
-        if "/" in body:
-            ns, name = body.split("/", 1)
-            return ns or self.namespace, name or None
-        return self.namespace, body or None
+    def _parse_ref(self, ref: Optional[str]) -> Tuple[str, str, str]:
+        raw = ref or ""
+        body, sep, uid = raw.removeprefix("k8s:").partition("#")
+        ns, _, name = body.rpartition("/")
+        ns = ns or self.namespace
+        if (not re.fullmatch(r"[a-z0-9][-a-z0-9]*", ns)
+                or not re.fullmatch(r"[a-z0-9][-a-z0-9.]*", name)
+                or (sep and not re.fullmatch(r"[A-Za-z0-9-]+", uid))):
+            raise ValueError("无效 Kubernetes Job 引用")
+        return ns, name, uid
 
     def _build_job_manifest(
         self,
@@ -1170,7 +1227,7 @@ class KubernetesJobExecutionBackend(ExecutionBackend):
                 "name": job_name,
                 "namespace": self.namespace,
                 "labels": {
-                    "strider.io/run-id": run_id,
+                    "strider.io/run-id": _job_label(run_id),
                     "strider.io/owner-epoch": str(owner_epoch),
                 },
             },
@@ -1179,7 +1236,7 @@ class KubernetesJobExecutionBackend(ExecutionBackend):
                 "template": {
                     "metadata": {
                         "labels": {
-                            "strider.io/run-id": run_id,
+                            "strider.io/run-id": _job_label(run_id),
                             "strider.io/owner-epoch": str(owner_epoch),
                         }
                     },
@@ -1210,245 +1267,137 @@ class KubernetesJobExecutionBackend(ExecutionBackend):
             parameters=dict(bootstrap_envelope.get("parameters") or {}),
             env=env,
         )
+        digest = hashlib.sha256(activation_token.encode()).hexdigest()
+        manifest["metadata"]["annotations"] = {"strider.io/launch": digest}
         if self._api_transport is not None:
-            path = f"/apis/batch/v1/namespaces/{self.namespace}/jobs"
-            status_code, resp = self._api_transport("POST", path, manifest)
-            if status_code not in (200, 201, 202):
-                raise RuntimeError(
-                    f"Kubernetes Job creation failed (HTTP {status_code}): {resp}"
-                )
+            code, response = self._api_transport("POST", f"/apis/batch/v1/namespaces/{self.namespace}/jobs", manifest)
+            if code in (400, 401, 403, 404, 409, 422):
+                raise RemoteLaunchRejected(f"Kubernetes Job creation rejected (HTTP {code})")
+            if code not in (200, 201):
+                raise RuntimeError(f"Kubernetes Job creation unconfirmed (HTTP {code})")
         else:
-            raw_json = json.dumps(manifest).encode("utf-8")
-            res = self._runner(
-                [self.kubectl_bin, "apply", "-f", "-"],
-                raw_json,
-                self.command_timeout_seconds,
+            result = self._runner(
+                [self.kubectl_bin, "create", "-f", "-", "-o", "json"],
+                json.dumps(manifest).encode(), self.command_timeout_seconds,
             )
-            if res.returncode != 0:
-                err_txt = (
-                    res.stderr.decode("utf-8", errors="replace")
-                    if isinstance(res.stderr, (bytes, bytearray))
-                    else str(res.stderr or "")
-                )
-                raise RuntimeError(
-                    f"kubectl apply job failed (rc={res.returncode}): {err_txt.strip()}"
-                )
+            if result.returncode:
+                if "(AlreadyExists)" in _output(result.stderr):
+                    raise RemoteLaunchRejected("Kubernetes Job already exists")
+                raise RuntimeError(f"kubectl create job failed (rc={result.returncode})")
+            response = json.loads(result.stdout)
+        ref = f"k8s:{self.namespace}/{job_name}"
+        metadata = response.get("metadata", {}) if isinstance(response, dict) else None
+        if not isinstance(metadata, dict) or (metadata.get("name", job_name) != job_name
+                                              or metadata.get("namespace", self.namespace) != self.namespace):
+            raise RuntimeError("Kubernetes Job 创建回执身份不符")
+        for key in ("labels", "annotations"):
+            returned = metadata.get(key, {})
+            if not isinstance(returned, dict) or any(
+                name in returned and returned[name] != value
+                for name, value in manifest["metadata"][key].items()
+            ):
+                raise RuntimeError("Kubernetes Job 创建回执与启动意图不符")
+        uid = metadata.get("uid")
+        if not isinstance(uid, str) or not re.fullmatch(r"[A-Za-z0-9-]+", uid):
+            raise RuntimeError("Kubernetes Job 创建回执缺少有效 UID")
+        ref += f"#{uid}"
         return SpawnedExecution(
-            execution_backend=self.backend_name,
-            execution_ref=f"k8s:{self.namespace}/{job_name}",
-            pid=None,
-            process_birth_time=None,
+            execution_backend=self.backend_name, execution_ref=ref,
+            metadata={"run_id": run_id, "owner_epoch": owner_epoch, "host_id": host_id},
         )
 
-    def poll_status(self, execution: SpawnedExecution) -> Optional[ExecutionProbeResult]:
-        res = self.probe(
-            RunRecord(
-                run_id=str(execution.metadata.get("run_id") or ""),
-                spider_name="",
-                execution_backend=self.backend_name,
-                execution_ref=execution.execution_ref,
-            )
+    def _get_job(self, ns: str, name: str, timeout: float) -> Tuple[int, Dict[str, Any]]:
+        if self._api_transport is not None:
+            return self._api_transport("GET", f"/apis/batch/v1/namespaces/{ns}/jobs/{name}", None)
+        result = self._runner(
+            [self.kubectl_bin, "-n", ns, "get", "job", name, "-o", "json"], None, timeout,
         )
-        if not res.alive and res.verified:
-            return res
-        return None
-
-    def poll_local(self, execution: SpawnedExecution) -> Optional[int]:
-        res = self.poll_status(execution)
-        if res is None:
-            return None
-        # Never treat a missing/404 Kubernetes Job as exit code 0
-        return -1 if res.exit_code is None else res.exit_code
+        if result.returncode:
+            if f'(NotFound): jobs.batch "{name}" not found' in _output(result.stderr):
+                return 404, {}
+            raise RuntimeError(f"kubectl get job failed (rc={result.returncode})")
+        return 200, json.loads(result.stdout)
 
     def probe(self, record: RunRecord) -> ExecutionProbeResult:
-        ns, job_name = self._parse_ref(record.execution_ref)
-        if not job_name:
-            return ExecutionProbeResult(
-                alive=False,
-                verified=False,
-                reason="missing_k8s_job_ref",
-                state=ExecutionState.UNKNOWN,
-            )
         try:
-            if self._api_transport is not None:
-                path = f"/apis/batch/v1/namespaces/{ns}/jobs/{job_name}"
-                status_code, body = self._api_transport("GET", path, None)
-                if status_code == 404:
-                    return ExecutionProbeResult(
-                        alive=False,
-                        verified=True,
-                        exit_code=None,
-                        reason="job_not_found",
-                        state=ExecutionState.LOST,
-                    )
-                if status_code != 200:
-                    return ExecutionProbeResult(
-                        alive=True,
-                        verified=False,
-                        reason=f"k8s_get_http_{status_code}",
-                        state=ExecutionState.UNKNOWN,
-                    )
-                job_obj = body if isinstance(body, dict) else {}
-            else:
-                res = self._runner(
-                    [self.kubectl_bin, "-n", ns, "get", "job", job_name, "-o", "json"],
-                    None,
-                    self.command_timeout_seconds,
-                )
-                stderr_txt = (
-                    res.stderr.decode("utf-8", errors="replace")
-                    if isinstance(res.stderr, (bytes, bytearray))
-                    else str(res.stderr or "")
-                )
-                if res.returncode != 0:
-                    if "notfound" in stderr_txt.lower() or "not found" in stderr_txt.lower():
-                        return ExecutionProbeResult(
-                            alive=False,
-                            verified=True,
-                            exit_code=None,
-                            reason="job_not_found",
-                            state=ExecutionState.LOST,
-                        )
-                    return ExecutionProbeResult(
-                        alive=True,
-                        verified=False,
-                        reason=f"kubectl_get_failed:{stderr_txt.strip()}",
-                        state=ExecutionState.UNKNOWN,
-                    )
-                stdout_txt = (
-                    res.stdout.decode("utf-8", errors="replace")
-                    if isinstance(res.stdout, (bytes, bytearray))
-                    else str(res.stdout or "")
-                )
-                job_obj = json.loads(stdout_txt) if stdout_txt.strip() else {}
+            ns, name, uid = self._parse_ref(record.execution_ref)
+            code, job = self._get_job(ns, name, self.command_timeout_seconds)
+            if code == 404:
+                return ExecutionProbeResult(False, True, reason="job_not_found", state=ExecutionState.LOST)
+            if code != 200 or not isinstance(job, dict):
+                return _unknown(f"k8s_get_http_{code}")
+            ref = f"k8s:{ns}/{name}"
+            meta = job.get("metadata")
+            if not isinstance(meta, dict):
+                return _unknown("missing_job_metadata")
+            actual = meta.get("uid")
+            if (not isinstance(actual, str) or not re.fullmatch(r"[A-Za-z0-9-]+", actual)
+                    or (uid and uid != actual) or meta.get("name", name) != name
+                    or meta.get("namespace", ns) != ns):
+                return _unknown("job_identity_mismatch")
+            if not uid:
+                labels = meta.get("labels")
+                annotations = meta.get("annotations", {})
+                if (not isinstance(labels, dict) or labels.get("strider.io/run-id") != _job_label(record.run_id)
+                        or labels.get("strider.io/owner-epoch") != str(record.owner_epoch)
+                        or not isinstance(annotations, dict)):
+                    return _unknown("job_identity_mismatch")
+                if record.launch_pending or "strider.io/launch" in annotations:
+                    if (not record.activation_token or annotations.get("strider.io/launch")
+                            != hashlib.sha256(record.activation_token.encode()).hexdigest()):
+                        return _unknown("job_identity_mismatch")
+            return _job_status(job.get("status", {}), f"{ref}#{actual}")
         except Exception as exc:
-            return ExecutionProbeResult(
-                alive=True,
-                verified=False,
-                reason=f"k8s_error:{redact_exception(exc)}",
-                state=ExecutionState.UNKNOWN,
-            )
+            return _unknown(f"k8s_error:{redact_exception(exc)}")
 
-        status = job_obj.get("status") or {}
-        active = int(status.get("active") or 0)
-        succeeded = int(status.get("succeeded") or 0)
-        failed = int(status.get("failed") or 0)
-        if active > 0:
-            return ExecutionProbeResult(
-                alive=True,
-                verified=True,
-                reason="job_active",
-                state=ExecutionState.RUNNING,
-            )
-        if succeeded > 0:
-            return ExecutionProbeResult(
-                alive=False,
-                verified=True,
-                exit_code=0,
-                reason="job_succeeded",
-                state=ExecutionState.SUCCEEDED,
-            )
-        if failed > 0:
-            return ExecutionProbeResult(
-                alive=False,
-                verified=True,
-                exit_code=1,
-                reason="job_failed",
-                state=ExecutionState.FAILED,
-            )
-        return ExecutionProbeResult(
-            alive=True,
-            verified=True,
-            reason="job_pending",
-            state=ExecutionState.RUNNING,
-        )
-
-    def _verify_deleted(
-        self, record: RunRecord, *, timeout_seconds: float
-    ) -> TerminateResult:
-        """Poll probe() after async Background DELETE so verified=True means Job/Pods are actually gone."""
-        deadline = time.monotonic() + min(30.0, max(0.2, float(timeout_seconds)))
-        while True:
-            probe_res = self.probe(record)
-            if not probe_res.alive and probe_res.verified:
-                return TerminateResult(
-                    terminated=True, verified=True, reason="k8s_job_deleted"
-                )
-            if time.monotonic() >= deadline:
-                return TerminateResult(
-                    terminated=False,
-                    verified=False,
-                    reason=f"k8s_delete_pending_verification:{probe_res.reason}",
-                )
-            time.sleep(0.05)
+    def _verify_deleted(self, ns: str, name: str, uid: str, grace: float) -> TerminateResult:
+        # DELETE 的成功响应乃至 Job 终态都不能证明对象已删除。
+        deadline = time.monotonic() + min(self.command_timeout_seconds, max(0.5, grace))
+        while (remaining := deadline - time.monotonic()) > 0:
+            code, job = self._get_job(ns, name, remaining)
+            if code == 404:
+                return TerminateResult(True, True, "k8s_job_deleted")
+            if code != 200 or job.get("metadata", {}).get("uid") != uid:
+                break
+            time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+        return TerminateResult(False, False, "k8s_delete_pending_verification")
 
     def terminate(
         self, record: RunRecord, *, grace_period_seconds: float = 5.0
     ) -> TerminateResult:
-        ns, job_name = self._parse_ref(record.execution_ref)
-        if not job_name:
-            return TerminateResult(
-                terminated=False, verified=False, reason="missing_k8s_job_ref"
-            )
+        if record.launch_pending:
+            return TerminateResult(False, False, "k8s_launch_pending")
         try:
+            ns, name, uid = self._parse_ref(record.execution_ref)
+            if not uid:
+                observed = self.probe(record)
+                if not observed.verified:
+                    return TerminateResult(False, False, observed.reason)
+                if observed.resolved_state == ExecutionState.LOST:
+                    return TerminateResult(True, True, "k8s_job_not_found")
+                ns, name, uid = self._parse_ref(observed.execution_ref)
+            path = f"/apis/batch/v1/namespaces/{ns}/jobs/{name}"
+            options: Dict[str, Any] = {
+                "gracePeriodSeconds": max(0, int(round(grace_period_seconds))),
+                "propagationPolicy": "Foreground",
+                "preconditions": {"uid": uid},
+            }
             if self._api_transport is not None:
-                path = f"/apis/batch/v1/namespaces/{ns}/jobs/{job_name}"
-                status_code, _ = self._api_transport(
-                    "DELETE",
-                    path,
-                    {
-                        "propagationPolicy": "Background",
-                        "gracePeriodSeconds": max(0, int(round(grace_period_seconds))),
-                    },
+                code, _ = self._api_transport("DELETE", path, options)
+                if code == 404:
+                    return TerminateResult(True, True, "k8s_job_not_found")
+                if code not in (200, 202, 204):
+                    return TerminateResult(False, False, f"k8s_delete_http_{code}")
+            else:
+                result = self._runner(
+                    [self.kubectl_bin, "delete", "--raw", path, "-f", "-"],
+                    json.dumps(options).encode(), self.command_timeout_seconds,
                 )
-                if status_code == 404:
-                    return TerminateResult(
-                        terminated=True, verified=True, reason="k8s_job_not_found"
-                    )
-                if status_code in (200, 202, 204):
-                    return self._verify_deleted(
-                        record, timeout_seconds=max(0.5, float(grace_period_seconds))
-                    )
-                return TerminateResult(
-                    terminated=False,
-                    verified=False,
-                    reason=f"k8s_delete_http_{status_code}",
-                )
-            res = self._runner(
-                [
-                    self.kubectl_bin,
-                    "-n",
-                    ns,
-                    "delete",
-                    "job",
-                    job_name,
-                    "--propagation-policy=Background",
-                    "--ignore-not-found=true",
-                    f"--grace-period={max(0, int(round(grace_period_seconds)))}",
-                ],
-                None,
-                self.command_timeout_seconds,
-            )
-            if res.returncode == 0:
-                return self._verify_deleted(
-                    record, timeout_seconds=max(0.5, float(grace_period_seconds))
-                )
-            stderr_txt = (
-                res.stderr.decode("utf-8", errors="replace")
-                if isinstance(res.stderr, (bytes, bytearray))
-                else str(res.stderr or "")
-            )
-            return TerminateResult(
-                terminated=False,
-                verified=False,
-                reason=f"kubectl_delete_failed:{stderr_txt.strip()}",
-            )
+                if result.returncode:
+                    return TerminateResult(False, False, "kubectl_delete_failed")
+            return self._verify_deleted(ns, name, uid, grace_period_seconds)
         except Exception as exc:
-            return TerminateResult(
-                terminated=False,
-                verified=False,
-                reason=f"k8s_error:{redact_exception(exc)}",
-            )
+            return TerminateResult(False, False, f"k8s_error:{redact_exception(exc)}")
 
 
 def _has_control_chars(val: str) -> bool:
@@ -1564,7 +1513,26 @@ def _default_urllib_transport(
         return int(exc.code), exc.read()
 
 
-class HostAgentExecutionBackend(ExecutionBackend):
+def _agent_identity_matches(data: Dict[str, Any], record: RunRecord) -> bool:
+    # 老 Agent 可不回显身份。一旦回显，不能用另一次执行的响应完成本次执行。
+    for key in ("run_id", "owner_epoch", "execution_ref", "pid", "process_birth_time"):
+        if key not in data:
+            continue
+        value, expected = data[key], getattr(record, key)
+        if expected is not None and value != expected:
+            return False
+        if key in ("owner_epoch", "pid") and value is not None and (
+            type(value) is not int or (key == "pid" and value <= 0)
+        ):
+            return False
+        if key == "process_birth_time" and value is not None and (
+            type(value) not in (float, int) or value <= 0 or not math.isfinite(value)
+        ):
+            return False
+    return True
+
+
+class HostAgentExecutionBackend(_RemoteExecutionBackend):
     """
     HMAC-SHA256 signed HTTP backend targeting a Strider host agent on bare-metal/VM nodes.
 
@@ -1592,15 +1560,10 @@ class HostAgentExecutionBackend(ExecutionBackend):
         self._host_resolver = host_endpoint_resolver
         self._transport = http_transport or _default_urllib_transport
         self.request_timeout_seconds = max(1.0, float(request_timeout_seconds))
-        self._lock = threading.Lock()
 
     @property
     def backend_name(self) -> str:
         return "host_agent"
-
-    @property
-    def supports_remote_termination(self) -> bool:
-        return True
 
     def prepare_execution_ref(
         self,
@@ -1611,7 +1574,10 @@ class HostAgentExecutionBackend(ExecutionBackend):
     ) -> Optional[str]:
         if not self._resolve_base_url(host_id):
             return None
-        return f"agent:{run_id}:{int(owner_epoch)}"
+        return self.launch_ref(run_id, owner_epoch)
+
+    def launch_ref(self, run_id: str, owner_epoch: int) -> str:
+        return f"agent:{run_id}:{owner_epoch}"
 
     def _resolve_base_url(self, host_id: Optional[str]) -> Optional[str]:
         if self._host_resolver is not None:
@@ -1619,6 +1585,31 @@ class HostAgentExecutionBackend(ExecutionBackend):
             if resolved:
                 return resolved.rstrip("/")
         return self._endpoint_url
+
+    def launch_endpoint(self, host_id: Optional[str]) -> str:
+        try:
+            base_url = self._resolve_base_url(host_id)
+        except Exception as exc:
+            raise RemoteLaunchRejected("HostAgent 地址解析失败") from exc
+        if not base_url:
+            raise RemoteLaunchRejected(f"No HostAgent endpoint URL resolved for host_id={host_id!r}")
+        return base_url
+
+    @staticmethod
+    def endpoint_digest(endpoint: str) -> str:
+        return hashlib.sha256(endpoint.encode()).hexdigest()
+
+    def _bound_endpoint(self, record: RunRecord, endpoint: Optional[str]) -> Optional[str]:
+        try:
+            base_url = endpoint or self._resolve_base_url(record.host_id)
+        except Exception as exc:
+            log.warning("HostAgent 地址解析失败 run_id=%s: %s", record.run_id, redact_exception(exc))
+            return None
+        if record.agent_endpoint_digest is not None and (
+            not base_url or self.endpoint_digest(base_url) != record.agent_endpoint_digest
+        ):
+            return None
+        return base_url
 
     def _signed_request(
         self,
@@ -1645,7 +1636,7 @@ class HostAgentExecutionBackend(ExecutionBackend):
         if not resp_bytes:
             return status_code, {}
         try:
-            parsed = json.loads(resp_bytes.decode("utf-8", errors="replace"))
+            parsed = json.loads(resp_bytes)
             return status_code, parsed if isinstance(parsed, dict) else {}
         except ValueError:
             return status_code, {}
@@ -1662,20 +1653,10 @@ class HostAgentExecutionBackend(ExecutionBackend):
         env: Dict[str, str],
         cwd: Optional[str] = None,
         host_id: Optional[str] = None,
+        resolved_endpoint: Optional[str] = None,
     ) -> SpawnedExecution:
-        base_url = self._resolve_base_url(host_id)
-        if not base_url:
-            raise RuntimeError(
-                f"No HostAgent endpoint URL resolved for host_id={host_id!r}"
-            )
-        planned_ref = (
-            self.prepare_execution_ref(
-                run_id=run_id,
-                owner_epoch=owner_epoch,
-                host_id=host_id,
-            )
-            or f"agent:{run_id}:{int(owner_epoch)}"
-        )
+        base_url = resolved_endpoint or self.launch_endpoint(host_id)
+        planned_ref = self.launch_ref(run_id, owner_epoch)
         status_code, data = self._signed_request(
             base_url,
             "POST",
@@ -1691,143 +1672,92 @@ class HostAgentExecutionBackend(ExecutionBackend):
                 "cwd": cwd,
             },
         )
-        if status_code not in (200, 201, 202):
-            raise RuntimeError(
-                f"HostAgent spawn failed (HTTP {status_code}): {data.get('error') or data}"
-            )
-        ref = str(data.get("execution_ref") or planned_ref)
-        raw_pid = data.get("pid")
-        pid = int(raw_pid) if raw_pid is not None else None
-        raw_bt = data.get("process_birth_time")
-        bt = float(raw_bt) if raw_bt is not None else None
-        return SpawnedExecution(
-            execution_backend=self.backend_name,
-            execution_ref=ref,
-            pid=pid,
-            process_birth_time=bt,
-            metadata={"host_id": host_id, "base_url": base_url, "run_id": run_id},
+        if status_code in (400, 401, 403, 404, 422):
+            raise RemoteLaunchRejected(f"HostAgent spawn rejected (HTTP {status_code})")
+        ref = data.get("execution_ref", planned_ref)
+        pid, birth = data.get("pid"), data.get("process_birth_time")
+        if (status_code not in (200, 201, 202) or not isinstance(ref, str) or not ref.strip()
+                or _has_control_chars(ref) or ("execution_ref" not in data and pid is None)
+                or not _agent_identity_matches(data, RunRecord(run_id, "", owner_epoch=owner_epoch))):
+            raise RuntimeError(f"HostAgent spawn unconfirmed (HTTP {status_code})")
+        execution = SpawnedExecution(
+            execution_backend=self.backend_name, execution_ref=ref, pid=pid,
+            process_birth_time=birth,
+            metadata={"host_id": host_id, "base_url": base_url, "run_id": run_id, "owner_epoch": owner_epoch},
         )
+        if status_code == 202:
+            raise RemoteLaunchPending(execution)
+        return execution
 
-    def poll_status(self, execution: SpawnedExecution) -> Optional[ExecutionProbeResult]:
-        res = self.probe(
-            RunRecord(
-                run_id=str(execution.metadata.get("run_id") or ""),
-                spider_name="",
-                host_id=execution.metadata.get("host_id"),
-                execution_backend=self.backend_name,
-                execution_ref=execution.execution_ref,
-            )
-        )
-        if not res.alive and res.verified:
-            return res
-        return None
-
-    def poll_local(self, execution: SpawnedExecution) -> Optional[int]:
-        res = self.poll_status(execution)
-        if res is None:
-            return None
-        # Never fabricate exit code 0 when a remote agent reports 404 / missing exit code
-        return -1 if res.exit_code is None else res.exit_code
+    def _probe_handle(self, execution: SpawnedExecution) -> ExecutionProbeResult:
+        return self._probe(_execution_record(execution), execution.metadata.get("base_url"))
 
     def probe(self, record: RunRecord) -> ExecutionProbeResult:
-        base_url = self._resolve_base_url(record.host_id)
-        ref = record.execution_ref or record.run_id
-        if not base_url or not ref:
-            return ExecutionProbeResult(
-                alive=True,
-                verified=False,
-                reason="missing_agent_endpoint_or_ref",
-                state=ExecutionState.UNKNOWN,
-            )
-        encoded_ref = urllib.parse.quote(str(ref), safe="")
+        return self._probe(record, None)
+
+    def _probe(self, record: RunRecord, endpoint: Optional[str]) -> ExecutionProbeResult:
         try:
-            status_code, data = self._signed_request(
-                base_url, "GET", f"/v1/runs/{encoded_ref}", None
+            base_url = self._bound_endpoint(record, endpoint)
+            if not base_url or not record.execution_ref:
+                return _unknown("agent_identity_mismatch" if record.agent_endpoint_digest else "missing_agent_endpoint_or_ref")
+            encoded_ref = urllib.parse.quote(record.execution_ref, safe="")
+            code, data = self._signed_request(base_url, "GET", f"/v1/runs/{encoded_ref}")
+            if code == 404:
+                return ExecutionProbeResult(False, True, reason="agent_run_not_found", state=ExecutionState.LOST)
+            if code != 200:
+                return _unknown(f"agent_http_{code}")
+            alive, rc = data.get("alive"), data.get("exit_code")
+            if not _agent_identity_matches(data, record):
+                return _unknown("agent_identity_mismatch")
+            if (type(alive) is not bool or data.get("verified") is not True
+                    or (rc is not None and (type(rc) is not int or alive))):
+                return _unknown("agent_unverified_status")
+            return ExecutionProbeResult(
+                alive, True, exit_code=rc, reason=str(data.get("reason") or ("alive" if alive else "exited")),
+                pid=data.get("pid"), process_birth_time=data.get("process_birth_time"),
             )
+        except OSError as exc:
+            return ExecutionProbeResult(True, False, reason=f"agent_unreachable:{redact_exception(exc)}",
+                                        state=ExecutionState.UNKNOWN, unreachable=True)
         except Exception as exc:
-            return ExecutionProbeResult(
-                alive=True,
-                verified=False,
-                reason=f"agent_unreachable:{redact_exception(exc)}",
-                state=ExecutionState.UNKNOWN,
-            )
-        if status_code == 404:
-            return ExecutionProbeResult(
-                alive=False,
-                verified=True,
-                exit_code=None,
-                reason="agent_run_not_found",
-                state=ExecutionState.LOST,
-            )
-        if status_code != 200:
-            return ExecutionProbeResult(
-                alive=True,
-                verified=False,
-                reason=f"agent_http_{status_code}",
-                state=ExecutionState.UNKNOWN,
-            )
-        alive = bool(data.get("alive", True))
-        verified = bool(data.get("verified", True))
-        raw_rc = data.get("exit_code")
-        exit_code = int(raw_rc) if raw_rc is not None else None
-        if not verified:
-            state = ExecutionState.UNKNOWN
-        elif alive:
-            state = ExecutionState.RUNNING
-        elif exit_code is None:
-            state = ExecutionState.LOST
-        elif exit_code == 0:
-            state = ExecutionState.SUCCEEDED
-        else:
-            state = ExecutionState.FAILED
-        return ExecutionProbeResult(
-            alive=alive,
-            verified=verified,
-            exit_code=exit_code,
-            reason=str(data.get("reason") or ("alive" if alive else "exited")),
-            state=state,
-        )
+            return _unknown(f"agent_error:{redact_exception(exc)}")
+
+    def terminate_execution(
+        self, execution: SpawnedExecution, *, run_id: str, grace_period_seconds: float = 5.0,
+    ) -> TerminateResult:
+        return self._terminate(_execution_record(execution, run_id), grace_period_seconds,
+                               execution.metadata.get("base_url"))
 
     def terminate(
         self, record: RunRecord, *, grace_period_seconds: float = 5.0
     ) -> TerminateResult:
-        base_url = self._resolve_base_url(record.host_id)
-        ref = record.execution_ref or record.run_id
-        if not base_url or not ref:
-            return TerminateResult(
-                terminated=False, verified=False, reason="missing_agent_endpoint_or_ref"
-            )
-        encoded_ref = urllib.parse.quote(str(ref), safe="")
+        return self._terminate(record, grace_period_seconds, None)
+
+    def _terminate(
+        self, record: RunRecord, grace: float, endpoint: Optional[str],
+    ) -> TerminateResult:
+        if record.launch_pending:
+            return TerminateResult(False, False, "agent_launch_pending")
         try:
-            status_code, data = self._signed_request(
-                base_url,
-                "POST",
-                f"/v1/runs/{encoded_ref}/terminate",
+            base_url = self._bound_endpoint(record, endpoint)
+            if not base_url or not record.execution_ref:
+                return TerminateResult(False, False, "missing_agent_endpoint_or_ref")
+            encoded_ref = urllib.parse.quote(record.execution_ref, safe="")
+            code, data = self._signed_request(
+                base_url, "POST", f"/v1/runs/{encoded_ref}/terminate",
                 {
-                    "run_id": record.run_id,
-                    "pid": record.pid,
-                    "process_birth_time": record.process_birth_time,
-                    "grace_period_seconds": float(grace_period_seconds),
+                    "run_id": record.run_id, "owner_epoch": record.owner_epoch,
+                    "pid": record.pid, "process_birth_time": record.process_birth_time,
+                    "grace_period_seconds": float(grace),
                 },
             )
+            if code == 404:
+                return TerminateResult(True, True, "agent_run_not_found")
+            if (code == 200 and data.get("terminated") is True and data.get("verified") is True
+                    and _agent_identity_matches(data, record)):
+                return TerminateResult(True, True, "agent_terminated")
+            return TerminateResult(False, False, f"agent_termination_unconfirmed:{code}")
+        except OSError as exc:
+            return TerminateResult(False, False, f"agent_unreachable:{redact_exception(exc)}", unreachable=True)
         except Exception as exc:
-            return TerminateResult(
-                terminated=False,
-                verified=False,
-                reason=f"agent_unreachable:{redact_exception(exc)}",
-            )
-        if status_code == 404:
-            return TerminateResult(
-                terminated=True, verified=True, reason="agent_run_not_found"
-            )
-        if status_code in (200, 202, 204):
-            terminated = bool(data.get("terminated", True))
-            verified = bool(data.get("verified", terminated))
-            return TerminateResult(
-                terminated=terminated,
-                verified=verified,
-                reason=str(data.get("reason") or "agent_terminated"),
-            )
-        return TerminateResult(
-            terminated=False, verified=False, reason=f"agent_http_{status_code}"
-        )
+            return TerminateResult(False, False, f"agent_error:{redact_exception(exc)}")

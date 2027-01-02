@@ -792,15 +792,16 @@ def test_fi24_control_plane_distributed_rate_limit_xff_views_execution_backends_
     def _k8s_transport(method, path, body):
         if method == "POST" and path.endswith("/jobs"):
             name = body["metadata"]["name"]
-            k8s_jobs[name] = {"status": {"active": 1}}
-            return 201, {"metadata": {"name": name}}
+            k8s_jobs[name] = {"metadata": dict(body["metadata"], uid="worker-id"), "status": {"active": 1}}
+            return 201, k8s_jobs[name]
         job_name = path.rsplit("/", 1)[-1]
         if method == "GET":
             if job_name not in k8s_jobs:
                 return 404, {}
             return 200, k8s_jobs[job_name]
         if method == "DELETE":
-            assert body["propagationPolicy"] == "Background"
+            assert body["propagationPolicy"] == "Foreground"
+            assert body["preconditions"] == {"uid": k8s_jobs[job_name]["metadata"]["uid"]}
             k8s_jobs.pop(job_name, None)
             return 200, {"status": "Success"}
         return 400, {}
@@ -907,7 +908,12 @@ def test_fi24_control_plane_distributed_rate_limit_xff_views_execution_backends_
     assert AdminRunView(reconciled_local)["termination_unverified"] is True
 
     # 2) Reachable remote K8s backend -> terminates Job and marks termination_unverified=False
-    k8s_jobs["strider-remote-lost"] = {"status": {"active": 1}}
+    k8s_jobs["strider-remote-lost"] = {
+        "metadata": {"uid": "lost-id", "labels": {
+            "strider.io/run-id": "run_remote_lost_k8s", "strider.io/owner-epoch": "1",
+        }},
+        "status": {"active": 1},
+    }
     lost_k8s = RunRecord(
         run_id="run_remote_lost_k8s",
         spider_name="demo",
@@ -1404,7 +1410,12 @@ def test_fi26_phase4_risk_review_regressions(local_redis_phase4):
 
     # P1-6 & P2-12: Verified exit_code=0 recovers SUCCEEDED; container filters host PATH/HOME;
     # Docker still calls rm -f after stop timeout; K8s terminate verifies deletion via probe()
-    k8s_state = {"done-job": {"status": {"succeeded": 1}}, "sticky-job": {"status": {"active": 1}}}
+    k8s_state = {
+        "done-job": {"metadata": {"uid": "done-id"}, "status": {
+            "succeeded": 1, "conditions": [{"type": "Complete", "status": "True"}],
+        }},
+        "sticky-job": {"metadata": {"uid": "sticky-id"}, "status": {"active": 1}},
+    }
 
     def _k8s_p16_transport(method, path, body):
         jname = path.rsplit("/", 1)[-1]
@@ -1451,7 +1462,7 @@ def test_fi26_phase4_risk_review_regressions(local_redis_phase4):
             owner_epoch=1,
             owner_lease_expires_at=time.time() - 10.0,
             execution_backend="kubernetes_job",
-            execution_ref="k8s:prod/done-job",
+            execution_ref="k8s:prod/done-job#done-id",
         )
         st_impl.save(rec_ok)
         sup_ok = WorkerSupervisor(
@@ -1464,12 +1475,12 @@ def test_fi26_phase4_risk_review_regressions(local_redis_phase4):
         assert got_ok.exit_code == 0
         assert got_ok.termination_unverified is False
 
-    # K8s async Background DELETE when Pod stays active -> MUST return verified=False!
+    # K8s async Foreground DELETE when Pod stays active -> MUST return verified=False!
     sticky_rec = RunRecord(
         run_id="r_sticky",
         spider_name="demo",
         execution_backend="kubernetes_job",
-        execution_ref="k8s:prod/sticky-job",
+        execution_ref="k8s:prod/sticky-job#sticky-id",
     )
     t_sticky = k8s_p16.terminate(sticky_rec, grace_period_seconds=0.15)
     assert t_sticky.terminated is False and t_sticky.verified is False

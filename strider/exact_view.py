@@ -299,10 +299,16 @@ class ExactView:
         return ExactPage(tuple(rows), self._cursor, size, reason=reason)
 
 
-@contextmanager
 def exact_view(runtime_run_id, *, queue=None, receipt_store=None, sink_ids=(), seed_prefix=None,
                page_size=500, expected_seal=None, send_keys=None):
     """创建有界的单消费者视图。仅终页 seal 证明本次读取完整，断连后必须重读。"""
+    return _exact_view(runtime_run_id, queue=queue, receipt_store=receipt_store, sink_ids=sink_ids,
+                       seed_prefix=seed_prefix, page_size=page_size, expected_seal=expected_seal, send_keys=send_keys)
+
+
+@contextmanager
+def _exact_view(runtime_run_id, *, queue=None, receipt_store=None, sink_ids=(), seed_prefix=None,
+                page_size=500, expected_seal=None, send_keys=None, recovery_watch=None):
     validate_bounded_identifier(runtime_run_id, "runtime_run_id", MAX_RUN_ID_LENGTH)
     if type(page_size) is not int or not 1 <= page_size <= 5000:
         raise ValueError("page_size 应为 1～5000 的整数")
@@ -323,7 +329,7 @@ def exact_view(runtime_run_id, *, queue=None, receipt_store=None, sink_ids=(), s
             if sending:
                 queue_check = send_checks(stack, queue, send_keys)
             if queue is not None:
-                source["queue"], parts, check = redis_snapshot(stack, queue, runtime_run_id, seed_prefix)
+                source["queue"], parts, check = redis_snapshot(stack, queue, runtime_run_id, seed_prefix, recovery_watch)
                 ranges.extend(parts)
                 verify.append(check)
             if receipt_store is not None:

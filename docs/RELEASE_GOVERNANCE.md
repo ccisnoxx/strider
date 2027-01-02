@@ -13,7 +13,7 @@
 | `test` (Python 3.10–3.13) | 自动化单元测试、Queue V2、Control Plane 与全部 FI-01 至 FI-25 故障注入套件 | 任一用例失败，或核心包语句覆盖率低于 `--cov-fail-under` 基线 |
 | `mysql8-integration` | 真实 MySQL 8.0 事务、租约、批次行锁、旧派发与收据表身份迁移、进程强制中断后接管、`direct_takeover` 与 Redis 单机冷切换 | 任一集成用例失败 |
 | `redis-cluster-integration` | 真实 3 节点 Redis Cluster（`FI-25` 跨槽分区、单槽 Lua、Control Plane，以及跨版本冷切换、回滚和再次升级） | 任一 Cluster 集成断言失败或出现 `CROSSSLOT` |
-| `lint-and-wheel-clean-install` | Ruff 规则基线（`E9,F63,F7,F82,F401,F841`）、wheel/sdist 隔离安装及 Docker Worker 41 项重放 | Ruff 报错、安装校验失败、15 个 Lua 与源码不符、模板或 LICENSE 缺失或重放失败 |
+| `lint-and-wheel-clean-install` | Ruff 规则基线（`E9,F63,F7,F82,F401,F841`）、wheel/sdist 隔离安装及 Docker Worker 41 项重放 | Ruff 报错、安装校验失败、Lua 文件数量不是 19 个或文件名、内容与源码不符、模板或 LICENSE 缺失或重放失败 |
 | `typecheck` | `mypy` 核心 V2 协议与分布式模块类型检查（`pyproject.toml` `[tool.mypy]`） | 任一核心 V2 类型错误 |
 | `security-audit` | `pip-audit` 扫描核心运行依赖已知 CVE | 发现未缓解的高危依赖漏洞 |
 

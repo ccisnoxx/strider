@@ -42,16 +42,7 @@ local tombstone_ttl = tonumber(ARGV[10]) or 0
 local progress_ttl = tonumber(ARGV[11]) or 0
 
 -- Step 1: Verify parent lease ownership before mutating queue or progress
-if supplied_token ~= "" then
-    local lease_raw = redis.call("HGET", lease_key, parent_request_id)
-    if not lease_raw then
-        return 0
-    end
-    local lease_obj = cjson.decode(lease_raw)
-    if lease_obj.lease_token ~= supplied_token then
-        return 0
-    end
-end
+if worker_lease(lease_key, parent_request_id, supplied_token, 'optional') == false then return 0 end
 
 local progress_ttl_ms = 0
 if progress_ttl > 0 then

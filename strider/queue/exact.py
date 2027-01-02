@@ -1,18 +1,22 @@
 """F11 Redis 请求视图。跨槽只接受监视期相交且终检全部成功的结果。"""
 
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 from functools import partial
-from hashlib import sha256
+from hashlib import sha1, sha256
 import json
 import math
 import re
 
+from redis.exceptions import WatchError
+
+from strider.core.exceptions import RecoveryRejectedError
 from strider.core.schema_limits import MAX_REQUEST_ID_LENGTH, validate_bounded_identifier
 from strider.core.serialization import deserialize_request_v2
-from strider.diagnostics import InventoryUnavailable, _primary, queue_inventory
+from strider.diagnostics import InventoryUnavailable, _primary, _watched_recovery_inventory, queue_inventory
 from strider.queue.partition_coordinator import RedisPartitionCoordinator, _parse_route_value
 from strider.queue.partitioned import PartitionedQueueBackend
-from strider.queue.redis_lease import RedisLeaseQueue, _to_str
+from strider.queue.redis_lease import REDIS_SOURCE_LUA, RedisLeaseQueue, WatchedCommit, _to_str, recovery_pipeline
 
 
 @dataclass(frozen=True)
@@ -20,6 +24,11 @@ class SeedPrefix:
     generation: str
     dataset: str
     count: int
+
+
+@dataclass(frozen=True)
+class _RecoveryPrefix(SeedPrefix):
+    fence: str | None
 
 
 # 排名只在本次 WATCH 内有效。禁止将页面位置直接用于下一次连接。
@@ -96,20 +105,38 @@ return rows
 _QUEUE_KEYS = (
     "ready", "delayed", "processing", "payload", "meta", "lease", "staged", "staged_ts",
     "dead", "uncertain", "uncertain_meta", "acknowledged_epochs", "delivery_receipts",
-    "prior_failures", "seed_proofs", "fence", "cooperation", "cooperative_ack_header",
+    "prior_failures", "seed_proofs", "seed_owner", "fence", "cooperation", "cooperative_ack_header",
     "cooperative_acks", "run_results",
 )
 _COMMON = ("completed", "pending_root_acks", "eviction_baseline", "tombstone_evictions")
 
 
-def _watch(stack, owner, names):
+def _primary_id(server, replication):
+    if replication.get("role") != "master" or not replication.get("master_replid"):
+        raise InventoryUnavailable("queue", "primary_unavailable")
+    return server["run_id"], replication["master_replid"]
+
+
+def _watch(stack, owner, names, *, transaction=True):
     keys = [getattr(owner, "key_" + name) for name in (*names, *_COMMON)]
-    pipe = stack.enter_context(_primary(owner._redis, keys[0]).pipeline(transaction=True))
-    pipe.watch(*keys)
-    server = pipe.info("server")
+    pipe = stack.enter_context(_primary(owner._redis, keys[0]).pipeline() if transaction else
+                               recovery_pipeline(owner._redis, keys[0], transaction=False))
+    # 先确定读视图所属的主库和连接。WATCH 之后重连不能把新连接登记为原连接。
+    connection = pipe.immediate_execute_command("CLIENT ID")
+    server = pipe.immediate_execute_command("INFO", "server")
     if tuple(map(int, server["redis_version"].split(".")[:3])) < (6, 0, 9):
         raise InventoryUnavailable("queue", "watch_expiry_unsupported")
-    return pipe, pipe.client_id(), server["run_id"]
+    primary = _primary_id(server, pipe.immediate_execute_command("INFO", "replication"))
+    if transaction:
+        pipe.watch(*keys)
+        return pipe, connection, primary
+    # 从首次监视到封存或换代，始终使用同一主库、连接编号和逻辑库。
+    client_id, database = owner._check_recovery_db(pipe)
+    if client_id != connection:
+        raise InventoryUnavailable("queue", "connection_changed")
+    watched = WatchedCommit(connection, ":".join(primary), database)
+    watched.extend(pipe, *keys)
+    return pipe, watched, primary
 
 
 def send_checks(stack, queue, extra_keys):
@@ -128,9 +155,10 @@ def send_checks(stack, queue, extra_keys):
         pipe.multi()
         pipe.client_id()
         pipe.info("server")
+        pipe.info("replication")
         pipe.time()
-        current, info, (sec, usec) = pipe.execute()
-        if current != connection or info["run_id"] != server:
+        current, info, replication, (sec, usec) = pipe.execute()
+        if current != connection or _primary_id(info, replication) != server:
             raise InventoryUnavailable("queue", "connection_changed")
         if oldest and oldest[0][1] + ttl <= sec + usec / 1e6:
             raise InventoryUnavailable("queue", "expired_tombstone")
@@ -166,7 +194,8 @@ def _output(owner, run, rid, score, ref, raw):
 
 
 class _Requests:
-    def __init__(self, owner, pipe, kind, run, route=None):
+    def __init__(self, owner, pipe, kind, run, route=None, *, recovery=False):
+        self.recovery = recovery
         self.owner, self.pipe, self.kind, self.run, self.route = owner, pipe, kind, run, route
         self.required = False
         self.keys = [getattr(owner, "key_" + kind)]
@@ -223,6 +252,8 @@ class _Requests:
                 if "output" in state:
                     raise InventoryUnavailable("queue", "output_pending")
                 row.update(payload_sha256=sha256(payload.encode()).hexdigest(), generation=generation)
+                if self.recovery:
+                    row["meta_sha256"] = sha256(_to_str(meta).encode()).hexdigest()
                 if self.route:
                     target, _, stage, epoch = _parse_route_value(_to_str(routes[index]))
                     if target != shard or stage != "P" or epoch <= 0 or epoch != state.get("publish_epoch"):
@@ -247,7 +278,7 @@ def _seeds(pipe, key, offset, limit, expired):
     return rows
 
 
-def redis_snapshot(stack, queue, run, prefix):
+def redis_snapshot(stack, queue, run, prefix, recovery_watch=None):
     owner = queue.coordinator if isinstance(queue, PartitionedQueueBackend) else queue
     if (not isinstance(owner, (RedisLeaseQueue, RedisPartitionCoordinator))
             or not owner.queue_id.endswith(":" + run) or owner.queue_id == ":" + run):
@@ -264,11 +295,14 @@ def redis_snapshot(stack, queue, run, prefix):
                 watches.append(_watch(stack, part, _QUEUE_KEYS))
                 parts.append((part, watches[-1][0], (owner, watches[0][0], (number, band))))
     elif isinstance(queue, RedisLeaseQueue):
-        watches.append(_watch(stack, owner, _QUEUE_KEYS))
+        watches.append(recovery_watch if recovery_watch is not None else _watch(stack, owner, _QUEUE_KEYS))
         parts.append((owner, watches[0][0], None))
     else:
         raise InventoryUnavailable("queue", "unsupported_topology")
-    stock = queue_inventory(queue)
+    if recovery_watch is not None:
+        stock = _watched_recovery_inventory(queue, recovery_watch[0], recovery_watch[2][0])
+    else:
+        stock = queue_inventory(queue)
     pending = stock["ready"] + stock["delayed"]
     if (any(stock[key] for key in ("processing", "staged", "dead", "uncertain"))
             or stock.get("reserved") or stock.get("coordinator_active", pending) != pending):
@@ -282,20 +316,51 @@ def redis_snapshot(stack, queue, run, prefix):
     )):
         raise InventoryUnavailable("queue", "evicted_or_missing_baseline")
     completed = _Requests(owner, root, "completed", run)
-    requests = [_Requests(q, pipe, kind, run, route) for q, pipe, route in parts for kind in ("ready", "delayed")]
+    recovery = isinstance(prefix, _RecoveryPrefix)
+    requests = [
+        _Requests(q, pipe, kind, run, route, recovery=recovery)
+        for q, pipe, route in parts for kind in ("ready", "delayed")
+    ]
     requests.append(completed)
     for kind in ("ready", "delayed", "completed"):
         if sum(p.count for p in requests if p.kind == kind) != stock[kind]:
             raise InventoryUnavailable("queue", "index_changed")
     ranges = [((p.kind, p.owner.queue_id), p.count, p.fetch) for p in requests]
+    evidence = None
     if prefix is not None:
         key = queue.key_seed_proofs
-        header = root.hmget(key, ["generation", "dataset", "count"])
-        if (any(x is None for x in header)
+        *header, binding, digest = root.hmget(key, ["generation", "dataset", "count", "binding", "prefix"])
+        cursor = root.hget(key, "witness_cursor")
+        if cursor is not None and (binding is None or not re.fullmatch("[0-9a-f]{32}", _to_str(cursor))):
+            raise InventoryUnavailable("queue", "seed_binding_mismatch")
+        stamp = root.get(queue.key_seed_owner)
+        if stamp is not None or binding is not None or digest is not None:
+            if (not stamp or stamp != binding or digest is None or root.pttl(queue.key_seed_owner) != -1
+                    or not re.fullmatch("[0-9a-f]{40}" if prefix.count else "", _to_str(digest))):
+                raise InventoryUnavailable("queue", "seed_binding_mismatch")
+            evidence = (sha256(_to_str(stamp).encode()).hexdigest(), _to_str(digest))
+        if (any(x is None for x in header) or root.pttl(key) != -1
                 or list(map(_to_str, header)) != [prefix.generation, prefix.dataset, str(prefix.count)]
-                or root.hlen(key) != 3 + 2 * prefix.count):
+                or root.hlen(key) != (5 if evidence else 3) + int(cursor is not None) + 2 * prefix.count):
             raise InventoryUnavailable("queue", "seed_prefix_mismatch")
-        ranges.append((("seed", queue.queue_id), prefix.count, partial(_seeds, root, key)))
+        fetch_seeds = partial(_seeds, root, key)
+        if evidence:
+            confirmed = ""
+
+            def checked_seeds(offset, limit, expired):
+                nonlocal confirmed
+                page = fetch_seeds(offset, limit, expired)
+                if page is None:
+                    return None
+                for row in page:
+                    confirmed = sha1((confirmed + row["identity"]).encode(), usedforsecurity=False).hexdigest()
+                if offset + limit == prefix.count and confirmed != evidence[1]:
+                    raise InventoryUnavailable("queue", "seed_digest_mismatch")
+                return page
+
+            ranges.append((("seed", queue.queue_id), prefix.count, checked_seeds))
+        else:
+            ranges.append((("seed", queue.queue_id), prefix.count, fetch_seeds))
 
     output_cursor = "0" if completed.required else None
 
@@ -311,19 +376,117 @@ def redis_snapshot(stack, queue, run, prefix):
             output_cursor = None if cursor in ("0", b"0") else cursor
         if expired():
             return False
+        if recovery_watch is not None:
+            # 恢复调用方在绑定或撤销时才可释放监视，临时摘要不能在此处对外返回。
+            if root.client_id() != recovery_watch[1].client_id:
+                raise InventoryUnavailable("queue", "connection_changed")
+            return True
         for pipe, connection, server in watches:
             pipe.multi()
             pipe.client_id()
             pipe.info("server")
+            pipe.info("replication")
             pipe.time()
-            current, info, (sec, usec) = pipe.execute()
+            current, info, replication, (sec, usec) = pipe.execute()
             # EXEC 已释放 WATCH，跨过期限后绝不能发放可续读游标。
             if expired():
                 raise InventoryUnavailable("queue", "deadline_after_exec")
-            if current != connection or info["run_id"] != server:
+            if current != connection or _primary_id(info, replication) != server:
                 raise InventoryUnavailable("queue", "connection_changed")
             if pipe is root and completed.oldest is not None and completed.oldest + ttl <= sec + usec / 1e6:
                 raise InventoryUnavailable("queue", "expired_tombstone")
         return True
 
-    return (asdict(stock.scope), ttl, evicted), ranges, verify
+    scope = asdict(stock.scope)
+    if recovery:
+        # 允许经核实的一致副本接续。进程和主库身份在单次读取内固定，授权另由绑定 CAS 核对。
+        if not evidence and prefix.count:
+            raise InventoryUnavailable("queue", "seed_binding_mismatch")
+        scope["sources"] = tuple((s.namespace, s.db) for s in stock.scope.sources)
+        scope["seed_prefix_digest"] = evidence[1] if evidence else ""
+        if cursor is not None:
+            scope["witness_cursor"] = _to_str(cursor)
+    elif evidence:
+        scope["seed_binding"] = (evidence, watches[0][2])
+    return (scope, ttl, evicted), ranges, verify
+
+
+# 终检与撤销/绑定同一次 EVAL。WATCH 不能检测复制历史翻转或逻辑墓碑到点。
+_RECOVERY_COMMIT = REDIS_SOURCE_LUA + """
+local deadline = tonumber(ARGV[#ARGV])
+local now = redis.call('TIME')
+if redis_primary() ~= ARGV[#ARGV-1]
+    or (deadline > 0 and deadline <= tonumber(now[1]) + tonumber(now[2]) / 1000000) then
+    return -1
+end
+"""
+
+
+def recovery_seal(
+    queue, runtime, generation, dataset, count, *, owner, digest, pending_owner="", intent=None,
+    expected=None, command=None, revalidate=None, before_commit=None, freeze=False, expected_cursor=None, owner_key=None,
+    expected_primary=None,
+):
+    """冻结静止队列，或在同一个监视区间内重验库外封存并原子绑定后继。"""
+    from strider.exact_view import ReadBudget, _exact_view
+
+    try:
+        with ExitStack() as stack:
+            watch = _watch(stack, queue, _QUEUE_KEYS, transaction=False)
+            pipe, watched, _ = watch
+            if expected_primary is not None and watched.primary != expected_primary:
+                raise RecoveryRejectedError("查证独立性后业务主库发生变化")
+            oldest = pipe.zrange(queue.key_completed, 0, 0, withscores=True)
+            deadline = oldest[0][1] + queue.governance.completed_tombstone_ttl_seconds if oldest else 0
+            stamp, prefix_hash, size, witnessed = pipe.hmget(
+                queue.key_seed_proofs, ["binding", "prefix", "count", "witness_cursor"],
+            )
+            if expected_cursor is not None and _to_str(witnessed or "") != expected_cursor:
+                raise RecoveryRejectedError("见证与业务队列写入进度不一致")
+            if intent and _to_str(size) == str(count + 1):
+                count += 1
+                digest = sha1((digest + intent).encode(), usedforsecurity=False).hexdigest()
+            # 首代换代未送达时只有空的三字段证据头，允许在同一 WATCH 内唯一地封为 !pending。
+            if (freeze and pending_owner and not owner and not count and not intent
+                    and stamp is None and prefix_hash is None):
+                stamp, prefix_hash = "", ""
+            if (stamp is None or _to_str(stamp).removeprefix("!") not in (owner, pending_owner)
+                    or _to_str(prefix_hash) != digest or _to_str(size) != str(count)):
+                raise RecoveryRejectedError("前序与业务库执行身份或投种摘要不符")
+            fence = pipe.get(queue.key_fence)
+            if fence is not None and (not re.fullmatch("[1-9][0-9]*", _to_str(fence))
+                                      or pipe.pttl(queue.key_fence) != -1):
+                raise RecoveryRejectedError("队列领取序号无效")
+            prefix = _RecoveryPrefix(generation, dataset, count, None if fence is None else _to_str(fence))
+            with _exact_view(runtime, queue=queue, seed_prefix=prefix, expected_seal=expected, recovery_watch=watch) as view:
+                cursor = None
+                while True:
+                    page = view.read(cursor, budget=ReadBudget())
+                    if page.complete:
+                        break
+                    if page.reason and not page.rows:
+                        raise InventoryUnavailable("queue", "incomplete_recovery_view")
+                    cursor = page.cursor
+            observed = _to_str(stamp)
+            if owner_key:
+                watched.extend(pipe, owner_key)
+            if revalidate is not None:
+                revalidate(page.seal, observed, pipe)
+            if freeze:
+                # 前序已释放，封存完成后旧授予不能再写。也封住上代仍可能迟到的换代 CAS。
+                command = queue._revoke_recovery_command(pending_owner or owner, owner, observed)
+            # 从第一项证据到最终命令共用一次 WATCH。仅 EXEC 证明库存没有改变。
+            script, *args = command if command is not None else ("return 1", 0)
+            call = (_RECOVERY_COMMIT + script, *args, watched.primary, deadline)
+            if command is not None and not freeze:
+                assert before_commit is not None
+            result = queue._execute_binding(pipe, watched, *call, before_commit=before_commit)
+            if result == -1 or (freeze and result != 1):
+                raise RecoveryRejectedError("核验期间主库、完成墓碑或授权已改变")
+            if freeze:
+                return page.seal, "!" + (pending_owner or owner)
+            if command is None:
+                return page.seal, observed
+            return result
+    except (InventoryUnavailable, WatchError) as exc:
+        raise RecoveryRejectedError("恢复队列与冻结检查点不一致或不可核实") from exc

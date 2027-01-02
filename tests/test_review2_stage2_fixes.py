@@ -24,6 +24,8 @@ import uuid
 import pytest
 import redis
 
+from fixtures_kubernetes import job_transport
+
 from strider.control.execution import KubernetesJobExecutionBackend
 from strider.control.models import ActivationStage, RunRecord, RunStatus
 from strider.control.service import RunService
@@ -489,6 +491,8 @@ def test_c4_remote_launch_intent_prevents_duplicate_k8s_jobs_on_crash(
 
     rid = RunService(store, cq).create_run("demo").run_id
 
+    api = job_transport(_k8s_transport)
+
     def _make_sup(name):
         return WorkerSupervisor(
             store,
@@ -500,7 +504,7 @@ def test_c4_remote_launch_intent_prevents_duplicate_k8s_jobs_on_crash(
             command_visibility_timeout=lease_s,
             remote_dead_grace_seconds=60.0,
             execution_backend=KubernetesJobExecutionBackend(
-                "strider:test", api_transport=_k8s_transport
+                "strider:test", api_transport=api
             ),
         )
 
@@ -522,7 +526,8 @@ def test_c4_remote_launch_intent_prevents_duplicate_k8s_jobs_on_crash(
     assert len(created_jobs) == 1
     after_b = store.get(rid)
     assert after_b is not None and after_b.status == RunStatus.RUNNING
-    assert after_b.execution_ref == f"k8s:default/{created_jobs[0]}"
+    assert after_b.execution_ref == f"k8s:default/{created_jobs[0]}#uid-1"
+    assert not after_b.launch_pending
 
     # Once Job #1 finishes on Kubernetes, reconciler probes it and recovers SUCCEEDED!
     job_states[created_jobs[0]] = {"status": {"succeeded": 1}}
@@ -567,6 +572,8 @@ def test_c5_atomic_claim_termination_blocks_delete_on_concurrent_renewal_and_fen
             renew_results.append(ok)
         return 200, {"status": {"active": 1}}
 
+    api = job_transport(_k8s_http)
+
     def _make_sup(name):
         return WorkerSupervisor(
             store,
@@ -577,7 +584,7 @@ def test_c5_atomic_claim_termination_blocks_delete_on_concurrent_renewal_and_fen
             owner_lease_seconds=lease_s,
             remote_dead_grace_seconds=grace_s,
             execution_backend=KubernetesJobExecutionBackend(
-                "strider:test", api_transport=_k8s_http
+                "strider:test", api_transport=api
             ),
         )
 

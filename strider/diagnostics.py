@@ -150,25 +150,24 @@ def _physical(queue: RedisLeaseQueue) -> tuple[RedisSource, dict[str, int], int 
 
 
 def _read_physical(queue: RedisLeaseQueue, pipe: Any) -> tuple[RedisSource, dict[str, int], int | None, bool]:
-    for key in (queue.key_ready, queue.key_delayed, queue.key_processing, queue.key_dead,
-                queue.key_uncertain):
-        pipe.zcard(key)
-    for key in (queue.key_staged, queue.key_acknowledged_epochs, queue.key_delivery_receipts,
-                queue.key_prior_failures):
-        pipe.hlen(key)
-    pipe.zcard(queue.key_completed)
-    pipe.hlen(queue.key_pending_root_acks)
-    pipe.hlen(queue.key_payload)
-    pipe.hlen(queue.key_meta)
-    pipe.hlen(queue.key_lease)
-    pipe.hlen(queue.key_uncertain_meta)
-    pipe.zcard(queue.key_staged_ts)
-    pipe.get(queue.key_tombstone_evictions)
-    pipe.get(queue.key_eviction_baseline)
-    pipe.hlen(queue.key_cooperation)
-    pipe.hlen(queue.key_cooperative_ack_header)
-    pipe.scard(queue.key_cooperative_acks)
+    for command, name in _PHYSICAL_READS:
+        pipe.execute_command(command, getattr(queue, "key_" + name))
     source, rows = _read(pipe, queue.queue_id)
+    counts, evictions, cooperative = _physical_counts(queue, rows)
+    return source, counts, evictions, cooperative
+
+
+_PHYSICAL_READS = (
+    *(("ZCARD", name) for name in _STATES),
+    *(("HLEN", name) for name in ("staged", "acknowledged_epochs", "delivery_receipts", "prior_failures")),
+    ("ZCARD", "completed"), ("HLEN", "pending_root_acks"), ("HLEN", "payload"), ("HLEN", "meta"),
+    ("HLEN", "lease"), ("HLEN", "uncertain_meta"), ("ZCARD", "staged_ts"),
+    ("GET", "tombstone_evictions"), ("GET", "eviction_baseline"),
+    ("HLEN", "cooperation"), ("HLEN", "cooperative_ack_header"), ("SCARD", "cooperative_acks"),
+)
+
+
+def _physical_counts(queue: RedisLeaseQueue, rows: list[Any]) -> tuple[dict[str, int], int | None, bool]:
     *values, payload, meta, leases, uncertain, staged, evictions, baseline, group, header, acks = rows
     counts = dict(zip((*_PHYSICAL, "completed", "pending_root_acks"), values, strict=True))
     if (payload != sum(counts[name] for name in _STATES) or meta != payload
@@ -177,7 +176,25 @@ def _read_physical(queue: RedisLeaseQueue, pipe: Any) -> tuple[RedisSource, dict
         raise InventoryUnavailable(queue.queue_id, "queue_index_mismatch")
     if queue.governance.completed_tombstone_ttl_seconds is None and (evictions is not None or baseline is not None):
         raise InventoryUnavailable(queue.queue_id, "unexpected_tombstone_counter")
-    return source, counts, _evictions(evictions, baseline), bool(group or header or acks)
+    return counts, _evictions(evictions, baseline), bool(group or header or acks)
+
+
+def _watched_recovery_inventory(queue: RedisLeaseQueue, pipe: Any, process_id: str) -> Inventory:
+    """在独立恢复的已有 WATCH 内读取库存，不重复取连接或提前 EXEC。"""
+    commands, names = zip(*_PHYSICAL_READS)
+    keys = [getattr(queue, "key_" + name) for name in names]
+    rows = pipe.eval("""
+        local rows = {}
+        for i, key in ipairs(KEYS) do rows[i] = redis.call(ARGV[i], key) end
+        return rows
+    """, len(keys), *keys, *commands)
+    counts, evictions, cooperative = _physical_counts(queue, rows)
+    if cooperative:
+        raise InventoryUnavailable("queue", "unexpected_cooperation")
+    if evictions is not None:
+        counts["tombstone_evictions"] = evictions
+    source = RedisSource(queue.queue_id, int(pipe.connection_pool.connection_kwargs.get("db", 0)), process_id)
+    return Inventory(counts, InventoryScope("redis_queue", queue.queue_id, sources=(source,)), {})
 
 
 def _coordinator(coord: RedisPartitionCoordinator) -> tuple[RedisSource, dict[str, int], int | None, str | bytes | None]:
@@ -278,7 +295,7 @@ def _cooperative_inventory(
         final, counts, raw, _ = _read_physical(queue, pipe)
         if final != source:
             raise InventoryUnavailable("cooperative_acks", "process_changed")
-    if any(counts[k] for k in (*_STATES, "staged")):
+    if any(counts[k] for k in (*_STATES, "staged", "pending_acks", "pending_root_acks")):
         missing["cooperative_acks"] = "ack_queue_not_drained"
         return InventoryScope("redis_queue", queue.queue_id, sources=(source,)), counts, raw
     counts["cooperative_acks"] = count

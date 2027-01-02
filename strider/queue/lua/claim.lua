@@ -27,7 +27,7 @@ end
 local t = redis.call("TIME")
 local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
 
-local binding = ack_member(10, ARGV[6], now)
+local binding, owner = ack_member(10, ARGV[6], now)
 if binding == false then return -1 end
 if binding and binding.seal ~= '' then return {} end
 
@@ -82,6 +82,7 @@ for idx, req_id in ipairs(claimed_ids) do
 
         local lease_obj = {
             request_id = req_id,
+            recovery_owner = owner,
             generation = meta_obj.generation,
             worker_id = worker_id,
             lease_token = lease_token,

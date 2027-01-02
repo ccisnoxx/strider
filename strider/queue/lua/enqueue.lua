@@ -33,29 +33,51 @@ local t = redis.call("TIME")
 local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
 
 -- 恢复种子与真实入队共用脚本。一个位置和一个 ID 只能绑定一次。
+-- ARGV[11..17] 为位置、证明、期限、代次、数据集、投种代次、已证前缀，随后是执行授权和协作标记。
 -- 已有位置交给调用方核实正文与队列现状，普通重复不能冒充成功。
-local seeds = KEYS[18]
-if seeds then
-    if now >= tonumber(ARGV[13]) or redis.call('HGET', seeds, 'dataset') ~= ARGV[15] then
+-- 普通入队（包括 Outbox 延后子请求）也要查权，旧队列实例不能绕过已冻结的运行。
+local seeds = ARGV[12] and KEYS[18]
+local cooperative = ARGV[19] == '1'
+if not seeds then
+    local member = ack_member(18, ARGV[11], now)
+    if member == false or (member and member.seal ~= '') then return -3 end
+else
+    local generation = redis.call('HGET', seeds, 'generation')
+    if now >= tonumber(ARGV[13]) or redis.call('PTTL', seeds) ~= -1
+        or not generation or (ARGV[16] ~= '' and generation ~= ARGV[16])
+        or redis.call('HGET', seeds, 'dataset') ~= ARGV[15] then
         return -3
     end
     -- 同一 Redis 库内在可见性边界再次检查所有权。异库只兑现未超期的冻结意图。
-    if KEYS[20] and not cooperation_ready(KEYS[20], seeds, cjson.decode(ARGV[16]), 21) then
+    if cooperative then
+        if not cooperation_ready(KEYS[21], seeds, cjson.decode(ARGV[18]), 24) then return -3 end
+    elseif redis.call('EXISTS', KEYS[21], KEYS[22], KEYS[23]) ~= 0 then
         return -3
-    end
+    elseif ARGV[18] ~= '' then
+        local grant = ARGV[20] and {seed=true, write=cjson.decode(ARGV[20])}
+        if not recovery_authorized(seeds, KEYS[20], KEYS[19], KEYS[24], KEYS[25], KEYS[26], ARGV[18], now, grant) then return -3 end
+    elseif redis.call('EXISTS', KEYS[20]) ~= 0 or redis.call('HEXISTS', seeds, 'binding') == 1 then return -3 end
     if KEYS[19] and KEYS[19] ~= seeds then
         local owner = redis.call('GET', KEYS[19])
         if not owner then return -3 end
         local rec = cjson.decode(owner)
         if rec.status ~= 'running' or rec.owner_epoch ~= tonumber(ARGV[14])
+            or rec.activation_stage ~= 'activated' or rec.launch_pending or rec.termination_unverified
+            or rec.terminal_receipt ~= cjson.null or rec.seed_complete or rec.seed_generation ~= generation
             or rec.termination_fenced_epoch >= rec.owner_epoch or rec.exit_proof_json
             or (tonumber(rec.owner_lease_expires_at) or 0) <= now
             or rec.seed_dataset ~= ARGV[15] or rec.seed_verified ~= tonumber(ARGV[11])
             or rec.seed_intent ~= cjson.decode(ARGV[12])[2] then return -3 end
     end
+    if not cooperative and ARGV[18] ~= '' and not matches_prefix(
+            tonumber(redis.call('HGET', seeds, 'count')), redis.call('HGET', seeds, 'prefix'),
+            tonumber(ARGV[11]), ARGV[17], cjson.decode(ARGV[12])[2]) then return -3 end
     if redis.call('HEXISTS', seeds, ARGV[11]) == 1 then return 0 end
+    -- 普通重发会清除旧 epoch，恢复投种不可覆盖尚未核销的发布回执。
+    if redis.call('HEXISTS', KEYS[11], request_id) == 1 then return -3 end
+    local width = (not cooperative and ARGV[18] ~= '') and 5 + redis.call('HEXISTS', seeds, 'witness_cursor') or 3
     if redis.call('HEXISTS', seeds, 'id:' .. request_id) == 1
-        or redis.call('HLEN', seeds) ~= 3 + tonumber(ARGV[11]) * 2
+        or redis.call('HLEN', seeds) ~= width + tonumber(ARGV[11]) * 2
         or redis.call('HGET', seeds, 'count') ~= ARGV[11]
         or redis.call('ZSCORE', completed_key, request_id)
         or redis.call('HEXISTS', staged_key, request_id) == 1 then return 0 end
@@ -127,8 +149,8 @@ end
 local meta_obj = {
     child_count = 0, sink_count = 0, has_result = 0,
     generation = ARGV[8],
-    cooperation_seed = KEYS[20] and ARGV[11] or nil,
-    cooperation_input = KEYS[20] and redis.sha1hex(cjson.encode({
+    cooperation_seed = cooperative and ARGV[11] or nil,
+    cooperation_input = cooperative and redis.sha1hex(cjson.encode({
         ARGV[8], ARGV[11], ARGV[12], payload_json, ARGV[15]
     })) or nil,
     root_identity = ARGV[9],
@@ -148,6 +170,9 @@ else
 end
 
 if seeds then
+    if not cooperative and ARGV[18] ~= '' then
+        redis.call('HSET', seeds, 'prefix', redis.sha1hex(redis.call('HGET', seeds, 'prefix') .. cjson.decode(ARGV[12])[2]))
+    end
     redis.call('HSET', seeds, ARGV[11], ARGV[12], 'id:' .. request_id, ARGV[11],
         'count', tonumber(ARGV[11]) + 1)
 end

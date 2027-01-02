@@ -2,16 +2,19 @@
 """Redis Cluster-safe Queue V2 implementation powered by atomic Lua scripts."""
 
 from collections import deque
+from contextlib import contextmanager
+from dataclasses import dataclass
 from hashlib import sha256
 import json
 from pathlib import Path
 import threading
-from typing import Any, Callable, Deque, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Deque, Dict, Iterable, Iterator, List, Optional, Tuple
 import uuid
+from weakref import ref
 
 import redis
 
-from strider.core.exceptions import TaskResultConflictError
+from strider.core.exceptions import RecoveryRejectedError, TaskResultConflictError
 from strider.queue.root_ack import RELEASE_ROOT_ACKS_LUA, RootAckChanged, inherited_child_identity
 
 _REDIS_TRANSIENT_ERRORS = tuple(
@@ -48,6 +51,255 @@ from strider.queue.base import (
 )
 
 _LUA_DIR = Path(__file__).resolve().parent / "lua"
+WitnessTransaction = Callable[[str, str, str, Callable[[], None], Callable[[], None]], Any]
+_WitnessWrite = Callable[[Any, str, WitnessTransaction], Any]
+
+
+def recovery_primary(client: Any, key: str) -> Any:
+    """Cluster 的无键查询和事务必须走目标槽的同一主节点。连接池仍归原客户端所有。"""
+    if not isinstance(client, redis.RedisCluster):
+        return client
+    node = client.get_node_from_key(key)
+    if node is None:
+        raise RecoveryRejectedError("无法定位接续记录所属主库")
+    return client.get_redis_connection(node)
+
+
+@contextmanager
+def recovery_pipeline(client: Any, key: str, *, transaction: bool = True) -> Iterator[Any]:
+    with recovery_primary(client, key).pipeline(transaction=transaction) as pipe:
+        try:
+            yield pipe
+        finally:
+            # EXEC 正常返回时已释放。提前拒绝或查证失败时不能再依赖 UNWATCH，
+            # 否则清理超时会掩盖原始异常，并阻塞单连接池上的关闭或退还。
+            if pipe.connection is not None:
+                WatchedCommit.discard(pipe)
+
+
+def _commit_queued(pipe: Any, on_dispatch: Optional[Callable[[], None]]) -> Any:
+    """已在服务端排队，只能通过同一连接发送一次 EXEC。连接的归还由事务调用方负责。"""
+    conn = pipe.connection
+    command = conn.pack_command("EXEC")
+    if on_dispatch:
+        on_dispatch()
+    conn.send_packed_command(command, check_health=False)
+    # 只有协议层的空回复才能证明 WATCH 中止。普通命令的响应转换可能丢弃已提交的结果。
+    return conn.read_response()
+
+
+class WatchedConnectionChanged(RecoveryRejectedError):
+    """原连接或逻辑库改变，尚未提交。只能从头查证原身份。"""
+
+
+class WatchedCommitAborted(redis.WatchError):
+    """仅用于 EXEC 明确返回空回复，区别于传输层 WatchError。"""
+
+
+class ReadPacket:
+    """仅复用同一连接上相同只读命令的编码。每次发送、监视及回复核验仍独立执行。"""
+
+    def __init__(self) -> None:
+        self._last: tuple[ref[Any], tuple[Any, ...], tuple[bytes, ...]] | None = None
+
+    def send(self, conn: Any, *commands: Any) -> None:
+        last = self._last
+        if last is None or last[0]() is not conn or last[1] != commands:
+            last = self._last = ref(conn), commands, tuple(conn.pack_commands(commands))
+        conn.send_packed_command(last[2])
+
+
+@dataclass(frozen=True)
+class WatchedCommit:
+    """控制脚本与业务命令共用同一提交边界。只认原连接的 EXEC 空回复为事务中止。"""
+
+    client_id: int
+    primary: str
+    database: str
+
+    @staticmethod
+    def discard(pipe: Any) -> None:
+        # 不依赖 UNWATCH 回包。异常连接可能留有未读响应，断开后立即释放池槽供补偿使用。
+        pipe.watching = False
+        if pipe.connection is not None:
+            pipe.connection.disconnect()
+            # 断开的连接对象也会被池复用。下次连接必须选回该池配置的库。
+            pipe.connection.db = pipe.connection_pool.connection_kwargs.get("db", 0)
+        pipe.reset()
+
+    @staticmethod
+    def checked_client(pipe: Any, database: Optional[str] = None) -> Tuple[int, str]:
+        # 必须在 WATCH 前确认实际库号。若先在错误库建立了监视，之后切回正确库也不能补救。
+        configured = str(pipe.connection_pool.connection_kwargs.get("db", 0)) if database is None else database
+        return WatchedCommit._client(pipe, pipe.immediate_execute_command("CLIENT INFO"), configured)
+
+    @staticmethod
+    def _client(pipe: Any, selected: Any, configured: str) -> Tuple[int, str]:
+        if str(selected.get("db")) != configured or not str(selected.get("id")).isdecimal():
+            WatchedCommit.discard(pipe)
+            raise WatchedConnectionChanged("Redis 实际逻辑库或连接与配置不符")
+        return int(selected["id"]), configured
+
+    @classmethod
+    def watch(
+        cls, pipe: Any, *keys: str, client: Optional[Tuple[int, str]] = None, require_source: bool = True,
+    ) -> "WatchedCommit":
+        # 连接编号只在单个进程内唯一，必须同时记录主库进程和复制历史。
+        client_id, database = client or cls.checked_client(pipe)
+        primary = pipe.immediate_execute_command(*_PRIMARY_COMMAND)
+        if primary is None or (require_source and not primary):
+            raise RecoveryRejectedError("无法确认监视连接及主库身份")
+        watched = cls(client_id, _to_str(primary), database)
+        watched.extend(pipe, *keys)
+        return watched
+
+    def _check_route(self, client: Any, primary: Any) -> None:
+        info = _to_str(client).split()
+        if (f"id={self.client_id}" not in info or f"db={self.database}" not in info
+                or _to_str(primary) != self.primary):
+            raise WatchedConnectionChanged("监视期间提交连接已改变")
+
+    @staticmethod
+    def _watch_commands(*keys: str) -> tuple[Any, ...]:
+        # 监视与查证合并发送，不能先在错误库监视再切回。
+        return ("WATCH", *keys), ("CLIENT", "INFO"), _PRIMARY_COMMAND
+
+    def _accept_watch(self, pipe: Any) -> None:
+        conn = pipe.connection
+        if _to_str(conn.read_response()) != "OK":
+            raise WatchedConnectionChanged("无法建立提交监视")
+        self._check_route(conn.read_response(), conn.read_response())
+        pipe.watching = True
+
+    def extend(self, pipe: Any, *keys: str) -> None:
+        conn = pipe.connection
+        try:
+            conn.send_packed_command(conn.pack_commands(self._watch_commands(*keys)), check_health=False)
+            self._accept_watch(pipe)
+        except BaseException:
+            self.discard(pipe)
+            raise
+
+    @classmethod
+    def start_read(cls, pipe: Any, key: str, packet: ReadPacket) -> None:
+        """仅用于新开的 recovery_pipeline。先发出各库的监视，统一收取回复。"""
+        pool = pipe.connection_pool
+        # redis-py 5.0–5.2 必须传入命令名，5.3 起该参数已弃用。
+        conn = pool.get_connection("WATCH") if redis.VERSION < (5, 3) else pool.get_connection()
+        pipe.connection = conn
+        packet.send(conn, ("CLIENT", "INFO"), _PRIMARY_COMMAND, *cls._watch_commands(key))
+
+    @classmethod
+    def read_watch(cls, pipe: Any) -> "WatchedCommit":
+        conn = pipe.connection
+        configured = str(pipe.connection_pool.connection_kwargs.get("db", 0))
+        client_id, database = cls._client(pipe, pipe.parse_response(conn, "CLIENT INFO"), configured)
+        primary = conn.read_response()
+        if not primary:
+            raise RecoveryRejectedError("无法确认监视连接及主库身份")
+        watched = cls(client_id, _to_str(primary), database)
+        watched._accept_watch(pipe)
+        return watched
+
+    def eval(
+        self, pipe: Any, *command: Any, on_dispatch: Optional[Callable[[], None]] = None,
+        commit: Callable[..., Any] = _commit_queued,
+    ) -> Any:
+        """单脚本查证、登记和撤销共用连接终检，不能在 MULTI 前直接执行。"""
+        pipe.multi()
+        pipe.eval(*command)
+        results = self.execute(pipe, tuple(cmd for cmd, _ in pipe.command_stack), commit, on_dispatch)
+        if results is None:
+            raise WatchedCommitAborted("提交前监视的记录已改变")
+        return results[0]
+
+    @staticmethod
+    def require_connection(pipe: Any) -> None:
+        # 与 redis-py 5/8 的 send_packed_command 保持一致。只能确证本地断开，不能推断远端结果。
+        if pipe.connection is None or not pipe.connection._sock:
+            raise redis.ConnectionError("发送 EXEC 前监视连接已断开")
+
+    @classmethod
+    def _reject_reconnect(cls, connection: Any) -> None:
+        # redis-py 的连接回调必须是绑定方法。新连接既没有 WATCH，也没有 MULTI。
+        raise redis.ConnectionError("事务排队期间连接已断开")
+
+    @contextmanager
+    def _transaction(self, pipe: Any) -> Iterator[Any]:
+        conn = pipe.connection
+        if not pipe.watching or conn is None:
+            raise RecoveryRejectedError("提交缺少原监视连接")
+        completed = False
+        conn.register_connect_callback(self._reject_reconnect)
+        try:
+            yield conn
+            completed = True
+        finally:
+            conn.deregister_connect_callback(self._reject_reconnect)
+            if completed:
+                # 只有读完 EXEC 并确认连接身份后才能归还。
+                pipe.watching = False
+                pipe.reset()
+            else:
+                self.discard(pipe)
+
+    @staticmethod
+    def _queued(conn: Any, commands: tuple[Any, ...], *, sent: bool) -> None:
+        if _to_str(conn.read_response()) != "OK":
+            raise WatchedConnectionChanged("监视期间提交连接已改变")
+        if not sent:
+            conn.send_packed_command(conn.pack_commands(commands), check_health=False)
+        for _ in commands:
+            if _to_str(conn.read_response()) != "QUEUED":
+                raise RecoveryRejectedError("事务命令未能排队")
+
+    @staticmethod
+    def _results(results: Any, count: int) -> Any:
+        if results is not None:
+            if not isinstance(results, list) or len(results) != count:
+                raise redis.ConnectionError("事务返回的命令数量不符")
+            for result in results:
+                if isinstance(result, redis.exceptions.ResponseError):
+                    raise result
+        return results
+
+    @contextmanager
+    def verify_persistent(self, pipe: Any, key: str, value: str, packet: ReadPacket) -> Iterator[None]:
+        """进入时发送只读事务，正常退出时核实回复。批次失败则丢弃尚未收齐的连接。"""
+        pipe.multi()
+        pipe.client_info()
+        pipe.eval(_MATCH_PERSISTENT, 1, key, value)
+        commands = tuple(cmd for cmd, _ in pipe.command_stack)
+        with self._transaction(pipe) as conn:
+            # 这里只发送固定的只读命令，即使 MULTI 被拒绝也不能写入。
+            packet.send(conn, ("MULTI",), *commands, ("EXEC",))
+            yield
+            self._queued(conn, commands, sent=True)
+            results = self._results(conn.read_response(), 2)
+            if results is None:
+                raise WatchedCommitAborted("查证前监视的记录已改变")
+            client, (primary, matched) = results
+            self._check_route(client, primary)
+            if matched != 1:
+                raise RecoveryRejectedError("独立回执登记缺失、主库已改变或历史回退分叉")
+
+    def execute(
+        self, pipe: Any, commands: tuple[Any, ...],
+        commit: Callable[..., Any], on_dispatch: Optional[Callable[[], None]],
+    ) -> Any:
+        if not commands:
+            raise RecoveryRejectedError("提交缺少待执行命令")
+        with self._transaction(pipe) as conn:
+            # 必须等 MULTI 成功再发送写命令，否则脚本可能在事务外生效。
+            conn.send_packed_command(conn.pack_commands([("CLIENT", "INFO"), _PRIMARY_COMMAND, ("MULTI",)]))
+            self._check_route(conn.read_response(), conn.read_response())
+            self._queued(conn, commands, sent=False)
+            try:
+                results = commit(pipe, on_dispatch)
+            except redis.exceptions.ResponseError as exc:
+                raise redis.ConnectionError("提交结果无法确认") from exc
+            return self._results(results, len(commands))
+
 
 _RUN_OUTCOME_LUA = """
 -- The field boundary is a byte count, not a delimiter restriction on caller IDs.
@@ -80,10 +332,8 @@ end
 
 _FREEZE_OUTPUT = """
 local rid = ARGV[1]
-local raw = redis.call('HGET', KEYS[1], rid)
-if not raw then return 0 end
-local lease = cjson.decode(raw)
-if lease.lease_token ~= ARGV[2] or lease.cooperation then return 0 end
+local lease = worker_lease(KEYS[1], rid, ARGV[2])
+if not lease or lease.cooperation then return 0 end
 local meta = cjson.decode(redis.call('HGET', KEYS[2], rid))
 local body = cjson.decode(redis.call('HGET', KEYS[3], rid))
 if body.request_id ~= rid or body.run_id ~= ARGV[3] or not meta.generation
@@ -217,10 +467,29 @@ def _load_lua(name: str) -> str:
     return (_LUA_DIR / name).read_text(encoding="utf-8")
 
 
-COOPERATION_GUARD_LUA = _load_lua("cooperation.lua")
+# 主库身份包括进程和复制历史，原主重新提升时 run_id 可以不变。仅在单次 Lua 调用内复用。
+REDIS_PRIMARY_LUA = _load_lua("redis_primary.lua")
+REDIS_SOURCE_LUA = REDIS_PRIMARY_LUA + "\n" + _load_lua("redis_source.lua")
+_PRIMARY_COMMAND = ("EVAL", REDIS_PRIMARY_LUA + "return redis_primary()", 0)
+_MATCH_PERSISTENT = REDIS_PRIMARY_LUA + """
+local id = redis_primary()
+return {id or false, redis.call('PTTL', KEYS[1]) == -1 and redis.call('GET', KEYS[1]) == ARGV[1]}
+"""
+RECOVERY_SEED_LUA = REDIS_SOURCE_LUA + _load_lua("recovery_seed.lua")
+COOPERATION_GUARD_LUA = REDIS_SOURCE_LUA + _load_lua("cooperation.lua")
 COOPERATIVE_ACK_LUA = COOPERATION_GUARD_LUA + _load_lua("cooperative_ack.lua")
+_WORKER_LEASE_LUA = COOPERATIVE_ACK_LUA + _load_lua("worker_lease.lua")
 READ_COOPERATIVE_ACKS_LUA = COOPERATIVE_ACK_LUA + _load_lua("read_cooperative_acks.lua")
 _SEAL_COOPERATIVE_ACKS_LUA = COOPERATIVE_ACK_LUA + _load_lua("seal_cooperative_acks.lua")
+
+
+def control_indexes(run_key: str) -> Tuple[str, str, str]:
+    """同库脚本显式声明与 sc:{namespace}:run:<id> 同槽的执行状态和恢复索引。"""
+    namespace, sep, _ = run_key.partition("}:run:")
+    if not sep:
+        raise RecoveryRejectedError("缺少同库控制命名空间")
+    prefix = namespace + "}:runs:"
+    return prefix + "status:running", prefix + "status:stopping", prefix + "seed_counts"
 
 
 def _to_str(val: Any) -> str:
@@ -344,20 +613,8 @@ local lease_token = ARGV[2]
 local record_json = ARGV[3]
 local reason = ARGV[4]
 
-if not redis.call('ZSCORE', processing_key, req_id) then
-    return 0
-end
-local lraw = redis.call('HGET', lease_key, req_id)
-if not lraw then
-    return 0
-end
-local lobj = cjson.decode(lraw)
-if tostring(lobj.lease_token or '') ~= lease_token then
-    return 0
-end
-
-local t = redis.call('TIME')
-local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
+local lease, _, now = worker_lease(lease_key, req_id, lease_token, 'park')
+if not lease then return 0 end
 
 redis.call('ZREM', processing_key, req_id)
 redis.call('HDEL', lease_key, req_id)
@@ -418,14 +675,21 @@ if not redis.call('ZSCORE', uncertain_key, req_id) then
     return 0
 end
 
+local mraw = redis.call('HGET', meta_key, req_id)
+local meta = mraw and cjson.decode(mraw) or {}
+local epoch = tonumber(meta.publish_epoch) or 0
+local command_epoch = tonumber(ARGV[9]) or 0
 local t = redis.call('TIME')
 local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
 
 if action == 'mark_completed' then
-    local mraw = redis.call('HGET', meta_key, req_id)
-    local epoch = mraw and tonumber(cjson.decode(mraw).publish_epoch) or 0
+    if command_epoch > 0 then
+        -- 回放在激活前撤回时，原记录仍在较早的代次，ACK 要交给当前 M。
+        if epoch <= 0 or epoch > command_epoch then return 0 end
+        epoch = command_epoch
+    end
     if epoch and epoch > 0 then redis.call('HSET', KEYS[17], req_id, tostring(epoch)) end
-    record_outcome(KEYS[19], payload_key, req_id, mraw and cjson.decode(mraw), 'succeeded', 'mark_completed')
+    record_outcome(KEYS[19], payload_key, req_id, mraw and meta, 'succeeded', 'mark_completed')
     -- Administrative completion revokes a replay that has not activated yet.
     redis.call('HDEL', KEYS[14], req_id)
     redis.call('ZREM', KEYS[15], req_id)
@@ -436,7 +700,7 @@ if action == 'mark_completed' then
     redis.call('HDEL', meta_key, req_id)
     redis.call('DEL', prog_children_key, prog_sinks_key, prog_result_key)
     if comp_ttl > 0 then
-        local root = mraw and cjson.decode(mraw).root_identity
+        local root = meta.root_identity
         if root and root ~= "" then
             redis.call('SET', KEYS[18], root, 'PX', math.ceil(comp_ttl * 1000))
         else
@@ -469,6 +733,7 @@ if action == 'mark_completed' then
     return 1
 end
 
+if ARGV[10] == '1' and command_epoch > 0 and epoch >= command_epoch then return 0 end
 if redis.call('HEXISTS', payload_key, req_id) == 0 then
     redis.call('ZREM', uncertain_key, req_id)
     redis.call('HDEL', uncertain_meta_key, req_id)
@@ -487,8 +752,6 @@ if max_q > 0 then
     end
 end
 
-local parked_meta = redis.call('HGET', meta_key, req_id)
-local meta = parked_meta and cjson.decode(parked_meta) or {}
 if not meta.generation or meta.generation == '' or
    redis.call('EXISTS', prog_result_key) ~= meta.has_result or
    redis.call('SCARD', prog_children_key) ~= meta.child_count or
@@ -497,16 +760,15 @@ if not meta.generation or meta.generation == '' or
 end
 if ARGV[10] == '1' then
     local staged_key = KEYS[14]
-    local epoch = tonumber(ARGV[9]) or 0
     local old = redis.call('HGET', staged_key, req_id)
-    if old and (tonumber(cjson.decode(old).publish_epoch) or 0) >= epoch then return 0 end
+    if old and (tonumber(cjson.decode(old).publish_epoch) or 0) >= command_epoch then return 0 end
     redis.call('HSET', staged_key, req_id, cjson.encode({
         generation = meta.generation, root_identity = meta.root_identity,
         has_result = meta.has_result, child_count = meta.child_count, sink_count = meta.sink_count,
         payload = redis.call('HGET', payload_key, req_id), priority = meta.priority or 300,
         max_retries = meta.max_retries or 3, attempts = meta.attempts or 0,
         last_error = meta.last_error, available_at = now + delay, staged_at = now,
-        publish_epoch = epoch, replay = true, replay_source = 'uncertain',
+        publish_epoch = command_epoch, replay = true, replay_source = 'uncertain',
         failed_at = redis.call('ZSCORE', uncertain_key, req_id), reset_attempts = reset_attempts == '1'
     }))
     if KEYS[15] and KEYS[15] ~= '' then redis.call('ZADD', KEYS[15], now, req_id) end
@@ -882,6 +1144,36 @@ end
 return 1
 """
 
+# 不把大正文传回扫描者。索引过期、读取代次和清理空索引必须是同一快照。
+_REDIS_STAGED_PAGE_LUA = """
+if redis.replicate_commands then pcall(redis.replicate_commands) end
+local ids = redis.call('ZRANGEBYSCORE', KEYS[2], '-inf', ARGV[1], 'LIMIT', ARGV[2], ARGV[3])
+local result = {}
+for _, id in ipairs(ids) do
+    local raw = redis.call('HGET', KEYS[1], id)
+    if not raw then
+        redis.call('ZREM', KEYS[2], id)
+    else
+        local staged = cjson.decode(raw)
+        if ARGV[1] ~= '-1' or staged.cancelled then
+            result[#result + 1] = {id, staged.publish_epoch or 0}
+        end
+    end
+end
+return result
+"""
+
+_REDIS_TOUCH_STAGED_LUA = """
+if redis.replicate_commands then pcall(redis.replicate_commands) end
+local raw = redis.call('HGET', KEYS[1], ARGV[1])
+if not raw then return 0 end
+local staged = cjson.decode(raw)
+if staged.cancelled or staged.publish_epoch ~= tonumber(ARGV[2]) then return 0 end
+local t = redis.call('TIME')
+redis.call('ZADD', KEYS[2], tonumber(t[1]) + tonumber(t[2]) / 1000000, ARGV[1])
+return 1
+"""
+
 # KEYS: [1] staged, [2] staged_ts
 # ARGV: [1] max_age_seconds, [2] limit
 _REDIS_PURGE_EXPIRED_STAGED_LUA = """
@@ -1114,6 +1406,10 @@ class RedisLeaseQueue(QueueBackend):
         self.key_processing = f"{prefix}:processing"
         self.key_payload = f"{prefix}:payload"
         self.key_seed_proofs = f"{prefix}:seed_proofs"
+        self.key_seed_owner = f"{prefix}:seed_owner"
+        self._seed_owner = ""
+        self._witness_write: Optional[_WitnessWrite] = None
+        self._witness_lock = threading.Lock()
         self.key_cooperation = f"{prefix}:cooperation"
         self.key_cooperative_acks = f"{prefix}:cooperative_acks"
         self.key_cooperative_ack_header = f"{prefix}:cooperative_ack_header"
@@ -1144,24 +1440,24 @@ class RedisLeaseQueue(QueueBackend):
         self._ack_scan_lock = threading.Lock()
 
         self._script_enqueue = self._redis.register_script(
-            _BEGIN_GENERATION_LUA + COOPERATION_GUARD_LUA + _load_lua("enqueue.lua")
+            _BEGIN_GENERATION_LUA + COOPERATIVE_ACK_LUA + _load_lua("enqueue.lua")
         )
         self._script_enqueue_child = self._redis.register_script(
-            _PROGRESS_META_LUA + _BEGIN_GENERATION_LUA + _load_lua("enqueue_child.lua")
+            _PROGRESS_META_LUA + _BEGIN_GENERATION_LUA + _WORKER_LEASE_LUA + _load_lua("enqueue_child.lua")
         )
         self._script_claim = self._redis.register_script(COOPERATIVE_ACK_LUA + _load_lua("claim.lua"))
-        self._script_renew = self._redis.register_script(_load_lua("renew.lua"))
+        self._script_renew = self._redis.register_script(_WORKER_LEASE_LUA + _load_lua("renew.lua"))
         self._script_ack = self._redis.register_script(
-            _RUN_OUTCOME_LUA + COOPERATIVE_ACK_LUA + _load_lua("ack.lua")
+            _RUN_OUTCOME_LUA + _WORKER_LEASE_LUA + _load_lua("ack.lua")
         )
-        self._script_nack = self._redis.register_script(_RUN_OUTCOME_LUA + _load_lua("nack.lua"))
+        self._script_nack = self._redis.register_script(_RUN_OUTCOME_LUA + _WORKER_LEASE_LUA + _load_lua("nack.lua"))
         self._script_reap = self._redis.register_script(_RUN_OUTCOME_LUA + _load_lua("reap.lua"))
         self._script_stats = self._redis.register_script(_load_lua("stats.lua"))
         self._script_update_progress = self._redis.register_script(
-            _PROGRESS_META_LUA + _load_lua("update_progress.lua")
+            _PROGRESS_META_LUA + _WORKER_LEASE_LUA + _load_lua("update_progress.lua")
         )
         self._script_task_result = self._redis.register_script(
-            _PROGRESS_META_LUA + _load_lua("task_result.lua")
+            _PROGRESS_META_LUA + _WORKER_LEASE_LUA + _load_lua("task_result.lua")
         )
         self._script_dead_letter_admin = self._redis.register_script(
             _load_lua("dead_letter_admin.lua")
@@ -1183,8 +1479,9 @@ local raw = redis.call('HGET', KEYS[8], ARGV[1])
 return {st, raw and cjson.decode(raw).root_identity or ''}
 """
         )
+        self._script_freeze_output = self._redis.register_script(_WORKER_LEASE_LUA + _FREEZE_OUTPUT)
         self._script_record_uncertainty = self._redis.register_script(
-            _RUN_OUTCOME_LUA + _REDIS_RECORD_UNCERTAINTY_LUA
+            _RUN_OUTCOME_LUA + _WORKER_LEASE_LUA + _REDIS_RECORD_UNCERTAINTY_LUA
         )
         self._script_resolve_uncertainty = self._redis.register_script(
             _RUN_OUTCOME_LUA + _REDIS_RESOLVE_UNCERTAINTY_LUA
@@ -1200,6 +1497,10 @@ return {st, raw and cjson.decode(raw).root_identity or ''}
         self._script_activate_staged = self._redis.register_script(
             _RUN_OUTCOME_LUA + _PROGRESS_META_LUA + _BEGIN_GENERATION_LUA + _REDIS_ACTIVATE_STAGED_LUA
         )
+        self._staged_offset = 0
+        self._staged_scan_lock = threading.Lock()
+        self._script_staged_page = self._redis.register_script(_REDIS_STAGED_PAGE_LUA)
+        self._script_touch_staged = self._redis.register_script(_REDIS_TOUCH_STAGED_LUA)
         self._script_abort_staged = self._redis.register_script(
             _REDIS_ABORT_STAGED_LUA
         )
@@ -1254,20 +1555,10 @@ return {st, raw and cjson.decode(raw).root_identity or ''}
             return False
         self._validate_identifier(request_id, "request_id")
 
-        def _check():
-            pipe = self._redis.pipeline(transaction=False)
-            pipe.zscore(self.key_processing, request_id)
-            pipe.hget(self.key_lease, request_id)
-            return pipe.execute()
-
-        proc_score, lease_raw = self._call_redis(_check)
-        if proc_score is None or not lease_raw:
-            return False
-        try:
-            lease_data = json.loads(_to_str(lease_raw))
-        except (ValueError, TypeError):
-            return False
-        return isinstance(lease_data, dict) and lease_data.get("lease_token") == lease_token
+        return bool(self._call_with_lease(
+            self._script_renew, keys=[self.key_processing, self.key_lease],
+            args=[request_id, lease_token, ""],
+        ))
 
     def is_active_or_dead(self, request_id: str) -> bool:
         self._validate_identifier(request_id, "request_id")
@@ -1561,7 +1852,7 @@ return {st, raw and cjson.decode(raw).root_identity or ''}
         _staged: bool = False,
         _root_identity: str = "",
         _ack_version: Optional[int] = None,
-        _seed_proof: Optional[Tuple[int, str, float, int, str]] = None,
+        _seed_proof: Optional[Tuple[int, str, float, int, str, str, str]] = None,
         _seed_owner_key: Optional[str] = None,
         _barrier: Optional[Tuple[str, Tuple[str, ...]]] = None,
     ) -> bool:
@@ -1607,8 +1898,21 @@ return {st, raw and cjson.decode(raw).root_identity or ''}
                     f"Redis queue {self.queue_id!r} backlog reached max_queue_size={max_q}"
                 )
             return code == 1
-        res = self._call_redis(
-            self._script_enqueue,
+        authority_args: Tuple[Any, ...]
+        if _seed_proof:
+            group_keys = _barrier[1] if _barrier else (
+                self.key_cooperation, self.key_cooperative_ack_header, self.key_cooperative_acks,
+            )
+            authority_keys = [self.key_seed_proofs, _seed_owner_key or self.key_seed_proofs, self.key_seed_owner,
+                              *group_keys]
+            if not _barrier and _seed_owner_key:
+                authority_keys.extend(control_indexes(_seed_owner_key))
+            authority_args = (*_seed_proof, _barrier[0] if _barrier else self._seed_owner, int(bool(_barrier)))
+        else:
+            authority_keys = self._membership_keys()
+            authority_args = ()
+        res = self._call_authorized(
+            self._script_enqueue, seed=bool(_seed_proof),
             keys=[
                 self.key_ready,
                 self.key_delayed,
@@ -1627,9 +1931,7 @@ return {st, raw and cjson.decode(raw).root_identity or ''}
                 self._key_progress_result(request_id),
                 self.key_pending_root_acks,
                 self.key_ack_version,
-                *([self.key_seed_proofs] if _seed_proof else []),
-                *([_seed_owner_key or self.key_seed_proofs] if _seed_owner_key or _barrier else []),
-                *(_barrier[1] if _barrier else ()),
+                *authority_keys,
             ],
             args=[
                 request_id,
@@ -1642,13 +1944,12 @@ return {st, raw and cjson.decode(raw).root_identity or ''}
                 uuid.uuid4().hex,
                 _root_identity,
                 "" if _ack_version is None else _ack_version,
-                *(_seed_proof or ()),
-                *([_barrier[0]] if _barrier else []),
+                *authority_args,
             ],
         )
         code = int(res)
         if code == -3:
-            raise ValueError("投种授权已失效")
+            raise RecoveryRejectedError("投种授权已失效")
         if code == -2:
             raise RootAckChanged
         if code == -1:
@@ -1660,58 +1961,59 @@ return {st, raw and cjson.decode(raw).root_identity or ''}
     def recovery_time(self) -> float:
         return self._server_time()
 
+    def _unsettled_keys(self) -> Tuple[str, ...]:
+        """首次建投种头与最终封存都要求队列已排空，含尚未核销的树和发布回执。"""
+        return (
+            self.key_ready, self.key_delayed, self.key_processing, self.key_staged, self.key_dead,
+            self.key_uncertain, self.key_payload, self.key_lease, self.key_meta, self.key_uncertain_meta,
+            self.key_staged_ts, self.key_pending_root_acks, self.key_acknowledged_epochs,
+        )
+
+    def _seed_initialization_keys(self) -> Tuple[str, ...]:
+        return (*self._unsettled_keys(), self.key_completed, self.key_run_results, self.key_fence, self.key_seed_owner)
+
     def bind_recovery_seeds(self, generation: str, dataset: Optional[str]) -> Tuple[str, int]:
         """队列独立分配数据集标识，控制端首次绑定后不允许同名空库重新初始化。"""
+        keys = (self.key_seed_proofs, self.key_cooperation, self.key_cooperative_ack_header,
+                self.key_cooperative_acks, *self._seed_initialization_keys())
         result = self._call_redis(
             self._redis.eval,
-            """
+            RECOVERY_SEED_LUA + """
             if ARGV[2] == '' and redis.call('EXISTS', KEYS[1]) == 0 then
+                for i=2,#KEYS do
+                    if redis.call('EXISTS', KEYS[i]) ~= 0 then return nil end
+                end
                 redis.call('HSET', KEYS[1], 'generation', ARGV[1], 'dataset', ARGV[3], 'count', 0)
             end
-            local dataset = redis.call('HGET', KEYS[1], 'dataset')
-            if not dataset or (ARGV[2] ~= '' and dataset ~= ARGV[2])
-                or redis.call('HGET', KEYS[1], 'generation') ~= ARGV[1] then return nil end
-            local n = tonumber(redis.call('HGET', KEYS[1], 'count'))
-            if not n or redis.call('HLEN', KEYS[1]) ~= 3 + n * 2 then return nil end
+            local n, dataset = recovery_seed_count(KEYS[1], ARGV[2], ARGV[1], ARGV[4])
+            if not n then return nil end
             return {dataset, n}
             """,
-            1, self.key_seed_proofs, generation, dataset or "", uuid.uuid4().hex,
+            len(keys), *keys, generation, dataset or "", uuid.uuid4().hex, self._seed_owner,
         )
         if not result:
             raise ValueError("恢复种子队列代次或索引不完整")
         return _to_str(result[0]), result[1]
 
+    def _seed_evidence_keys(self) -> Tuple[str, ...]:
+        return (
+            self.key_seed_proofs, self.key_payload, self.key_completed, self.key_ready, self.key_delayed,
+            self.key_processing, self.key_dead, self.key_uncertain, self.key_meta, self.key_lease, self.key_uncertain_meta,
+        )
+
     def verify_recovery_seed(
-        self, position: int, dataset: str, expected: Optional[Tuple[str, str]] = None,
+        self, position: int, dataset: str, expected: Optional[Tuple[str, str]] = None, *, generation: str = "",
     ) -> str:
         """单槽原子读取位置、反向索引和活跃正文或已完成墓碑，ACK 并发时不拼接两次观察。"""
+        keys = (*self._seed_evidence_keys(), self.key_seed_owner)
         result = self._call_redis(
             self._redis.eval,
-            """
-            if redis.call('HGET', KEYS[1], 'dataset') ~= ARGV[2] then return nil end
-            local raw = redis.call('HGET', KEYS[1], ARGV[1])
-            if not raw then return nil end
-            local id = cjson.decode(raw)[1]
-            if redis.call('HGET', KEYS[1], 'id:' .. id) ~= ARGV[1] then return nil end
-            local payload = redis.call('HGET', KEYS[2], id)
-            local completed = redis.call('ZSCORE', KEYS[3], id)
-            local active = 0
-            for k = 4, 8 do
-                if redis.call('ZSCORE', KEYS[k], id) then active = active + 1 end
-            end
-            local meta = redis.call('HGET', KEYS[9], id)
-            if payload and meta and not completed and active == 1 then
-                if redis.call('ZSCORE', KEYS[6], id) and redis.call('HEXISTS', KEYS[10], id) == 0 then
-                    return nil
-                end
-                return {raw, payload}
-            end
-            if completed and not payload and not meta and active == 0 then return {raw} end
-            return nil
+            RECOVERY_SEED_LUA + """
+            local count = recovery_seed_count(KEYS[1], ARGV[2], ARGV[3], ARGV[4])
+            if not count or count <= tonumber(ARGV[1]) then return nil end
+            return recovery_seed_at(1, ARGV[1])
             """,
-            10, self.key_seed_proofs, self.key_payload, self.key_completed, self.key_ready,
-            self.key_delayed, self.key_processing, self.key_dead, self.key_uncertain,
-            self.key_meta, self.key_lease, position, dataset,
+            len(keys), *keys, position, dataset, generation, self._seed_owner,
         )
         if not result:
             raise ValueError("恢复种子缺少位置、请求正文或完成证据")
@@ -1726,16 +2028,16 @@ return {st, raw and cjson.decode(raw).root_identity or ''}
         self, position: int, request_id: str, payload: str, *, identity: str,
         priority: int, max_retries: int, deadline: float, owner_epoch: int,
         owner_key: Optional[str], dataset: str,
-        barrier: Optional[Tuple[str, Tuple[str, ...]]] = None,
+        barrier: Optional[Tuple[str, Tuple[str, ...]]] = None, generation: str = "", prefix: str = "",
     ) -> bool:
         proof = json.dumps([request_id, identity, sha256(payload.encode()).hexdigest()])
         inserted = self.enqueue(
             request_id, payload, priority=priority, max_retries=max_retries,
-            _seed_proof=(position, proof, deadline, owner_epoch, dataset), _seed_owner_key=owner_key,
+            _seed_proof=(position, proof, deadline, owner_epoch, dataset, generation, prefix), _seed_owner_key=owner_key,
             _barrier=barrier,
         )
         if not inserted:
-            self.verify_recovery_seed(position, dataset, (request_id, identity))
+            self.verify_recovery_seed(position, dataset, (request_id, identity), generation=generation)
         return inserted
 
     def _peek_staged_parent_id(
@@ -1851,61 +2153,37 @@ return {st, raw and cjson.decode(raw).root_identity or ''}
         )
         return int(res or 0) == 1
 
-    def _redis_server_now(self) -> float:
-        raw_t = self._call_redis(self._redis.time)
-        if isinstance(raw_t, dict):
-            raw_t = next(iter(raw_t.values()))
-        sec, usec = raw_t
-        return float(sec) + float(usec) / 1_000_000.0
+    def sample_staged_publishes(self, limit: int) -> List[Tuple[str, int]]:
+        with self._staged_scan_lock:
+            page = self._staged_before("+inf", limit, self._staged_offset)
+            self._staged_offset = self._staged_offset + len(page) if len(page) == limit else 0
+            return page
 
     def list_expired_staged_publishes(
         self, *, max_age_seconds: float, limit: int = 100
     ) -> List[Tuple[str, int]]:
         if max_age_seconds <= 0 or limit <= 0:
             return []
-        return self._staged_before(self._redis_server_now() - float(max_age_seconds), limit)
+        return self._staged_before(self._server_time() - float(max_age_seconds), limit)
 
     def cancelled_replays(self, limit: int) -> List[Tuple[str, int]]:
         return self._staged_before(-1, limit)
 
-    def _staged_before(self, cutoff: float, limit: int) -> List[Tuple[str, int]]:
-        raw_ids = self._call_redis(
-            self._redis.zrangebyscore,
-            self.key_staged_ts,
-            "-inf",
-            cutoff,
-            start=0,
-            num=int(limit),
-        )
-        if not raw_ids:
+    def _staged_before(self, cutoff: Any, limit: int, offset: int = 0) -> List[Tuple[str, int]]:
+        if limit <= 0:
             return []
-        rids = [_to_str(rid) for rid in raw_ids]
-        raw_vals = self._call_redis(self._redis.hmget, self.key_staged, rids)
-        out: List[Tuple[str, int]] = []
-        orphan_ts_ids: List[str] = []
-        for rid, raw in zip(rids, raw_vals or []):
-            if not raw:
-                orphan_ts_ids.append(rid)
-                continue
-            try:
-                obj = json.loads(_to_str(raw))
-                ep = int(obj.get("publish_epoch") or 0) if isinstance(obj, dict) else 0
-            except (ValueError, TypeError):
-                obj = None
-                ep = 0
-            if cutoff != -1 or (isinstance(obj, dict) and obj.get("cancelled")):
-                out.append((rid, ep))
-        if orphan_ts_ids:
-            self._call_redis(self._redis.zrem, self.key_staged_ts, *orphan_ts_ids)
-        return out
+        rows = self._call_redis(
+            self._script_staged_page, keys=[self.key_staged, self.key_staged_ts],
+            args=[cutoff, offset, int(limit)],
+        )
+        return [(_to_str(rid), int(epoch)) for rid, epoch in rows]
 
     def touch_staged_publish(self, request_id: str, *, publish_epoch: int) -> bool:
         self._validate_identifier(request_id, "request_id")
-        if self.get_staged_publish_epoch(request_id) != int(publish_epoch):
-            return False
-        now = self._redis_server_now()
-        self._call_redis(self._redis.zadd, self.key_staged_ts, {request_id: now}, xx=True)
-        return True
+        return bool(self._call_redis(
+            self._script_touch_staged, keys=[self.key_staged, self.key_staged_ts],
+            args=[request_id, publish_epoch],
+        ))
 
     def get_staged_publish_epoch(self, request_id: str) -> Optional[int]:
         self._validate_identifier(request_id, "request_id")
@@ -1987,7 +2265,7 @@ return {st, raw and cjson.decode(raw).root_identity or ''}
                     f"Parent task {parent_request_id!r} exceeded max_children_per_task={max_children}"
                 )
             return code
-        res = self._call_redis(
+        res = self._call_with_lease(
             self._script_enqueue_child,
             keys=[
                 self.key_ready,
@@ -2044,27 +2322,334 @@ return {st, raw and cjson.decode(raw).root_identity or ''}
         self._member_grant = grant
         self._member_owner = owner_key
 
+    def _recovery_db_suffix(self) -> str:
+        # Cluster 固定使用 DB 0。普通代理隐藏连接池时，不能把未知路由当成默认库。
+        if isinstance(self._redis, redis.RedisCluster):
+            return ""
+        pool = getattr(self._redis, "connection_pool", None)
+        options = getattr(pool, "connection_kwargs", None)
+        if not isinstance(options, dict) or ("db" not in options and not isinstance(pool, redis.ConnectionPool)):
+            raise RecoveryRejectedError("无法确认业务 Redis 逻辑库")
+        db = int(options.get("db", 0))
+        return f"/{db}" if db else ""
+
+    def _check_recovery_db(self, pipe: Any, source: Optional[str] = None) -> Tuple[int, str]:
+        # 在事务排队前核实实际连接。代理可能声明另一个连接池，绑定之后整个客户端也可能被替换。
+        configured = self._recovery_db_suffix().removeprefix("/")
+        if source is not None and source.partition("/")[2] != configured:
+            raise RecoveryRejectedError("业务 Redis 逻辑库与原绑定不符")
+        try:
+            return WatchedCommit.checked_client(pipe, configured or "0")
+        except redis.exceptions.ResponseError as exc:
+            raise RecoveryRejectedError("无法核实业务 Redis 实际逻辑库") from exc
+
+    def _watch_recovery(
+        self, pipe: Any, stamp: str, *, owner_only: bool = False, require_source: bool = True,
+    ) -> WatchedCommit:
+        # 仅同库独立执行可显式记录 INFO server 不可读。缺字段、见证身份或分库不能降级。
+        source = None
+        if stamp:
+            owner = json.loads(stamp)
+            source = owner[4]
+            require_source = not (len(owner) == 6 and source.partition("/")[0] == owner[5] == "")
+        keys = (self.key_seed_owner,) if owner_only else (self.key_seed_owner, self.key_seed_proofs)
+        return WatchedCommit.watch(
+            pipe, *keys, client=self._check_recovery_db(pipe, source), require_source=require_source,
+        )
+
+    def _execute_watched(
+        self, pipe: Any, connection: WatchedCommit, *commands: Any, on_dispatch: Optional[Callable[[], None]] = None,
+    ) -> Any:
+        if pipe.transaction or pipe.command_stack:
+            raise RecoveryRejectedError("业务提交缺少独占的监视连接")
+        return connection.execute(pipe, commands, _commit_queued, on_dispatch)
+
+    def _execute_binding(
+        self, pipe: Any, connection: WatchedCommit, *command: Any, before_commit: Optional[Callable[[], None]],
+    ) -> Any:
+        try:
+            results = self._execute_watched(pipe, connection, ("EVAL", *command), on_dispatch=before_commit)
+        except redis.exceptions.WatchError as exc:
+            raise QueueConnectionError("无法确认换代提交结果") from exc
+        if results is None:
+            raise RecoveryRejectedError("换代终检后授权已改变")
+        return results[0]
+
+    def _eval_recovery(
+        self, stamp: str, *command: Any, revalidate: Optional[Callable[[Any], None]] = None,
+        before_commit: Optional[Callable[[], None]] = None, require_source: bool = True,
+        owner_key: Optional[str] = None,
+    ) -> Any:
+        with recovery_pipeline(self._redis, self.key_seed_owner, transaction=False) as pipe:
+            connection = self._call_redis(
+                self._watch_recovery, pipe, stamp, owner_only=revalidate is None, require_source=require_source,
+            )
+            if revalidate:
+                # 初次绑定没有前序封存，也必须在同一次 WATCH 内终检和提交。
+                if owner_key:
+                    self._call_redis(connection.extend, pipe, owner_key)
+                revalidate(pipe)
+                assert before_commit is not None
+                return self._call_redis(self._execute_binding, pipe, connection, *command, before_commit=before_commit)
+            return self._call_redis(connection.eval, pipe, *command)
+
+    def _recovery_owner(self, *, require_source: bool) -> Tuple[str, str]:
+        previous, source = self._eval_recovery(
+            "", REDIS_SOURCE_LUA + "return {redis.call('GET', KEYS[1]) or '', redis_primary() or false}",
+            1, self.key_seed_owner, require_source=require_source,
+        )
+        if source is None or (require_source and not source):
+            raise RecoveryRejectedError("无法确认业务 Redis 主库身份")
+        return _to_str(previous), _to_str(source) + self._recovery_db_suffix()
+
+    def _bind_recovery_owner(
+        self, previous: str, stamp: str, deadline: float, grant: Callable[[], str], owner_key: Optional[str],
+        verified: int, prefix: str, pending: Optional[str], *, runtime: str, expected_seal: Optional[str],
+        revalidate: Callable[[Any], None], before_commit: Callable[[], None],
+        witness_write: Optional[_WitnessWrite] = None, binding_head: str = "",
+    ) -> int:
+        """查权前读取旧值，查权后条件换代并读取最新位置数，延迟绑定不能覆盖后继。"""
+        if self._member_grant is not None and self._member_grant != grant:
+            raise ValueError("该队列已绑定其他执行身份")
+        bind = (
+            RECOVERY_SEED_LUA + """
+            local t = redis.call('TIME')
+            local generation, dataset, run, epoch, source = unpack(cjson.decode(ARGV[2]))
+            local count = recovery_seed_count(KEYS[1], dataset, generation)
+            local old = redis.call('GET', KEYS[2]) or ''
+            local binding, prefix = unpack(redis.call('HMGET', KEYS[1], 'binding', 'prefix'))
+            if not count or (old == '' and (count ~= 0 or binding or prefix))
+                or (old ~= '' and old ~= binding)
+                or not matches_prefix(count, prefix or '', tonumber(ARGV[4]), ARGV[5], ARGV[6])
+                or business_source(ARGV[7]) ~= source
+                or redis.call('EXISTS', KEYS[3], KEYS[4], KEYS[5]) ~= 0
+                or old ~= ARGV[1] or old == '!' .. ARGV[2]
+                or (old ~= '' and redis.call('PTTL', KEYS[2]) ~= -1)
+                or tonumber(ARGV[3]) <= tonumber(t[1]) + tonumber(t[2]) / 1000000 then return nil end
+            if KEYS[6] then
+                local raw = redis.call('GET', KEYS[6])
+                local rec = raw and cjson.decode(raw)
+                if not rec or rec.run_id ~= run or rec.owner_epoch ~= epoch or rec.status ~= 'running' or rec.seed_revoked
+                    or not running_indexes(KEYS[7], KEYS[8], run) or not latest_recovery(KEYS[9], rec)
+                    or (ARGV[8] ~= '' and redis.call('HGET', KEYS[9], 'history:' .. generation) ~= ARGV[8])
+                    or rec.terminal_receipt ~= cjson.null or rec.exit_proof_json or rec.termination_fenced_epoch >= epoch
+                    or type(rec.seed_binding) ~= 'table' or (rec.seed_binding[2] ~= ARGV[2]
+                        and not (rec.seed_binding[1] == ARGV[2] and rec.seed_binding[2] == '')) then return nil end
+            end
+            if old ~= ARGV[2] then
+                redis.call('HSET', KEYS[1], 'binding', ARGV[2], 'prefix', prefix or '')
+                redis.call('SET', KEYS[2], ARGV[2])
+            end
+            return count
+            """,
+            9 if owner_key else 5, self.key_seed_proofs, self.key_seed_owner, self.key_cooperation,
+            self.key_cooperative_ack_header, self.key_cooperative_acks,
+            *((owner_key, *control_indexes(owner_key)) if owner_key else ()),
+            previous, stamp, deadline, verified, prefix, pending or "", self._recovery_db_suffix(), binding_head,
+        )
+        if expected_seal is not None:
+            from strider.queue.exact import recovery_seal
+
+            generation, dataset = json.loads(stamp)[:2]
+            count = self._call_redis(
+                recovery_seal, self, runtime, generation, dataset, verified,
+                owner=previous.removeprefix("!"), digest=prefix, intent=pending,
+                expected=expected_seal, command=bind, owner_key=owner_key,
+                revalidate=lambda _seal, _owner, pipe: revalidate(pipe),
+                before_commit=before_commit,
+            )
+        else:
+            count = self._eval_recovery(
+                stamp, *bind, revalidate=revalidate, before_commit=before_commit, owner_key=owner_key,
+            )
+        if count is None:
+            raise RecoveryRejectedError("业务队列恢复授权已失效或发生换代")
+        self._seed_owner = stamp
+        self._witness_write = witness_write
+        self._member_grant, self._member_owner = grant, owner_key
+        return int(count)
+
+    def _revoke_recovery_command(
+        self, stamp: str, previous: Optional[str], expected: Optional[str], *, require_match: bool = False,
+    ) -> tuple[Any, ...]:
+        # 取消收敛两种可能的原值，冻结和接续还要核实核验过的原值。
+        return (
+            RECOVERY_SEED_LUA + """
+            local current = redis.call('GET', KEYS[1]) or ''
+            if ARGV[6] and current ~= ARGV[6] then return 0 end
+            local owner = cjson.decode(ARGV[1])
+            local gen, dataset = unpack(owner)
+            local matched = ARGV[4] ~= '1' or owner[5] == business_source(ARGV[5])
+            if current == '!' .. ARGV[1] then
+                -- 重复 STOP 仍须核实原业务数据集，单独回放撤销值不能证明已完成。
+                if redis.call('HGET', KEYS[2], 'binding') ~= current or redis.call('PTTL', KEYS[1]) ~= -1
+                    or (ARGV[4] == '1' and not recovery_seed_count(KEYS[2], dataset, gen)) then
+                    return 0
+                end
+                -- 重新冻结后，封存前序仍标明旧主。只在检查点精确命中时中断新主上的换代 WATCH。
+                -- 同名副本也可能持有这份封存值，来源不符不能确认撤销，更不能改写活跃身份。
+                if ARGV[4] == '1' and (matched or ARGV[6]) then redis.call('SET', KEYS[1], current) end
+                return matched and 1 or 0
+            end
+            if not matched then return 0 end
+            -- 见证 STOP 只认检查点封住的前序。读取后回退成未封存值时，不能替它补签换代。
+            local prior = ARGV[2] == '1' and (current == '!' .. ARGV[3]
+                or (current == ARGV[3] and (ARGV[4] ~= '1' or not owner[7])))
+            if current == ARGV[1] or prior then
+                if (redis.call('HGET', KEYS[2], 'binding') or '') ~= current
+                    or not recovery_seed_count(KEYS[2], dataset, gen)
+                    or (current ~= '' and redis.call('PTTL', KEYS[1]) ~= -1) then
+                    return redis.error_reply('Invalid recovery evidence')
+                end
+                if current == '' then redis.call('HSET', KEYS[2], 'prefix', '') end
+                redis.call('HSET', KEYS[2], 'binding', '!' .. ARGV[1])
+                redis.call('SET', KEYS[1], '!' .. ARGV[1])
+            elseif ARGV[6] or ARGV[4] == '1' then return 0 end
+            return 1
+            """,
+            2, self.key_seed_owner, self.key_seed_proofs, stamp,
+            int(previous is not None), previous or "", int(require_match), self._recovery_db_suffix() if require_match else "",
+            *((expected,) if expected is not None else ()),
+        )
+
+    def _revoke_recovery_owner(
+        self, stamp: str, previous: Optional[str] = None, *, expected: Optional[str] = None, require_match: bool = False,
+    ) -> None:
+        command = self._revoke_recovery_command(stamp, previous, expected, require_match=require_match)
+        # 跨代清理允许在已封存的新主上按原值对账，当前执行的 STOP 必须命中绑定时的库。
+        if not self._eval_recovery(stamp if require_match or expected is None else "", *command):
+            raise RecoveryRejectedError("待核换代的业务身份已改变")
+
     def _membership_keys(self) -> List[str]:
-        keys = [self.key_cooperation, self.key_cooperative_ack_header, self.key_cooperative_acks, self.key_seed_proofs]
-        if self._member_owner:
-            keys.append(self._member_owner)
-        return keys
+        return [
+            self.key_cooperation, self.key_cooperative_ack_header, self.key_cooperative_acks, self.key_seed_proofs,
+            self._member_owner or self.key_seed_proofs, self.key_seed_owner,
+            *(control_indexes(self._member_owner) if self._member_owner else (self.key_seed_proofs,) * 3),
+        ]
+
+    def _witness_cursor(self) -> str:
+        return _to_str(self._call_redis(self._redis.hget, self.key_seed_proofs, "witness_cursor") or "")
+
+    def _worker_grant(self) -> str:
+        return self._member_grant() if self._member_grant else ""
+
+    def _check_business_commit(self, database: str, issued: str) -> None:
+        # 分库时控制确认看不到业务换主。按当前路由一次读回原绑定和游标，不能仅凭旧主的 EXEC 回包交付。
+        primary = recovery_primary(self._redis, self.key_seed_owner)
+        with primary.pipeline(transaction=False) as check:
+            check.client_info()
+            check.eval(REDIS_SOURCE_LUA + """
+                return owner_current(KEYS[1], KEYS[2], ARGV[1]) and redis.call('PTTL', KEYS[1]) == -1
+                    and redis.call('HGET', KEYS[1], 'witness_cursor') == ARGV[2] and 1 or 0
+                """, 2, self.key_seed_proofs, self.key_seed_owner, self._seed_owner, issued)
+            info, current = self._call_redis(check.execute)
+        if str(info.get("db")) != database or not current:
+            raise RecoveryRejectedError("业务提交后主库、执行绑定或写入游标已改变")
+
+    def _call_authorized(self, script, *, keys, args, seed=False):
+        if self._witness_write is None:
+            return self._call_redis(script, keys=keys, args=args if seed else [*args, self._worker_grant()])
+
+        connection: WatchedCommit
+
+        def watch_business() -> str:
+            nonlocal connection
+            connection = self._call_redis(self._watch_recovery, pipe, self._seed_owner)
+            return _to_str(self._call_redis(pipe.hget, self.key_seed_proofs, "witness_cursor") or "")
+
+        def invoke(
+            previous: str, issued: str, head: str, revalidate: Callable[[], None], on_dispatch: Callable[[], None],
+        ):
+            # EXEC 明确中止会解除监视并归还连接。重试须重新核实逻辑库和原游标。
+            if not pipe.watching and watch_business() != previous:
+                raise RecoveryRejectedError("业务库写入游标已改变")
+            write = [previous, issued, head] if self._member_owner else [previous, issued]
+            if seed:
+                bound = [*args, json.dumps(write)]
+            else:
+                grant = json.loads(authorization)
+                grant["write"] = write
+                bound = [*args, json.dumps(grant)]
+            # 用未连接的缓冲区生成脚本调用。脚本装载与查权仍共用原 WATCH 连接。
+            with primary.pipeline() as batch:
+                script(keys=keys, args=bound, client=batch)
+                batch.hget(self.key_seed_proofs, "witness_cursor")
+                pipe.scripts.update(batch.scripts)
+                self._call_redis(pipe.load_scripts)
+                pipe.scripts.clear()
+                if self._member_owner:
+                    self._call_redis(connection.extend, pipe, self._member_owner)
+                revalidate()
+                results = self._call_redis(
+                    self._execute_watched, pipe, connection, *(cmd for cmd, _ in batch.command_stack),
+                    on_dispatch=on_dispatch,
+                )
+            if results is None:
+                return None, None
+            result, observed = results
+            cursor = _to_str(observed or "")
+            if not self._member_owner and cursor == issued:
+                self._check_business_commit(connection.database, issued)
+            return result, cursor
+
+        # 最后一次查权之后即使 STOP 然后回放原值，原连接上的 WATCH 也不能再次兑现。
+        primary = recovery_primary(self._redis, self.key_seed_owner)
+        with self._witness_lock, recovery_pipeline(primary, self.key_seed_owner, transaction=False) as pipe:
+            # 查权和核销共用同一把锁。并发领取不能在查权期间推进同一见证游标。
+            authorization = "" if seed else self._worker_grant()
+            try:
+                return self._witness_write(pipe, watch_business(), invoke)
+            except redis.exceptions.WatchError as exc:
+                raise RecoveryRejectedError("业务授权在见证核验期间已改变") from exc
+
+    def _call_with_lease(self, script, *, keys, args):
+        """变更点统一核实处理期限、执行身份和当次控制授权，键顺序见 worker_lease.lua。"""
+        return self._call_authorized(
+            script, keys=[*keys, self.key_processing, *self._membership_keys()], args=args,
+        )
+
+    def _verify_recovery_binding(
+        self, generation: str, dataset: str, count: int, verified: int, prefix: str, intent: Optional[str],
+    ) -> None:
+        """跨库控制确认前，在业务库一次核对逐项重验后的绑定和证据头。"""
+        current = self._eval_recovery(
+            self._seed_owner, RECOVERY_SEED_LUA + """
+            local n = recovery_seed_count(KEYS[1], ARGV[1], ARGV[2], ARGV[3])
+            return n == tonumber(ARGV[4]) and matches_prefix(n, redis.call('HGET', KEYS[1], 'prefix'),
+                tonumber(ARGV[5]), ARGV[6], ARGV[7]) and 1 or 0
+            """,
+            2, self.key_seed_proofs, self.key_seed_owner, dataset, generation, self._seed_owner,
+            count, verified, prefix, intent or "",
+        )
+        if not current:
+            raise RecoveryRejectedError("控制确认前业务换代身份或投种证据已改变")
+
+    def _verify_recovery_completion(self, generation: str, dataset: str, count: int, prefix: str) -> None:
+        """在回执前同槽核对本次绑定、已证数量和运行时排空条件。"""
+        ready = self._eval_recovery(
+            self._seed_owner, RECOVERY_SEED_LUA + """
+            local n = recovery_seed_count(KEYS[1], ARGV[1], ARGV[2], ARGV[3])
+            if ARGV[3] == '' or n ~= tonumber(ARGV[4])
+                or redis.call('HGET', KEYS[1], 'prefix') ~= ARGV[5] then return 0 end
+            return redis.call('EXISTS', KEYS[2], KEYS[3], KEYS[4], KEYS[5]) == 0 and 1 or 0
+            """,
+            6, self.key_seed_proofs, self.key_ready, self.key_delayed, self.key_processing, self.key_staged,
+            self.key_seed_owner, dataset, generation, self._seed_owner, count, prefix,
+        )
+        if not ready:
+            raise RecoveryRejectedError("业务执行身份、投种前缀或排空状态已变化")
 
     def _seal_cooperative_acks(self) -> str:
-        if not self._member_grant:
+        if not self._member_grant or self._seed_owner:
             raise ValueError("缺少协作成员授权")
         keys = self._membership_keys()
-        # 第 5 个位置留给同库的控制键。异库的有效期由授权限定。
-        if not self._member_owner:
-            keys.append(self.key_seed_proofs)
-        keys.extend([self.key_run_results, self.key_ready, self.key_delayed, self.key_processing,
-                     self.key_staged, self.key_dead, self.key_uncertain, self.key_payload, self.key_lease])
+        keys.extend((self.key_run_results, *self._unsettled_keys()))
         seal = self._call_redis(
             self._redis.eval, _SEAL_COOPERATIVE_ACKS_LUA,
             len(keys), *keys, self._member_grant(),
         )
         if not seal:
-            raise ValueError("协作 ACK 身份、排空状态或证据不完整，拒绝封存")
+            raise RecoveryRejectedError("协作 ACK 身份、排空状态或证据不完整，拒绝封存")
         return _to_str(seal)
 
     def claim(
@@ -2082,7 +2667,7 @@ return {st, raw and cjson.decode(raw).root_identity or ''}
         if validated_count <= 0:
             return []
         token_prefix = uuid.uuid4().hex
-        raw_items = self._call_redis(
+        raw_items = self._call_authorized(
             self._script_claim,
             keys=[
                 self.key_ready,
@@ -2096,11 +2681,10 @@ return {st, raw and cjson.decode(raw).root_identity or ''}
                 self.key_eviction_baseline,
                 *self._membership_keys(),
             ],
-            args=[worker_id, validated_lease, validated_count, token_prefix, int(self._tombstone_ttl_arg() > 0),
-                  self._member_grant() if self._member_grant else ""],
+            args=[worker_id, validated_lease, validated_count, token_prefix, int(self._tombstone_ttl_arg() > 0)],
         )
         if raw_items == -1:
-            raise ValueError("协作队列领取资格失效或 ACK 证据不连续")
+            raise RecoveryRejectedError("队列领取资格失效或 ACK 证据不连续")
         leases: List[Lease] = []
         for entry in raw_items or []:
             req_id = _to_str(entry[0])
@@ -2132,7 +2716,7 @@ return {st, raw and cjson.decode(raw).root_identity or ''}
     ) -> bool:
         self._validate_identifier(request_id, "request_id")
         validated_lease = self._validate_lease_seconds(lease_seconds)
-        res = self._call_redis(
+        res = self._call_with_lease(
             self._script_renew,
             keys=[self.key_processing, self.key_lease],
             args=[request_id, lease_token, validated_lease],
@@ -2141,15 +2725,15 @@ return {st, raw and cjson.decode(raw).root_identity or ''}
 
     @property
     def tracks_output(self):
-        return self.output_scope is not None and self._member_grant is None
+        return self.output_scope is not None and (self._member_grant is None or bool(self._seed_owner))
 
     def freeze_output(self, lease, run, kind, digest, counts):
         """副作用前绑定本代义务。复用租约重试不会重复登记 fence。"""
         plan = json.dumps([1, self.output_scope, run, kind, digest, counts],
                           ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-        status = self._call_redis(
-            self._redis.eval, _FREEZE_OUTPUT, 3, self.key_lease, self.key_meta, self.key_payload,
-            lease.request_id, lease.lease_token, run, plan,
+        status = self._call_with_lease(
+            self._script_freeze_output, keys=[self.key_lease, self.key_meta, self.key_payload],
+            args=[lease.request_id, lease.lease_token, run, plan],
         )
         if status == -1:
             raise TaskResultConflictError("重试改变了本代已冻结的输出义务")
@@ -2157,7 +2741,7 @@ return {st, raw and cjson.decode(raw).root_identity or ''}
 
     def ack(self, request_id: str, lease_token: str) -> bool:
         self._validate_identifier(request_id, "request_id")
-        res = self._call_redis(
+        res = self._call_with_lease(
             self._script_ack,
             keys=[
                 self.key_processing,
@@ -2178,7 +2762,6 @@ return {st, raw and cjson.decode(raw).root_identity or ''}
                 self.key_pending_root_acks,
                 self.key_run_results,
                 self.key_eviction_baseline,
-                *self._membership_keys(),
             ],
             args=[
                 request_id,
@@ -2186,7 +2769,6 @@ return {st, raw and cjson.decode(raw).root_identity or ''}
                 self._tombstone_ttl_arg(),
                 int(self.governance.max_completed_tombstones or 0),
                 self._dead_letter_ttl_arg(),
-                self._member_grant() if self._member_grant else "",
                 int(self.tracks_output),
                 int(self.retain_output_proof),
             ],
@@ -2205,7 +2787,7 @@ return {st, raw and cjson.decode(raw).root_identity or ''}
         self._validate_identifier(request_id, "request_id")
         validated_delay = self._validate_delay_seconds(delay_seconds)
         safe_error = self._truncate_error(error)
-        res = self._call_redis(
+        res = self._call_with_lease(
             self._script_nack,
             keys=[
                 self.key_ready,
@@ -2329,7 +2911,7 @@ return {st, raw and cjson.decode(raw).root_identity or ''}
 
     def set_item_selection_pending(self, lease: Lease, pending: bool, selection_id: str) -> bool:
         rid = lease.request_id
-        result = self._call_redis(
+        result = self._call_with_lease(
             self._script_task_result,
             keys=[self.key_lease, self._key_progress_result(rid), self._key_progress_sinks(rid),
                   self._key_progress_children(rid), self.key_meta],
@@ -2346,7 +2928,7 @@ return {st, raw and cjson.decode(raw).root_identity or ''}
         self, lease: Lease, *, read_result: bool = True,
     ) -> Optional[TaskRecovery]:
         rid = lease.request_id
-        result = self._call_redis(
+        result = self._call_with_lease(
             self._script_task_result,
             keys=[self.key_lease, self._key_progress_result(rid), self._key_progress_sinks(rid),
                   self._key_progress_children(rid), self.key_meta],
@@ -2437,7 +3019,7 @@ return {st, raw and cjson.decode(raw).root_identity or ''}
         self._validate_identifier(parent_request_id, "parent_request_id")
         self._validate_identifier(child_request_id, "child_request_id")
         max_entries = int(self.governance.max_children_per_task or 0)
-        res = self._call_redis(
+        res = self._call_with_lease(
             self._script_update_progress,
             keys=[self.key_lease, self._key_progress_children(parent_request_id), self.key_meta],
             args=[
@@ -2467,7 +3049,7 @@ return {st, raw and cjson.decode(raw).root_identity or ''}
         if not isinstance(pipeline_id, str) or not pipeline_id:
             raise QueueLimitError("pipeline_id must be a non-empty string")
         max_entries = int(self.governance.max_pipeline_receipts_per_task or 0)
-        res = self._call_redis(
+        res = self._call_with_lease(
             self._script_update_progress,
             keys=[self.key_lease, self._key_progress_sinks(request_id), self.key_meta],
             args=[
@@ -2503,7 +3085,7 @@ return {st, raw and cjson.decode(raw).root_identity or ''}
     ) -> Tuple[str, Optional[str]]:
         self._validate_identifier(request_id, "request_id")
         self._validate_progress_bytes(result_json)
-        res = self._call_redis(
+        res = self._call_with_lease(
             self._script_task_result,
             keys=[
                 self.key_lease,
@@ -2539,7 +3121,7 @@ return {st, raw and cjson.decode(raw).root_identity or ''}
         lease_token: Optional[str] = None,
     ) -> bool:
         self._validate_identifier(request_id, "request_id")
-        res = self._call_redis(
+        res = self._call_with_lease(
             self._script_task_result,
             keys=[
                 self.key_lease,
@@ -2708,7 +3290,7 @@ return {st, raw and cjson.decode(raw).root_identity or ''}
         rec_dict = record.to_dict()
         rec_dict["request_id"] = request_id
         rec_dict["reason"] = safe_reason
-        res = self._call_redis(
+        res = self._call_with_lease(
             self._script_record_uncertainty,
             keys=[
                 self.key_processing,
