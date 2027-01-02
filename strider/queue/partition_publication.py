@@ -12,7 +12,8 @@ from strider.queue.base import (
     QueueLimitError,
     QueueState,
 )
-from strider.queue.partition_coordinator import PartitionCoordinator
+from strider.queue.partition_coordinator import NO_ROUTE, AdmissionResult, PartitionCoordinator
+from strider.queue.root_ack import accepts_queue_option
 
 
 class _PartitionPublication:
@@ -64,6 +65,7 @@ class _PartitionPublication:
         # Base-class defaults provide legacy behavior, not durable ACK evidence.
         return (
             self._coordinator_state_cas
+            and accepts_queue_option(shard.resolve_uncertainty, "_publish_epoch")
             and getattr(type(self.coordinator), "reserve_completion", PartitionCoordinator.reserve_completion)
             is not PartitionCoordinator.reserve_completion
             and getattr(type(shard), "get_acknowledged_epoch", QueueBackend.get_acknowledged_epoch)
@@ -102,34 +104,40 @@ class _PartitionPublication:
         self, request_id: str, shard: QueueBackend, epoch: int, *, expected_state: Optional[str] = None
     ) -> bool:
         """直接 ACK 成功或已核对同代回执。先核销路由，再消费证据。"""
+        ack_epoch = epoch
+        if epoch == NO_ROUTE:
+            read_ack = getattr(shard, "get_acknowledged_epoch", None)
+            ack_epoch = (read_ack(request_id) if read_ack else None) or 0
         released = self._release_coordinator_active(
             request_id, mark_completed=True, remove_route=True,
             completed_ttl=self._tombstone_ttl(),
             max_completed_tombstones=self._max_tombstones(), expected_epoch=epoch,
             expected_state=expected_state,
         )
-        if released:
-            self._consume_shard_ack(shard, request_id, epoch)
+        if released and ack_epoch:
+            self._consume_shard_ack(shard, request_id, ack_epoch)
         return released
 
     def _confirm_shard_failure(
         self, request_id: str, shard: QueueBackend, epoch: int, *, expected_state: Optional[str] = None
     ) -> bool:
         """失败保留路由供重放，协调器已接受后才消费本代失败回执。"""
+        receipt = self._failure_receipt(shard, request_id)
         released = self._release_coordinator_active(
             request_id, mark_completed=False, remove_route=False,
             expected_epoch=epoch, expected_state=expected_state,
         )
-        if released:
-            self._consume_coordinator_failure(shard, request_id, epoch)
+        if released and receipt is not None and (epoch == NO_ROUTE or receipt.publish_epoch == epoch):
+            shard.release_coordinator_failure(request_id, receipt)
         return released
 
     def _complete_reserved_resolution(self, request_id: str, shard: QueueBackend, epoch: int) -> bool:
         # M is an accepted command, not a live producer's lease. Any instance may
         # finish it after a crash; replay cannot replace its immutable epoch.
         if shard.get_request_state(request_id) == QueueState.UNCERTAIN:
-            if not shard.resolve_uncertainty(request_id, action="mark_completed"):
-                return False
+            options: Dict[str, Any] = {"_publish_epoch": epoch}
+            shard.resolve_uncertainty(request_id, action="mark_completed", **options)
+            # 并发恢复者可能已经写完分片，只有匹配的 ACK 才授权核销。
         return self._settle_shard_ack(request_id, shard, epoch, expected_state="M")
 
 
@@ -183,7 +191,7 @@ class _PartitionPublication:
             return 0
         reclaimed = 0
         remaining = int(limit)
-        for shard in self._all_shards:
+        for shard in self._rotated_all_shards("_staged_cursor"):
             if remaining <= 0:
                 break
             list_fn = getattr(shard, "list_expired_staged_publishes", None)
@@ -221,6 +229,8 @@ class _PartitionPublication:
         3. Consume orphan ACK receipts after a completed coordinator commit.
         Returns the number of active slots reclaimed.
         """
+        if limit <= 0:
+            return 0
         reclaimed = 0
 
         # 1. Reconcile aged unconfirmed reservations
@@ -275,10 +285,13 @@ class _PartitionPublication:
         for rid, route, _admitted_at, state, epoch in self.coordinator.sample_active_routes(
             limit=limit
         ):
-            if state in ("R", "L"):
+            if state != "P":
                 continue
             shard = self._shard_for_route(route)
             if shard is None:
+                # 缺路由的旧扫描项没有代次，不能用 0 通配符释放后来出现的 P。
+                if not epoch:
+                    continue
                 if self._release_coordinator_active(
                     rid,
                     mark_completed=False,
@@ -335,6 +348,9 @@ class _PartitionPublication:
 
     def recover_pending_publishes(self, *, limit: int = 64) -> None:
         """Finish durable staged payloads using their existing admission, never steal epochs."""
+        if limit <= 0:
+            return
+        unconfirmed = []
         for rid, route, _, state, epoch in self.coordinator.sample_active_routes(limit=limit):
             shard = self._shard_for_route(route)
             if shard is None:
@@ -343,22 +359,26 @@ class _PartitionPublication:
             if staged_epoch == epoch:
                 self._resume_staged_publish(rid, shard, epoch)
             elif state in ("R", "L") and st not in (QueueState.READY, QueueState.DELAYED, QueueState.LEASED):
-                # No staged payload yet: the live producer may still be writing it.
-                self.reconcile_coordinator_state(limit=limit)
-                info = self.coordinator.inspect_route(rid)
-                if info is not None and info[3] and info[2] == epoch:
-                    raise QueueConnectionError(f"Publish {rid!r} epoch={epoch} is still reserved")
+                unconfirmed.append((rid, epoch))
         self.reconcile_coordinator_state(limit=limit)
-        # 删除可在释放协调器名额之后、清除撤销凭据之前中断。
-        # 即使禁用普通暂存 TTL，也必须归还这个物理名额。
+        # 回滚或删除可能在撤销路由与清理物理暂存之间中断。即使 TTL 关闭，
+        # 也要按代次清理失去所有者的暂存，不能回收同代活跃发布。
         for shard in self._all_shards:
-            cancelled = getattr(shard, "cancelled_replays", None)
-            if not callable(cancelled):
+            sample = getattr(shard, "sample_staged_publishes", None)
+            if sample is None:
+                sample = getattr(shard, "cancelled_replays", None)
+            if sample is None:
                 continue
-            for rid, epoch in cancelled(limit):
+            for rid, epoch in sample(limit):
+                if epoch <= 0:
+                    continue
                 info = self.coordinator.inspect_route(rid)
                 if not info or not info[3] or info[2] != epoch:
                     shard.abort_staged_publish(rid, publish_epoch=epoch)
+        for rid, epoch in unconfirmed:
+            info = self.coordinator.inspect_route(rid)
+            if info is not None and info[3] and info[2] == epoch and info[1] in ("R", "L"):
+                raise QueueConnectionError(f"Publish {rid!r} epoch={epoch} is still reserved")
 
     def _admit_for_enqueue(
         self,
@@ -460,6 +480,20 @@ class _PartitionPublication:
                 if st == QueueState.SUCCEEDED and existing_shard is not None:
                     self._settle_shard_ack(request_id, existing_shard, res.epoch)
                     return "duplicate", 0
+                # 死信正文到期后，L 的暂存仍然是唯一可恢复输入，不能当作空预留驱逐。
+                if staged_ep is not None and staged_ep == res.epoch:
+                    assert existing_shard is not None
+                    # Resume the same immutable payload and epoch; do not replace the
+                    # live producer's reservation or admit a competing publication.
+                    if not self.coordinator.confirm_published(request_id, expected_epoch=res.epoch):
+                        continue
+                    act = existing_shard.activate_staged_publish(request_id, publish_epoch=res.epoch)
+                    if act == -3:
+                        self._release_published_and_abort_staged(request_id, existing_shard, publish_epoch=res.epoch)
+                        continue
+                    if act in (1, 2):
+                        return "duplicate", 0
+                    raise QueueConnectionError(f"Staged publish {request_id!r} remains unresolved")
                 if res.state == "L":
                     # Replay target disappeared on shard (e.g. purged/deleted concurrently).
                     # Only evict after orphan_grace_seconds expires.
@@ -482,22 +516,6 @@ class _PartitionPublication:
                             f"on route={res.route}; retry to confirm shard state"
                         )
                     return "duplicate", 0
-                # Shard does NOT contain active request_id (st is None) for ordinary enqueue reservation ('R').
-                # If the owning producer already wrote its staged entry for this exact epoch,
-                # respect the in-flight publish instead of stealing its epoch out from under it!
-                if staged_ep is not None and staged_ep == res.epoch:
-                    assert existing_shard is not None
-                    # Resume the same immutable payload and epoch; do not replace the
-                    # live producer's reservation or admit a competing publication.
-                    if not self.coordinator.confirm_published(request_id, expected_epoch=res.epoch):
-                        continue
-                    act = existing_shard.activate_staged_publish(request_id, publish_epoch=res.epoch)
-                    if act == -3:
-                        self._release_published_and_abort_staged(request_id, existing_shard, publish_epoch=res.epoch)
-                        continue
-                    if act in (1, 2):
-                        return "duplicate", 0
-                    raise QueueConnectionError(f"Staged publish {request_id!r} remains unresolved")
                 # Same-shard retry: atomically bump epoch in-place WITHOUT deleting route/active
                 # so no cross-band writer can slip in between eviction and re-admission!
                 if res.route == target_route:
@@ -646,6 +664,13 @@ class _PartitionPublication:
                 expected_epoch=expected_epoch,
             )
 
+    def _rollback_staged_admission(
+        self, request_id: str, shard: QueueBackend, route: Tuple[int, str], epoch: int,
+    ) -> None:
+        # 另一恢复者可能已确认同代发布。仅撤销仍为 R 的预留，再释放物理暂存。
+        if self.coordinator.rollback_admission(request_id, expected_route=route, expected_epoch=epoch):
+            shard.abort_staged_publish(request_id, publish_epoch=epoch)
+
     def _handle_shard_write_error(
         self,
         request_id: str,
@@ -659,167 +684,53 @@ class _PartitionPublication:
         parent_lease_token: Optional[str] = None,
         already_published: bool = False,
     ) -> None:
-        """
-        Roll back coordinator admission ONLY on deterministic rejections (QueueFullError,
-        QueueLimitError, ValueError, TypeError) or when shard state is confirmed absent.
-        On uncertain connection/timeout errors where shard write may have succeeded,
-        confirm PUBLISHED if present on shard or keep RESERVED intact if shard unreachable.
-        """
-        if isinstance(exc, (QueueFullError, QueueLimitError, ValueError, TypeError)):
-            # Preserve coordinator 'P' entries when activate_staged_publish rejected on
-            # transient capacity (QueueFullError) while keeping staged payload intact.
-            if isinstance(exc, QueueFullError):
-                try:
-                    _, staged_ep = shard.inspect_shard_state(request_id)
-                except Exception:
-                    staged_ep = None
-                if staged_ep is not None and staged_ep == expected_epoch:
-                    return
-            if already_published:
-                self._release_published_and_abort_staged(
-                    request_id, shard, publish_epoch=expected_epoch
-                )
-            else:
-                self.coordinator.rollback_admission(
-                    request_id, expected_route=route, expected_epoch=expected_epoch
-                )
-                if getattr(shard, "_supports_staged_publish", False):
-                    try:
-                        shard.abort_staged_publish(
-                            request_id, publish_epoch=expected_epoch
-                        )
-                    except Exception:
-                        pass
-            return
+        """写入返回异常时，按物理证据恢复；异常可能出现在分片已提交之后。"""
         try:
-            st, staged_ep = shard.inspect_shard_state(request_id)
+            state, staged = shard.inspect_shard_state(request_id)
         except Exception:
-            # Shard unreachable; preserve RESERVED entry instead of risking duplicate/orphaned route
+            # 读也失败，保留预留和原异常，交由后续扫描。
             return
-        if st is None:
-            if staged_ep is not None and staged_ep == expected_epoch:
-                if (
-                    parent_shard is not None
-                    and parent_request_id is not None
-                    and parent_lease_token
-                ):
-                    try:
-                        parent_valid = parent_shard.verify_lease(
-                            parent_request_id, parent_lease_token
-                        )
-                    except Exception:
-                        return
-                    if not parent_valid:
-                        # Release coordinator route FIRST before aborting staged payload.
-                        if already_published:
-                            self._release_published_and_abort_staged(
-                                request_id, shard, publish_epoch=expected_epoch
-                            )
-                        else:
-                            self.coordinator.rollback_admission(
-                                request_id,
-                                expected_route=route,
-                                expected_epoch=expected_epoch,
-                            )
-                            try:
-                                shard.abort_staged_publish(
-                                    request_id, publish_epoch=expected_epoch
-                                )
-                            except Exception:
-                                pass
-                        return
-                if self.coordinator.confirm_published(
-                    request_id, expected_epoch=expected_epoch
-                ):
-                    try:
-                        same_shard_parent = parent_shard is shard
-                        act = shard.activate_staged_publish(
-                            request_id,
-                            publish_epoch=expected_epoch,
-                            parent_request_id=(
-                                parent_request_id if same_shard_parent else None
-                            ),
-                            parent_lease_token=(
-                                parent_lease_token if same_shard_parent else None
-                            ),
-                        )
-                        if act == -3:
-                            self._release_published_and_abort_staged(
-                                request_id, shard, publish_epoch=expected_epoch
-                            )
-                        elif (
-                            act in (1, 2)
-                            and not same_shard_parent
-                            and parent_shard is not None
-                            and parent_request_id is not None
-                        ):
-                            parent_shard.record_child_enqueued(
-                                parent_request_id,
-                                request_id,
-                                lease_token=parent_lease_token,
-                            )
-                    except QueueFullError:
-                        # QueueFullError subclasses QueueLimitError; preserve 'P' + staged!
-                        pass
-                    except QueueLimitError:
-                        self._release_published_and_abort_staged(
-                            request_id, shard, publish_epoch=expected_epoch
-                        )
-                    except Exception:
-                        pass
-                else:
-                    try:
-                        shard.abort_staged_publish(
-                            request_id, publish_epoch=expected_epoch
-                        )
-                    except Exception:
-                        pass
+        if staged == expected_epoch:
+            if isinstance(exc, QueueFullError):
                 return
-            if already_published:
-                failure = self._failure_receipt(shard, request_id)
-                if failure is not None and failure.publish_epoch == expected_epoch:
-                    self._confirm_shard_failure(request_id, shard, expected_epoch, expected_state="P")
-                else:
-                    self._settle_shard_ack(request_id, shard, expected_epoch)
+            try:
+                # 跨分片子任务一旦进入 P，恢复者可以独立完成激活。
+                # 此后父租约失效不能撤销子任务已经取得的路由。
+                if (not already_published and parent_shard is not None and parent_request_id is not None
+                        and parent_lease_token and not parent_shard.verify_lease(parent_request_id, parent_lease_token)):
+                    self._rollback_staged_admission(request_id, shard, route, expected_epoch)
+                    return
+                # 同分片父租约和进度已写入暂存，激活时由分片原子核实。
+                activated = self._resume_staged_publish(request_id, shard, expected_epoch)
+                if (activated in (1, 2) and parent_shard is not None
+                        and parent_shard is not shard and parent_request_id is not None):
+                    parent_shard.record_child_enqueued(parent_request_id, request_id, lease_token=parent_lease_token)
+            except Exception:
+                # 本次补偿也未收到结果。外层仍将原始写入异常报告给调用者。
+                return
+        elif state in (QueueState.READY, QueueState.DELAYED, QueueState.LEASED):
+            self.coordinator.confirm_published(request_id, expected_epoch=expected_epoch)
+        elif state in (QueueState.DEAD, QueueState.UNCERTAIN):
+            self._confirm_shard_failure(
+                request_id, shard, expected_epoch, expected_state="P" if already_published else "R",
+            )
+        elif state == QueueState.SUCCEEDED or already_published:
+            failure = self._failure_receipt(shard, request_id)
+            if failure is not None and failure.publish_epoch == expected_epoch:
+                self._confirm_shard_failure(request_id, shard, expected_epoch, expected_state="P")
             else:
-                self.coordinator.rollback_admission(
-                    request_id, expected_route=route, expected_epoch=expected_epoch
-                )
-        elif st in (QueueState.READY, QueueState.DELAYED, QueueState.LEASED):
-            self.coordinator.confirm_published(
-                request_id, expected_epoch=expected_epoch
-            )
-        elif st in (QueueState.DEAD, QueueState.UNCERTAIN):
-            self._release_coordinator_active(
-                request_id,
-                mark_completed=False,
-                remove_route=False,
-                expected_epoch=expected_epoch,
-                expected_state="P" if already_published else "R",
-            )
-        elif st == QueueState.SUCCEEDED:
-            self._settle_shard_ack(request_id, shard, expected_epoch)
+                self._settle_shard_ack(request_id, shard, expected_epoch)
+        else:
+            self.coordinator.rollback_admission(request_id, expected_route=route, expected_epoch=expected_epoch)
 
     def _safe_release_failed_replay(
         self,
         request_id: str,
         shard: QueueBackend,
-        exc: Optional[Exception] = None,
         *,
-        expected_epoch: int = 0,
+        expected_epoch: int,
     ) -> None:
-        """Release active slot after failed replay only when shard is confirmed non-active."""
-        if exc is not None and isinstance(
-            exc, (QueueFullError, QueueLimitError, ValueError, TypeError)
-        ):
-            self._release_coordinator_active(
-                request_id,
-                mark_completed=False,
-                remove_route=False,
-                expected_epoch=expected_epoch,
-                expected_state="L",
-            )
-            return
+        """异常类型不能证明暂存未提交，先核对分片再释放尚未确认的 L。"""
         try:
             st, staged_epoch = shard.inspect_shard_state(request_id)
         except Exception:
@@ -842,69 +753,42 @@ class _PartitionPublication:
         partition: int,
         band: str,
         candidates: List[Tuple[int, str, QueueBackend]],
+        expected_epoch: int = 0,
     ) -> Tuple[str, int]:
-        """
-        Re-admit a confirmed DEAD/UNCERTAIN task into active capacity.
-        If coordinator still holds a phantom active entry from an earlier transient
-        release failure, verify no shard holds the task active and safely resync,
-        while preserving any fresh in-flight replay ('L') reservation.
-        """
-        strict_global = self.capacity_mode == "strict_global"
-        res = self.coordinator.re_admit_active_with_epoch(
-            request_id,
-            partition=partition,
-            band=band,
-            max_queue_size=self.governance.max_queue_size,
-            strict_global=strict_global,
-            allow_resync=False,
-        )
-        if res.status == "full" and self.reconcile_coordinator_state(limit=64) > 0:
-            res = self.coordinator.re_admit_active_with_epoch(
-                request_id,
-                partition=partition,
-                band=band,
+        """只接管已核实的同代残留名额，保留并发发布、回放、管理确认的所有权。"""
+        def admit(epoch: int, *, resync: bool = False) -> AdmissionResult:
+            return self.coordinator.re_admit_active_with_epoch(
+                request_id, partition=partition, band=band, expected_epoch=epoch,
                 max_queue_size=self.governance.max_queue_size,
-                strict_global=strict_global,
-                allow_resync=False,
+                strict_global=self.capacity_mode == "strict_global", allow_resync=resync,
             )
+
+        res = admit(expected_epoch)
+        if res.status == "full" and self.reconcile_coordinator_state(limit=64) > 0:
+            res = admit(expected_epoch)
         if res.status != "already_active":
             return res.status, res.epoch
-        # Never steal a fresh concurrent enqueue ('R') or replay ('L') reservation within orphan grace
-        if (
-            res.state in ("R", "L")
-            and self._orphan_grace_seconds > 0
-            and res.admitted_at > 0
+        if (expected_epoch and res.epoch != expected_epoch) or res.state == "M":
+            return "already_active", 0
+        if res.route is not None and res.route != (partition, band):
+            return "already_active", 0
+        reserved = res.state in ("R", "L")
+        if reserved and res.admitted_at > 0 and self.coordinator.now() - res.admitted_at < self._orphan_grace_seconds:
+            return "already_active", 0
+
+        terminal = False
+        for idx, candidate_band, shard in candidates:
+            state, staged = shard.inspect_shard_state(request_id)
+            if staged is not None or state in (QueueState.READY, QueueState.DELAYED, QueueState.LEASED):
+                return "already_active", 0
+            if (idx, candidate_band) == (partition, band):
+                terminal = state in (QueueState.DEAD, QueueState.UNCERTAIN)
+        if not terminal:
+            return "already_active", 0
+        # 过期预留可能已在核对分片时转为 P。同代也要检查状态，禁止抢占已确认的发布。
+        if reserved and not self._release_coordinator_active(
+            request_id, expected_epoch=res.epoch, expected_state=res.state,
         ):
-            if (self.coordinator.now() - res.admitted_at) < self._orphan_grace_seconds:
-                return "already_active", 0
-        # Verify the target replay shard still holds DEAD/UNCERTAIN before resyncing
-        target_shard = self._shard_for_route((partition, band))
-        if target_shard is not None:
-            t_st, _ = target_shard.inspect_shard_state(request_id)
-            if t_st not in (QueueState.DEAD, QueueState.UNCERTAIN):
-                return "already_active", 0
-        # Check whether any candidate or currently routed shard holds active or staged state
-        shards_to_check: List[QueueBackend] = [s for _, _, s in candidates]
-        if res.route is not None:
-            routed_shard = self._shard_for_route(res.route)
-            if routed_shard is not None and routed_shard not in shards_to_check:
-                shards_to_check.append(routed_shard)
-        for cand_shard in shards_to_check:
-            c_st, c_staged_ep = cand_shard.inspect_shard_state(request_id)
-            if c_st in (
-                QueueState.READY,
-                QueueState.DELAYED,
-                QueueState.LEASED,
-            ) or c_staged_ep is not None:
-                return "already_active", 0
-        # Confirmed phantom active entry from prior release failure -> CAS resync by expected_epoch
-        resynced = self.coordinator.re_admit_active_with_epoch(
-            request_id,
-            partition=partition,
-            band=band,
-            max_queue_size=self.governance.max_queue_size,
-            strict_global=strict_global,
-            allow_resync=True,
-            expected_epoch=res.epoch,
-        )
+            return "already_active", 0
+        resynced = admit(res.epoch, resync=not reserved)
         return resynced.status, resynced.epoch

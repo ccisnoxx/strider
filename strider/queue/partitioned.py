@@ -9,7 +9,6 @@ child affinity for atomic child enqueue, and cluster-shared fair scheduling.
 from collections import OrderedDict
 from dataclasses import replace
 import hashlib
-import inspect
 import threading
 import time
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
@@ -32,6 +31,7 @@ from strider.queue.base import (
     UncertaintyRecord,
 )
 from strider.queue.partition_coordinator import (
+    NO_ROUTE,
     InMemoryPartitionCoordinator,
     PartitionCoordinator,
     RedisPartitionCoordinator,
@@ -126,11 +126,7 @@ class PartitionedQueueBackend(_PartitionPublication, QueueBackend):
             if coordinator is not None
             else InMemoryPartitionCoordinator(governance=self.governance)
         )
-        release_parameters = inspect.signature(self.coordinator.release_active).parameters
-        self._coordinator_state_cas = (
-            "expected_state" in release_parameters
-            or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in release_parameters.values())
-        )
+        self._coordinator_state_cas = accepts_queue_option(self.coordinator.release_active, "expected_state")
 
         self._lock = threading.Lock()
         self._worker_cursors: OrderedDict[str, int] = OrderedDict()
@@ -138,6 +134,7 @@ class PartitionedQueueBackend(_PartitionPublication, QueueBackend):
         self._reap_cursor: int = 0
         self._purge_cursor: int = 0
         self._ack_cursor: int = 0
+        self._staged_cursor: int = 0
 
         # Each partition stores either {"high": q, "normal": q} or {"all": q}
         self._partitions: List[Dict[str, QueueBackend]] = []
@@ -737,10 +734,9 @@ class PartitionedQueueBackend(_PartitionPublication, QueueBackend):
 
     def ack(self, request_id: str, lease_token: str) -> bool:
         info = self.coordinator.inspect_route(request_id)
-        epoch = info[2] if info is not None else 0
-        for _, shard in self._ordered_shards_for(request_id):
+        for _, _, shard in self._route_candidates(request_id, info[0] if info else None):
             if shard.ack(request_id, lease_token):
-                self._confirm_shard_ack(request_id, shard, epoch)
+                self._confirm_shard_ack(request_id, shard, info[2] if info else NO_ROUTE)
                 return True
         return False
 
@@ -754,8 +750,7 @@ class PartitionedQueueBackend(_PartitionPublication, QueueBackend):
         force_dead: bool = False,
     ) -> int:
         info = self.coordinator.inspect_route(request_id)
-        epoch = info[2] if info is not None else 0
-        for _, shard in self._ordered_shards_for(request_id):
+        for _, _, shard in self._route_candidates(request_id, info[0] if info else None):
             code = shard.nack(
                 request_id,
                 lease_token,
@@ -765,7 +760,7 @@ class PartitionedQueueBackend(_PartitionPublication, QueueBackend):
             )
             if code != 0:
                 if code == 2:
-                    self._confirm_shard_failure(request_id, shard, epoch)
+                    self._confirm_shard_failure(request_id, shard, info[2] if info else NO_ROUTE)
                 return code
         return 0
 
@@ -798,16 +793,10 @@ class PartitionedQueueBackend(_PartitionPublication, QueueBackend):
                 break
             detailed_fn = getattr(shard, "_reap_expired_detailed", None)
             if callable(detailed_fn):
-                try:
-                    req_n, dead_n, dead_ids = detailed_fn(
-                        retry_delay_seconds=validated_delay,
-                        limit=remaining,
-                        _purge_staged=False,
-                    )
-                except TypeError:
-                    req_n, dead_n, dead_ids = detailed_fn(
-                        retry_delay_seconds=validated_delay, limit=remaining
-                    )
+                options = {"_purge_staged": False} if accepts_queue_option(detailed_fn, "_purge_staged") else {}
+                req_n, dead_n, dead_ids = detailed_fn(
+                    retry_delay_seconds=validated_delay, limit=remaining, **options
+                )
                 reaped_ids.extend(dead_ids)
                 # Generation-fenced coordinator reconciliation below releases dead slots.
             else:
@@ -1227,13 +1216,8 @@ class PartitionedQueueBackend(_PartitionPublication, QueueBackend):
                 if lease_token and not child_shard.verify_lease(
                     parent_request_id, lease_token
                 ):
-                    child_shard.abort_staged_publish(
-                        child_request_id, publish_epoch=admit_epoch
-                    )
-                    self.coordinator.rollback_admission(
-                        child_request_id,
-                        expected_route=child_route,
-                        expected_epoch=admit_epoch,
+                    self._rollback_staged_admission(
+                        child_request_id, child_shard, child_route, admit_epoch,
                     )
                     return 0
                 confirmed = self.coordinator.confirm_published(
@@ -1341,13 +1325,8 @@ class PartitionedQueueBackend(_PartitionPublication, QueueBackend):
             if lease_token and not owning_parent_shard.verify_lease(
                 parent_request_id, lease_token
             ):
-                child_shard.abort_staged_publish(
-                    child_request_id, publish_epoch=admit_epoch
-                )
-                self.coordinator.rollback_admission(
-                    child_request_id,
-                    expected_route=child_route,
-                    expected_epoch=admit_epoch,
+                self._rollback_staged_admission(
+                    child_request_id, child_shard, child_route, admit_epoch,
                 )
                 return 0
 
@@ -1586,10 +1565,9 @@ class PartitionedQueueBackend(_PartitionPublication, QueueBackend):
         record: UncertaintyRecord,
     ) -> bool:
         info = self.coordinator.inspect_route(request_id)
-        epoch = info[2] if info is not None else 0
-        for _, shard in self._ordered_shards_for(request_id):
+        for _, _, shard in self._route_candidates(request_id, info[0] if info else None):
             if shard.record_uncertainty(request_id, lease_token, record):
-                self._confirm_shard_failure(request_id, shard, epoch)
+                self._confirm_shard_failure(request_id, shard, info[2] if info else NO_ROUTE)
                 return True
         return False
 
@@ -1619,59 +1597,22 @@ class PartitionedQueueBackend(_PartitionPublication, QueueBackend):
                 f"Invalid resolve_uncertainty action {action!r}; expected 'replay' or 'mark_completed'"
             )
         validated_delay = self._validate_delay_seconds(delay_seconds)
-        candidates = self._ordered_route_shards_for(request_id)
-        target: Optional[Tuple[int, str, QueueBackend]] = None
-        for p_idx, band, shard in candidates:
-            if shard.get_request_state(request_id) == QueueState.UNCERTAIN:
-                target = (p_idx, band, shard)
-                break
-        if target is None:
-            return False
-
-        p_idx, band, shard = target
         if action == "replay":
-            readmit, replay_epoch = self._readmit_inactive_for_replay(
-                request_id,
-                partition=p_idx,
-                band=band,
-                candidates=candidates,
+            return self._replay_terminal(
+                request_id, QueueState.UNCERTAIN, reset_attempts=reset_attempts, delay_seconds=validated_delay,
             )
-            if readmit == "already_active":
-                return False
-            if readmit == "full":
-                raise QueueFullError(
-                    f"Partitioned queue active backlog reached global max_queue_size={self.governance.max_queue_size}"
-                )
-            staged = bool(getattr(shard, "_supports_staged_replay", False))
-            try:
-                kwargs = {"_publish_epoch": replay_epoch, "_staged": True} if staged else {}
-                ok = shard.resolve_uncertainty(
-                    request_id,
-                    action=action,
-                    reset_attempts=reset_attempts,
-                    delay_seconds=validated_delay,
-                    **kwargs,
-                )
-            except Exception as exc:
-                self._safe_release_failed_replay(
-                    request_id, shard, exc, expected_epoch=replay_epoch
-                )
-                raise
-            if not ok:
-                self._safe_release_failed_replay(
-                    request_id, shard, expected_epoch=replay_epoch
-                )
-            else:
-                confirmed = self.coordinator.confirm_published(request_id, expected_epoch=replay_epoch)
-                if staged:
-                    if not confirmed:
-                        shard.abort_staged_publish(request_id, publish_epoch=replay_epoch)
-                        return False
-                    return shard.activate_staged_publish(request_id, publish_epoch=replay_epoch) in (1, 2)
-            return ok
 
         route_info = self.coordinator.inspect_route(request_id)
+        if route_info and route_info[3] and route_info[1] in ("R", "L"):
+            return False
         epoch = route_info[2] if route_info is not None else 0
+        for p_idx, band, shard in self._route_candidates(request_id, route_info[0] if route_info else None):
+            if self._terminal_matches(shard, request_id, QueueState.UNCERTAIN):
+                if route_info and epoch and route_info[0] != (p_idx, band):
+                    return False
+                break
+        else:
+            return False
         failure = self._failure_receipt(shard, request_id)
         if (route_info is not None and route_info[1] == "P" and route_info[3]
                 and failure is not None and failure.publish_epoch == epoch):
@@ -1705,60 +1646,75 @@ class PartitionedQueueBackend(_PartitionPublication, QueueBackend):
     ) -> bool:
         self._validate_identifier(request_id, "request_id")
         validated_delay = self._validate_delay_seconds(delay_seconds)
-        candidates = self._ordered_route_shards_for(request_id)
-        dead_target: Optional[Tuple[int, str, QueueBackend]] = None
+        return self._replay_terminal(
+            request_id, QueueState.DEAD, reset_attempts=reset_attempts, delay_seconds=validated_delay,
+        )
+
+    @staticmethod
+    def _terminal_matches(shard: QueueBackend, request_id: str, source: QueueState) -> bool:
+        # P 已确认、尚未激活时仍可读到旧终态，不能据此再接受管理操作。
+        if getattr(shard, "_supports_staged_replay", False):
+            state, staged = shard.inspect_shard_state(request_id)
+            return state == source and staged is None
+        if source == QueueState.DEAD:
+            return shard.has_dead_letter(request_id)
+        return shard.get_request_state(request_id) == source
+
+    def _replay_terminal(
+        self, request_id: str, source: QueueState, *, reset_attempts: bool, delay_seconds: float,
+    ) -> bool:
+        # 先固定管理操作看见的路由，再核对分片。后续重试也不能借用新一代路由。
+        info = self.coordinator.inspect_route(request_id)
+        candidates = self._route_candidates(request_id, info[0] if info else None)
         for p_idx, band, shard in candidates:
-            if shard.has_dead_letter(request_id):
-                dead_target = (p_idx, band, shard)
-                break
-        if dead_target is None:
+            if not self._terminal_matches(shard, request_id, source):
+                continue
+            replay = shard.replay_dead_letter if source == QueueState.DEAD else shard.resolve_uncertainty
+            if info and info[2] and info[0] != (p_idx, band):
+                return False
+            break
+        else:
             return False
 
-        p_idx, band, shard = dead_target
         readmit, replay_epoch = self._readmit_inactive_for_replay(
-            request_id,
-            partition=p_idx,
-            band=band,
-            candidates=candidates,
+            request_id, partition=p_idx, band=band, candidates=candidates,
+            expected_epoch=info[2] if info else NO_ROUTE,
         )
-        if readmit == "already_active":
-            return False
         if readmit == "full":
             raise QueueFullError(
                 f"Partitioned queue active backlog reached global max_queue_size={self.governance.max_queue_size}"
             )
+        if readmit != "admitted":
+            return False
         staged = bool(getattr(shard, "_supports_staged_replay", False))
+        options: Dict[str, Any] = {"_publish_epoch": replay_epoch, "_staged": True} if staged else {}
         try:
-            kwargs = {"_publish_epoch": replay_epoch, "_staged": True} if staged else {}
-            ok = shard.replay_dead_letter(
-                request_id, reset_attempts=reset_attempts, delay_seconds=validated_delay, **kwargs
-            )
-        except Exception as exc:
-            self._safe_release_failed_replay(
-                request_id, shard, exc, expected_epoch=replay_epoch
-            )
+            accepted = replay(request_id, reset_attempts=reset_attempts, delay_seconds=delay_seconds, **options)
+        except Exception:
+            self._safe_release_failed_replay(request_id, shard, expected_epoch=replay_epoch)
             raise
-        if not ok:
-            self._safe_release_failed_replay(
-                request_id, shard, expected_epoch=replay_epoch
-            )
-        else:
-            confirmed = self.coordinator.confirm_published(request_id, expected_epoch=replay_epoch)
-            if staged:
-                if not confirmed:
-                    shard.abort_staged_publish(request_id, publish_epoch=replay_epoch)
-                    return False
-                return shard.activate_staged_publish(request_id, publish_epoch=replay_epoch) in (1, 2)
-        return ok
+        if not accepted:
+            self._safe_release_failed_replay(request_id, shard, expected_epoch=replay_epoch)
+            return False
+
+        confirmed = self.coordinator.confirm_published(request_id, expected_epoch=replay_epoch)
+        if not staged:
+            return True
+        if not confirmed:
+            shard.abort_staged_publish(request_id, publish_epoch=replay_epoch)
+            return False
+        return shard.activate_staged_publish(request_id, publish_epoch=replay_epoch) in (1, 2)
 
     def delete_dead_letter(self, request_id: str) -> bool:
         info = self.coordinator.inspect_route(request_id)
         epoch = info[2] if info is not None else 0
-        for _, shard in self._ordered_shards_for(request_id):
-            params = inspect.signature(shard.delete_dead_letter).parameters
-            kwargs = {"_expected_epoch": epoch} if "_expected_epoch" in params else {}
+        for _, _, shard in self._route_candidates(request_id, info[0] if info else None):
+            guarded = accepts_queue_option(shard.delete_dead_letter, "_expected_epoch")
+            kwargs = {"_expected_epoch": epoch} if guarded else {}
             if shard.delete_dead_letter(request_id, **kwargs):
-                # Deleting the source also cancels its staged replay, not a later epoch.
+                # 未观察到路由时，不得用 0 通配符清理刚刚准入的另一代。
+                if info is None:
+                    return True
                 released = self._release_coordinator_active(
                     request_id, mark_completed=False, remove_route=True, expected_epoch=epoch
                 )
