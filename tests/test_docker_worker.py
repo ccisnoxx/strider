@@ -236,9 +236,14 @@ def test_docker_interrupted_binding(case, point):
     ), patch.object(case.backend, "_runner", side_effect=deliver):
         command = case.queue.consume()
         if point in {"before_bind", "after_bind"}:
-            # 模拟进程在处理断连时消失，不能依靠原主发出的终止请求。
-            with patch.object(case.backend, "abort_spawn"), pytest.raises(ConnectionError, match=point):
+            # 原主已登记待清理，随即消失。容器须自行退出，再由新主独立取证。
+            with patch.object(case.sup, "_recover_docker", return_value=False) as recover, pytest.raises(
+                ConnectionError, match=point,
+            ):
                 case.sup._handle_start(command)
+            recover.assert_called_once()
+            pending = case.get()
+            assert pending.status == c.RunStatus.STOPPING and pending.termination_unverified
         else:
             assert case.sup._handle_start(command)
     cid, = ids
