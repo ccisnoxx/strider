@@ -4,6 +4,9 @@ on:
   push:
     branches:
       - master
+    paths:
+      - 'strider/VERSION'
+      - '.github/workflows/**'
   pull_request:
     branches:
       - master
