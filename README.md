@@ -1,8 +1,8 @@
 # Strider
 
-Strider 是一款面向生产环境的企业级 Python 分布式爬虫框架（当前版本 `1.0.0a7`），原生基于 `curl_cffi` 传输层与统一的 Runtime V2 隔离内核构建，同时保留简洁直观的爬虫开发体验（`AirSpider` / `Spider` / `TaskSpider` / `BatchSpider`、`yield Request / Item`、`callback`、XPath / CSS / Pipeline）。
+Strider 是一款面向生产环境的企业级 Python 分布式爬虫框架（当前版本 `1.0.0a8`），原生基于 `curl_cffi` 传输层与统一的 Runtime V2 隔离内核构建，同时保留简洁直观的爬虫开发体验（`AirSpider` / `Spider` / `TaskSpider` / `BatchSpider`、`yield Request / Item`、`callback`、XPath / CSS / Pipeline）。
 
-> **[1.0.0a7 发行说明](CHANGELOG.md)**　升级和回滚都要[冷切换](docs/api-reference.md#f01-版本与冷切换)。
+> **[1.0.0a8 发行说明](CHANGELOG.md)**　从 a7 升级或回退均须[冷切换](docs/api-reference.md#f01-版本与冷切换)。请先核对 Redis 任务库存、恢复证据和自定义交付接口。
 > 请先排空、停写并备份。新旧写入者禁止混跑，旧版不能接管新版在途数据。
 
 ## 核心特性
