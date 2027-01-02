@@ -629,7 +629,7 @@ def test_unrelated_parent_reuse_does_not_adopt_child(single_source, outcome):
 
 @pytest.mark.parametrize("batch", [True, False])
 @pytest.mark.parametrize("foreign", ["success", "dead", "uncertain", "expired", "same_run", "prior", "event_dead", "real_dead", "during_failure", "archived"])
-def test_deferred_child_restarts_after_foreign_terminal(single_source, batch, foreign):
+def test_deferred_child_restarts_after_foreign_terminal(single_source, queue_redis, batch, foreign):
     from strider.core.events import EventBackpressureRetryError, EventStatus, InMemoryEventOutboxStore
     from strider.core.runtime import ParserWorker
     from strider.queue.base import UncertaintyRecord
@@ -637,8 +637,9 @@ def test_deferred_child_restarts_after_foreign_terminal(single_source, batch, fo
     src, store, factory = single_source
     store = store or src.create_default_dispatch_store()
     outbox = InMemoryEventOutboxStore()
-    governance = QueueGovernanceConfig(max_queue_size=1, completed_tombstone_ttl_seconds=0.15 if foreign != "expired" else 0)
-    # MySQL 任务源也使用内存队列。先验证墓碑仍在，再显式推进队列时间。
+    # 墓碑须跨过两次重启。验证拒绝后再推进过期边界，不依赖运行器的执行速度。
+    ttl = 60 if foreign != "expired" else 0
+    governance = QueueGovernanceConfig(max_queue_size=1, completed_tombstone_ttl_seconds=ttl)
     now = time.time()
     if factory is InMemoryLeaseQueue:
         queue = factory(clock=lambda: now, governance=governance)
@@ -794,11 +795,16 @@ def test_deferred_child_restarts_after_foreign_terminal(single_source, batch, fo
             assert queue.delete_dead_letter("z")
         elif foreign == "uncertain":
             assert queue.resolve_uncertainty("z", action="mark_completed")
-        if foreign != "expired":
+        if foreign not in ("expired", "dead"):
+            assert queue.is_completed("z")
             if factory is InMemoryLeaseQueue:
-                now += 0.17
+                now += ttl + 1
             else:
-                time.sleep(0.17)
+                # 分片队列由协调器持有墓碑。只回拨 z 的完成时间，保留真实 Lua 过期判断。
+                key = getattr(queue, "coordinator", queue).key_completed
+                completed_at = queue_redis.zscore(key, "z")
+                assert completed_at is not None
+                assert queue_redis.zadd(key, {"z": completed_at - ttl}, xx=True, ch=True) == 1
         publish = queue.enqueue
 
         def lost(*args, **kwargs):
