@@ -10,6 +10,7 @@ explicit handler allowlist registration, and dead-letter inspection/replay.
 
 from abc import ABC, abstractmethod
 from contextvars import ContextVar
+from copy import deepcopy
 from functools import wraps
 from dataclasses import dataclass, field
 from enum import Enum
@@ -32,9 +33,11 @@ from strider.core.event_run_index import (
     VERIFY_ALIASES_LUA, VERIFY_MEMBERS_LUA, run_prefix,
 )
 from strider.core.schema_limits import MAX_ERROR_MESSAGE_LENGTH
-from strider.core.serialization import SerializationError, safe_dumps, safe_loads
+from strider.core.serialization import SerializationError, ensure_json_safe, safe_dumps, safe_loads
+from strider.core.sync_result import require_sync_result
 from strider.utils.log import log
 from strider.utils.redact import redact_exception, redact_text
+from strider.utils.tail_thread import thread_launched
 
 TASK_STATE_EVENT_HANDLER = "strider.task_state"
 DEFERRED_CHILD_PUBLISH_HANDLER = "strider.deferred_child_publish"
@@ -93,8 +96,7 @@ def _validate_event_payload(payload: Optional[Dict[str, Any]]) -> Dict[str, Any]
             f"RuntimeEvent payload must be a dict, got {type(payload).__name__}"
         )
     # Validate strict JSON Schema V2 safety upfront so unserializable payloads fail fast
-    safe_dumps(payload)
-    return dict(payload)
+    return ensure_json_safe(payload)
 
 
 @dataclass(frozen=True)
@@ -176,7 +178,7 @@ class RuntimeEvent:
         return {
             "event_type": self.event_type,
             "handler_name": self.handler_name,
-            "payload": dict(self.payload),
+            "payload": deepcopy(self.payload),
             "idempotency_key": self.idempotency_key,
             "event_id": self.event_id,
             "max_attempts": int(self.max_attempts),
@@ -692,17 +694,21 @@ class _ScopedOutbox(EventOutboxStore):
             raise ValueError("Invalid Outbox run_id")
         return cast(EventOutboxStore, _RunOutboxView(self, run_id))
 
-    def _bound_events(self, events: Sequence[RuntimeEvent]) -> List[RuntimeEvent]:
+    def _bound_events(self, events: Sequence[RuntimeEvent], now: float) -> List[RuntimeEvent]:
         run = self._scope.get()
+        owners: Dict[Tuple[str, str], str] = {}
         result = []
         for event in events:
             if not isinstance(event, RuntimeEvent):
                 raise TypeError(f"Expected RuntimeEvent, got {type(event).__name__}")
             if run and event.run_id and run != event.run_id:
                 raise ValueError("Outbox event belongs to another run_id")
-            if run and not event.run_id:
-                event = RuntimeEvent.from_dict({**event.to_dict(), "run_id": run})
-            result.append(event)
+            bound = event.bind_context(
+                run_id=run or event.run_id, request_id=event.request_id, parser_name=event.parser_name,
+                scope="direct", logical_index=0, now=now,
+            )
+            self._check_batch_owner(owners, bound)
+            result.append(bound)
         return result
 
     @staticmethod
@@ -738,7 +744,7 @@ class InMemoryEventOutboxStore(_ScopedOutbox):
         if ev is None or meta is None:
             return None
         return OutboxEventRecord(
-            event=ev,
+            event=deepcopy(ev),
             status=EventStatus(str(meta["status"])),
             attempts=int(meta.get("attempts", 0)),
             lease_token=str(meta.get("lease_token") or ""),
@@ -754,33 +760,7 @@ class InMemoryEventOutboxStore(_ScopedOutbox):
         now = float(self._clock())
         newly = 0
         event_ids: List[str] = []
-        bound_events = []
-        owners: Dict[Tuple[str, str], str] = {}
-        for raw in self._bound_events(events):
-            idem_key = raw.idempotency_key or compute_deterministic_event_key(
-                run_id=raw.run_id,
-                request_id=raw.request_id,
-                scope="direct",
-                logical_index=0,
-                event_type=raw.event_type,
-                handler_name=raw.handler_name,
-                payload=raw.payload,
-            )
-            eid = raw.event_id or compute_deterministic_event_id(idem_key)
-            bound = RuntimeEvent(
-                event_type=raw.event_type,
-                handler_name=raw.handler_name,
-                payload=dict(raw.payload),
-                idempotency_key=idem_key,
-                event_id=eid,
-                max_attempts=raw.max_attempts,
-                run_id=raw.run_id,
-                request_id=raw.request_id,
-                parser_name=raw.parser_name,
-                created_at=raw.created_at if raw.created_at > 0 else now,
-            )
-            self._check_batch_owner(owners, bound)
-            bound_events.append(bound)
+        bound_events = self._bound_events(events, now)
         with self._lock:
             for bound in bound_events:
                 existing = self._idem_to_id.get(bound.idempotency_key)
@@ -836,9 +816,9 @@ class InMemoryEventOutboxStore(_ScopedOutbox):
     ) -> List[OutboxEventRecord]:
         if limit <= 0:
             return []
-        now = float(self._clock())
         claimed: List[OutboxEventRecord] = []
         with self._lock:
+            now = float(self._clock())
             due = [
                 (float(meta.get("next_retry_at", 0.0)), eid)
                 for eid, meta in self._meta.items()
@@ -860,8 +840,8 @@ class InMemoryEventOutboxStore(_ScopedOutbox):
         return claimed
 
     def ack_event(self, event_id: str, lease_token: str) -> bool:
-        now = float(self._clock())
         with self._lock:
+            now = float(self._clock())
             meta = self._meta.get(event_id)
             if (
                 meta is None
@@ -883,19 +863,7 @@ class InMemoryEventOutboxStore(_ScopedOutbox):
         *,
         lease_seconds: float = 30.0,
     ) -> bool:
-        now = float(self._clock())
-        with self._lock:
-            meta = self._meta.get(event_id)
-            if (
-                meta is None
-                or not self._visible(event_id)
-                or meta["status"] != EventStatus.LEASED.value
-                or meta.get("lease_token") != lease_token
-            ):
-                return False
-            meta["lease_expires_at"] = now + max(0.1, float(lease_seconds))
-            meta["updated_at"] = now
-            return True
+        return self._renew_leases([(event_id, lease_token)], lease_seconds) == 1
 
     def renew_events(
         self,
@@ -903,12 +871,15 @@ class InMemoryEventOutboxStore(_ScopedOutbox):
         *,
         lease_seconds: float = 30.0,
     ) -> int:
+        return self._renew_leases(event_tokens, lease_seconds)
+
+    def _renew_leases(self, event_tokens: Sequence[Tuple[str, str]], lease_seconds: float) -> int:
         if not event_tokens:
             return 0
-        now = float(self._clock())
         ttl = max(0.1, float(lease_seconds))
         renewed = 0
         with self._lock:
+            now = float(self._clock())
             for event_id, lease_token in event_tokens:
                 meta = self._meta.get(event_id)
                 if (
@@ -933,9 +904,9 @@ class InMemoryEventOutboxStore(_ScopedOutbox):
         force_dead: bool = False,
         consume_attempt: bool = True,
     ) -> int:
-        now = float(self._clock())
         safe_err = redact_text(str(error or ""))[:MAX_ERROR_MESSAGE_LENGTH]
         with self._lock:
+            now = float(self._clock())
             meta = self._meta.get(event_id)
             ev = self._events.get(event_id)
             if (
@@ -946,20 +917,24 @@ class InMemoryEventOutboxStore(_ScopedOutbox):
                 or meta.get("lease_token") != lease_token
             ):
                 return 0
-            meta["lease_token"] = ""
-            meta["lease_expires_at"] = 0.0
             meta["last_error"] = safe_err or meta.get("last_error")
-            meta["updated_at"] = now
-            if not consume_attempt:
-                meta["attempts"] = max(0, int(meta.get("attempts", 0)) - 1)
-            if force_dead or (
-                consume_attempt and int(meta.get("attempts", 0)) >= int(ev.max_attempts)
-            ):
-                meta["status"] = EventStatus.DEAD.value
-                return 2
-            meta["status"] = EventStatus.PENDING.value
-            meta["next_retry_at"] = now + max(0.0, float(delay_seconds))
-            return 1
+            return self._retry_or_dead_locked(
+                event_id, now, delay_seconds, force_dead=force_dead, consume_attempt=consume_attempt,
+            )
+
+    def _retry_or_dead_locked(
+        self, event_id: str, now: float, delay: float, *, force_dead: bool = False, consume_attempt: bool = True,
+    ) -> int:
+        meta = self._meta[event_id]
+        meta.update(lease_token="", lease_expires_at=0.0, updated_at=now)
+        if not consume_attempt:
+            meta["attempts"] = max(0, meta["attempts"] - 1)
+        if force_dead or (consume_attempt and meta["attempts"] >= self._events[event_id].max_attempts):
+            meta["status"] = EventStatus.DEAD.value
+            return 2
+        meta["status"] = EventStatus.PENDING.value
+        meta["next_retry_at"] = now + max(0.0, float(delay))
+        return 1
 
     def reap_expired_detailed(
         self,
@@ -969,11 +944,9 @@ class InMemoryEventOutboxStore(_ScopedOutbox):
     ) -> Tuple[int, int, List[str]]:
         if limit <= 0:
             return 0, 0, []
-        now = float(self._clock())
-        requeued = 0
-        dead = 0
         dead_ids: List[str] = []
         with self._lock:
+            now = float(self._clock())
             expired = [
                 (float(meta.get("lease_expires_at", 0.0)), eid)
                 for eid, meta in self._meta.items()
@@ -983,20 +956,10 @@ class InMemoryEventOutboxStore(_ScopedOutbox):
             expired.sort(key=lambda pair: (pair[0], pair[1]))
             for _, eid in expired[:limit]:
                 meta = self._meta[eid]
-                ev = self._events[eid]
-                meta["lease_token"] = ""
-                meta["lease_expires_at"] = 0.0
                 meta["last_error"] = meta.get("last_error") or "event lease expired"
-                meta["updated_at"] = now
-                if int(meta.get("attempts", 0)) >= int(ev.max_attempts):
-                    meta["status"] = EventStatus.DEAD.value
-                    dead += 1
+                if self._retry_or_dead_locked(eid, now, retry_delay_seconds) == 2:
                     dead_ids.append(eid)
-                else:
-                    meta["status"] = EventStatus.PENDING.value
-                    meta["next_retry_at"] = now + max(0.0, float(retry_delay_seconds))
-                    requeued += 1
-        return requeued, dead, dead_ids
+        return min(len(expired), limit) - len(dead_ids), len(dead_ids), dead_ids
 
     def reap_expired(
         self,
@@ -1034,7 +997,7 @@ class InMemoryEventOutboxStore(_ScopedOutbox):
         with self._lock:
             return iter(
                 [
-                    event
+                    deepcopy(event)
                     for eid, event in self._events.items()
                     if self._visible(eid) and event.event_type == _EVENT_TYPE_TASK_STATE
                     and self._meta[eid]["status"] in ("pending", "leased")
@@ -1064,8 +1027,8 @@ class InMemoryEventOutboxStore(_ScopedOutbox):
         *,
         reset_attempts: bool = True,
     ) -> bool:
-        now = float(self._clock())
         with self._lock:
+            now = float(self._clock())
             meta = self._meta.get(event_id)
             if not self._visible(event_id) or meta is None or meta["status"] != EventStatus.DEAD.value:
                 return False
@@ -1094,8 +1057,8 @@ class InMemoryEventOutboxStore(_ScopedOutbox):
         return counts
 
     def due_pending_count(self) -> int:
-        now = float(self._clock())
         with self._lock:
+            now = float(self._clock())
             return sum(
                 1
                 for eid, meta in self._meta.items()
@@ -1104,9 +1067,9 @@ class InMemoryEventOutboxStore(_ScopedOutbox):
             )
 
     def next_pending_delay_seconds(self) -> Optional[float]:
-        now = float(self._clock())
         earliest: Optional[float] = None
         with self._lock:
+            now = float(self._clock())
             for eid, meta in self._meta.items():
                 if not self._visible(eid):
                     continue
@@ -1158,7 +1121,6 @@ class InMemoryEventOutboxStore(_ScopedOutbox):
             )
         if limit <= 0:
             return {"succeeded": 0, "dead": 0}
-        now = float(self._clock())
         purged_succ = 0
         purged_dead = 0
 
@@ -1179,6 +1141,7 @@ class InMemoryEventOutboxStore(_ScopedOutbox):
                             self._request_events.pop(ev.request_id, None)
 
         with self._lock:
+            now = float(self._clock())
             if succeeded_max_age_seconds is not None and float(succeeded_max_age_seconds) >= 0:
                 cutoff = now - float(succeeded_max_age_seconds)
                 candidates = [
@@ -1207,12 +1170,12 @@ class InMemoryEventOutboxStore(_ScopedOutbox):
         return {"succeeded": purged_succ, "dead": purged_dead}
 
     def retention_stats(self) -> Dict[str, Any]:
-        now = float(self._clock())
         counts = {s.value: 0 for s in EventStatus}
         oldest_pending: Optional[float] = None
         oldest_succ: Optional[float] = None
         oldest_dead: Optional[float] = None
         with self._lock:
+            now = float(self._clock())
             for eid, meta in self._meta.items():
                 if not self._visible(eid):
                     continue
@@ -1359,7 +1322,7 @@ end
 return { newly, out }
 """
 
-_REDIS_OUTBOX_CLAIM_LUA = RUN_INDEX_LUA + """
+_REDIS_OUTBOX_CLAIM_LUA = RUN_INDEX_LUA + INVENTORY_LUA + """
 if redis.replicate_commands then
     pcall(redis.replicate_commands)
 end
@@ -1375,26 +1338,28 @@ local lease_seconds = tonumber(ARGV[2]) or 30.0
 local token_prefix = ARGV[3] or "evl_"
 
 local candidates = candidates(ready_key, meta_key, 'pending', now, limit)
+-- Lua 异常不会回滚已写入的命令。整批核对后才移动任何一条租约。
 local out = {}
 for idx, eid in ipairs(candidates) do
-    local removed = redis.call("ZREM", ready_key, eid)
-    if removed == 1 then
-        local raw_data = redis.call("HGET", data_key, eid)
-        local raw_meta = redis.call("HGET", meta_key, eid)
-        if raw_data and raw_meta then
-            local meta = cjson.decode(raw_meta)
-            local tok = token_prefix .. tostring(idx) .. "_" .. tostring(meta.attempts or 0)
-            local expires = now + lease_seconds
-            meta.status = "leased"
-            meta.attempts = (tonumber(meta.attempts) or 0) + 1
-            meta.lease_token = tok
-            meta.lease_expires_at = expires
-            meta.updated_at = now
-            local encoded_meta = save_meta(meta_key, eid, meta, expires)
-            redis.call("ZADD", leased_key, expires, eid)
-            table.insert(out, { eid, raw_data, encoded_meta })
-        end
+    local body = redis.call("HGET", data_key, eid)
+    local raw = redis.call("HGET", meta_key, eid)
+    local meta = raw and cjson.decode(raw)
+    if not consistent(eid, 'pending', meta, body and cjson.decode(body)) or not owned(meta) then
+        return redis.error_reply('Inconsistent Outbox claim for event ' .. eid)
     end
+    out[idx] = {eid, body, meta}
+end
+for idx, row in ipairs(out) do
+    local eid, meta = row[1], row[3]
+    local expires = now + lease_seconds
+    meta.status = "leased"
+    meta.lease_token = token_prefix .. tostring(idx) .. "_" .. tostring(meta.attempts or 0)
+    meta.attempts = (tonumber(meta.attempts) or 0) + 1
+    meta.lease_expires_at = expires
+    meta.updated_at = now
+    redis.call("ZREM", ready_key, eid)
+    row[3] = save_meta(meta_key, eid, meta, expires)
+    redis.call("ZADD", leased_key, expires, eid)
 end
 return out
 """
@@ -1909,31 +1874,7 @@ class RedisEventOutboxStore(_ScopedOutbox):
         if not events:
             return 0, []
         args: List[Any] = [len(events)]
-        owners: Dict[Tuple[str, str], str] = {}
-        for raw in self._bound_events(events):
-            idem_key = raw.idempotency_key or compute_deterministic_event_key(
-                run_id=raw.run_id,
-                request_id=raw.request_id,
-                scope="direct",
-                logical_index=0,
-                event_type=raw.event_type,
-                handler_name=raw.handler_name,
-                payload=raw.payload,
-            )
-            eid = raw.event_id or compute_deterministic_event_id(idem_key)
-            bound = RuntimeEvent(
-                event_type=raw.event_type,
-                handler_name=raw.handler_name,
-                payload=dict(raw.payload),
-                idempotency_key=idem_key,
-                event_id=eid,
-                max_attempts=raw.max_attempts,
-                run_id=raw.run_id,
-                request_id=raw.request_id,
-                parser_name=raw.parser_name,
-                created_at=raw.created_at if raw.created_at > 0 else time.time(),
-            )
-            self._check_batch_owner(owners, bound)
+        for bound in self._bound_events(events, time.time()):
             args.extend(
                 [
                     bound.event_id,
@@ -2100,9 +2041,14 @@ class RedisEventOutboxStore(_ScopedOutbox):
         pipe.hget(self.key_data, event_id)
         pipe.hget(self.key_meta, event_id)
         raw_data, raw_meta = pipe.execute()
-        if raw_data is None or raw_meta is None:
+        if raw_data is None and raw_meta is None:
             return None
-        return self._decode_record(raw_data, raw_meta)
+        if raw_data is None or raw_meta is None:
+            raise ValueError(f"Incomplete Outbox inventory for event {event_id!r}")
+        record = self._decode_record(raw_data, raw_meta)
+        if record.event.event_id != event_id:
+            raise ValueError(f"Inconsistent Outbox event_id for event {event_id!r}")
+        return record
 
     def get_event_statuses(self, event_ids: Sequence[str]) -> Dict[str, EventStatus]:
         if not event_ids:
@@ -2546,11 +2492,13 @@ class EventOutboxDispatcher:
 
     def is_alive(self) -> bool:
         with self._lock:
-            return self._thread is not None and self._thread.is_alive()
+            # 以循环 finally 的交还为准。某些 Python 版本的 join 被中断后，
+            # Thread.is_alive() 可能在事件处理器返回前就变为 False。
+            return self._thread is not None
 
     def add_stopped_callback(self, callback: Callable[[], None]) -> None:
         with self._lock:
-            alive = self._thread is not None and self._thread.is_alive()
+            alive = self._thread is not None
             if alive:
                 self._stopped_callbacks.append(callback)
         if not alive:
@@ -2558,7 +2506,7 @@ class EventOutboxDispatcher:
 
     def start(self, *, daemon: bool = True) -> None:
         with self._lock:
-            if self._thread is not None and self._thread.is_alive():
+            if self._thread is not None:
                 return
             self._stop_event.clear()
             self._thread = threading.Thread(
@@ -2566,7 +2514,12 @@ class EventOutboxDispatcher:
                 name=self._worker_id,
                 daemon=daemon,
             )
-            self._thread.start()
+            try:
+                self._thread.start()
+            except BaseException:
+                if not thread_launched(self._thread):
+                    self._thread = None
+                raise
 
     def wake(self) -> None:
         self._wake_event.set()
@@ -2673,38 +2626,12 @@ class EventOutboxDispatcher:
         backpressure_count = 0
         max_bp_delay = 0.0
         try:
-            for idx, rec in enumerate(records):
+            for rec in records:
                 eid = rec.event.event_id
-                if renewer is not None and renewer.is_lost(eid):
-                    log.warning(
-                        "EventOutboxDispatcher skipping event_id=%s: lease lost before delivery",
-                        eid,
-                    )
-                    continue
-                if idx > 0 and supports_renewal and rec.lease_token:
-                    try:
-                        still_owned = self._store.renew_event(
-                            eid,
-                            rec.lease_token,
-                            lease_seconds=self._lease_seconds,
-                        )
-                    except Exception as exc:
-                        log.warning(
-                            "EventOutboxDispatcher pre-delivery renew transient error event_id=%s: %s",
-                            eid,
-                            redact_exception(exc),
-                        )
-                        still_owned = True
-                    if not still_owned:
-                        log.warning(
-                            "EventOutboxDispatcher skipping tail event_id=%s: lease expired/reclaimed before execution",
-                            eid,
-                        )
-                        if renewer is not None:
-                            renewer.mark_done(eid)
-                        continue
-                processed += 1
                 try:
+                    if renewer is not None and not self._confirm_lease(rec, renewer):
+                        continue
+                    processed += 1
                     bp_delay = self._deliver_record(rec)
                     if bp_delay is not None:
                         backpressure_count += 1
@@ -2762,31 +2689,60 @@ class EventOutboxDispatcher:
         except Exception:
             pass
 
+    def _confirm_lease(self, rec: OutboxEventRecord, renewer: _EventLeaseRenewer) -> bool:
+        # 领取或续租响应都可能比租约更晚到。以发起时刻保守估算最早过期时间，
+        # 并在阻塞调用返回后再次检查后台续租器观察到的失效。
+        eid = rec.event.event_id
+        if not rec.lease_token or renewer.is_lost(eid):
+            return False
+        deadline = time.monotonic() + self._lease_seconds
+        try:
+            if not self._store.renew_event(eid, rec.lease_token, lease_seconds=self._lease_seconds):
+                return False
+            if renewer.is_lost(eid):
+                return False
+            if time.monotonic() < deadline:
+                return True
+            error = "续租响应超过租期"
+        except Exception as exc:
+            error = redact_exception(exc)
+        log.warning("Outbox 执行前无法核实租约 event_id=%s: %s", eid, error)
+        self._nack_record(rec, error, delay=self._poll_interval, consume_attempt=False)
+        return False
+
+    def _nack_record(
+        self, rec: OutboxEventRecord, error: str, *, delay: float = 0.0,
+        force_dead: bool = False, consume_attempt: bool = True,
+    ) -> int:
+        ev = rec.event
+        try:
+            code = self._store.nack_event(
+                ev.event_id, rec.lease_token, error=error, delay_seconds=delay,
+                force_dead=force_dead, consume_attempt=consume_attempt,
+            )
+        except Exception as exc:
+            log.warning("Outbox NACK 未确认 event_id=%s: %s", ev.event_id, redact_exception(exc))
+            return 0
+        if code == 2:
+            log.error("Outbox 事件进入死信 event_id=%s handler=%s: %s", ev.event_id, ev.handler_name, error)
+            self._emit_audit(ev, status="dead", error=error, attempts=rec.attempts)
+        elif code == 1 and consume_attempt:
+            log.warning("Outbox 事件重试 event_id=%s attempt=%s/%s: %s",
+                        ev.event_id, rec.attempts, ev.max_attempts, error)
+            self._emit_audit(ev, status="failed", error=error, attempts=rec.attempts)
+        return code
+
     def _deliver_record(self, rec: OutboxEventRecord) -> Optional[float]:
-        """Deliver one event record; returns backpressure delay seconds if deferred by backpressure."""
+        """只在已确认背压回队时返回等待时间。"""
         ev = rec.event
         handler = self._registry.get(ev.handler_name)
         if handler is None:
             err = f"Unregistered event handler {ev.handler_name!r} for event_id={ev.event_id}"
-            log.error("EventOutboxDispatcher %s", err)
-            try:
-                self._store.nack_event(
-                    ev.event_id,
-                    rec.lease_token,
-                    error=err,
-                    force_dead=True,
-                )
-            except Exception as store_exc:
-                log.warning(
-                    "EventOutboxDispatcher nack_event transient error event_id=%s: %s",
-                    ev.event_id,
-                    redact_exception(store_exc),
-                )
-            self._emit_audit(ev, status="dead", error=err, attempts=rec.attempts)
+            self._nack_record(rec, err, force_dead=True)
             return None
 
         try:
-            handler(ev)
+            require_sync_result(handler(ev), "Event handler")
         except EventBackpressureRetryError as bp_exc:
             redacted = redact_exception(bp_exc)
             base_delay = max(0.005, float(bp_exc.delay_seconds))
@@ -2795,59 +2751,11 @@ class EventOutboxDispatcher:
                 max_delay,
                 base_delay * (2 ** min(self._consecutive_backpressure_batches, 6)),
             )
-            try:
-                self._store.nack_event(
-                    ev.event_id,
-                    rec.lease_token,
-                    delay_seconds=effective_delay,
-                    error=redacted,
-                    force_dead=False,
-                    consume_attempt=False,
-                )
-            except Exception as store_exc:
-                log.warning(
-                    "EventOutboxDispatcher backpressure nack_event error event_id=%s: %s",
-                    ev.event_id,
-                    redact_exception(store_exc),
-                )
-            return effective_delay
+            code = self._nack_record(rec, redacted, delay=effective_delay, consume_attempt=False)
+            return effective_delay if code == 1 else None
         except Exception as exc:
-            redacted = redact_exception(exc)
-            delay = min(30.0, self._retry_backoff_seconds * (2 ** max(0, rec.attempts - 1)))
-            try:
-                code = self._store.nack_event(
-                    ev.event_id,
-                    rec.lease_token,
-                    delay_seconds=delay,
-                    error=redacted,
-                    force_dead=False,
-                )
-            except Exception as store_exc:
-                log.warning(
-                    "EventOutboxDispatcher nack_event transient error event_id=%s: %s",
-                    ev.event_id,
-                    redact_exception(store_exc),
-                )
-                return None
-            if code == 2:
-                log.error(
-                    "EventOutboxDispatcher dead-lettered event_id=%s handler=%s after %s attempts: %s",
-                    ev.event_id,
-                    ev.handler_name,
-                    rec.attempts,
-                    redacted,
-                )
-                self._emit_audit(ev, status="dead", error=redacted, attempts=rec.attempts)
-            elif code == 1:
-                log.warning(
-                    "EventOutboxDispatcher retrying event_id=%s handler=%s attempt=%s/%s: %s",
-                    ev.event_id,
-                    ev.handler_name,
-                    rec.attempts,
-                    ev.max_attempts,
-                    redacted,
-                )
-                self._emit_audit(ev, status="failed", error=redacted, attempts=rec.attempts)
+            delay = min(30.0, self._retry_backoff_seconds * (2 ** min(1023, max(0, rec.attempts - 1))))
+            self._nack_record(rec, redact_exception(exc), delay=delay)
             return None
 
         try:

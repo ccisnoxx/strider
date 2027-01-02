@@ -13,11 +13,9 @@ Closes the cross-store consistency window between Queue V2 (Redis) and external 
 """
 
 from abc import ABC, abstractmethod
-from concurrent.futures import Future
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 import hashlib
-import inspect
 import re
 import threading
 import time
@@ -28,6 +26,7 @@ from pymysql.connections import Connection
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
 
 from strider.core.exceptions import MigrationError
+from strider.core.sync_result import require_sync_result
 from strider.core.schema_limits import (
     MAX_ITEM_KEY_LENGTH,
     MAX_PIPELINE_ID_LENGTH,
@@ -164,6 +163,24 @@ class StaleFencingTokenError(RuntimeError):
     """Raised when a stale worker attempts to write with an outdated fencing_token."""
 
 
+class ReceiptWriteUnconfirmed(RuntimeError):
+    """写入器已报告成功，但收据无法确认。不能把它当成可直接重试的写入失败。"""
+
+
+def _receipt_status(status: str) -> str:
+    require_sync_result(status, "Receipt store")
+    if status not in ("recorded", "duplicate", "stale_fence"):
+        raise MigrationError("回执存储未返回有效的写入结果")
+    return status
+
+
+def _unique_item_keys(keys: List[str]) -> List[Tuple[int, str]]:
+    first: Dict[str, int] = {}
+    for index, key in enumerate(keys):
+        first.setdefault(key, index)
+    return [(index, key) for key, index in first.items()]
+
+
 _SQL_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
 
 
@@ -228,12 +245,12 @@ class SinkReceiptStore(ABC):
         Subclasses should override with a single batched store query to avoid N+1 round trips.
         """
         uncommitted: List[int] = []
-        seen: Set[str] = set()
-        for idx, ikey in enumerate(item_keys):
-            if ikey in seen:
-                continue
-            seen.add(ikey)
-            if not self.is_committed(run_id, request_id, ikey, pipeline_name):
+        for idx, ikey in _unique_item_keys(item_keys):
+            committed = self.is_committed(run_id, request_id, ikey, pipeline_name)
+            require_sync_result(committed, "Receipt store")
+            if not isinstance(committed, bool):
+                raise MigrationError("回执查询必须返回布尔值")
+            if not committed:
                 uncommitted.append(idx)
         return uncommitted
 
@@ -257,11 +274,7 @@ class SinkReceiptStore(ABC):
         Returns: "recorded" | "duplicate" | "stale_fence"
         """
         any_recorded = False
-        seen: Set[str] = set()
-        for ikey in item_keys:
-            if ikey in seen:
-                continue
-            seen.add(ikey)
+        for ikey in dict.fromkeys(item_keys):
             status = self.record_receipt(
                 run_id,
                 request_id,
@@ -269,25 +282,28 @@ class SinkReceiptStore(ABC):
                 pipeline_name,
                 fencing_token=fencing_token,
             )
-            if status == "stale_fence":
+            if _receipt_status(status) == "stale_fence":
                 return "stale_fence"
             if status == "recorded":
                 any_recorded = True
         return "recorded" if any_recorded else "duplicate"
 
 
-def _require_sync_result(result: Any) -> None:
-    """同步 Sink 不得用尚未执行的协程或生成器确认写入。"""
-    if (isinstance(result, Future) or inspect.isawaitable(result)
-            or inspect.isgenerator(result) or inspect.isasyncgen(result)):
-        if inspect.iscoroutine(result) or inspect.isgenerator(result):
-            result.close()
-        raise MigrationError("Sink must return a synchronous result")
-
-
 def _sink_success(result: Any) -> bool:
-    _require_sync_result(result)
+    require_sync_result(result, "Sink")
     return bool(result)
+
+
+def pending_receipt_indices(
+    store: SinkReceiptStore, run_id: str, request_id: str, keys: List[str], name: str,
+) -> List[int]:
+    indices = store.filter_uncommitted_batch(run_id, request_id, list(keys), name)
+    require_sync_result(indices, "Receipt store")
+    if (not isinstance(indices, (list, tuple))
+            or any(type(i) is not int or not 0 <= i < len(keys) for i in indices)
+            or any(a >= b for a, b in zip(indices, indices[1:]))):
+        raise MigrationError("回执存储须按原顺序返回有效且不重复的行号")
+    return list(indices)
 
 
 class TransactionalPipeline(BasePipeline):
@@ -400,21 +416,9 @@ class InMemoryReceiptStore(SinkReceiptStore):
         *,
         fencing_token: int = 0,
     ) -> str:
-        token = int(fencing_token or 0)
-        task_key = (run_id, request_id)
-        rec_key = (run_id, request_id, item_key, pipeline_name)
-        with self._lock:
-            high = self._max_fence.get(task_key, 0)
-            if token > 0 and token < high:
-                return "stale_fence"
-            if rec_key in self._receipts:
-                if token > high:
-                    self._max_fence[task_key] = token
-                return "duplicate"
-            self._receipts[rec_key] = token
-            if token > high:
-                self._max_fence[task_key] = token
-            return "recorded"
+        return self.record_receipts_batch(
+            run_id, request_id, [item_key], pipeline_name, fencing_token=fencing_token,
+        )
 
     def filter_uncommitted_batch(
         self,
@@ -423,16 +427,9 @@ class InMemoryReceiptStore(SinkReceiptStore):
         item_keys: List[str],
         pipeline_name: str,
     ) -> List[int]:
-        uncommitted: List[int] = []
-        seen: Set[str] = set()
+        pairs = _unique_item_keys(item_keys)
         with self._lock:
-            for idx, ikey in enumerate(item_keys):
-                if ikey in seen:
-                    continue
-                seen.add(ikey)
-                if (run_id, request_id, ikey, pipeline_name) not in self._receipts:
-                    uncommitted.append(idx)
-        return uncommitted
+            return [i for i, key in pairs if (run_id, request_id, key, pipeline_name) not in self._receipts]
 
     def record_receipts_batch(
         self,
@@ -450,11 +447,7 @@ class InMemoryReceiptStore(SinkReceiptStore):
             if token > 0 and token < high:
                 return "stale_fence"
             any_recorded = False
-            seen: Set[str] = set()
             for ikey in item_keys:
-                if ikey in seen:
-                    continue
-                seen.add(ikey)
                 rec_key = (run_id, request_id, ikey, pipeline_name)
                 if rec_key not in self._receipts:
                     self._receipts[rec_key] = token
@@ -699,7 +692,7 @@ class MysqlReceiptStore(SinkReceiptStore):
             begin_fn()
 
     @staticmethod
-    def _is_connection_broken_error(exc: Exception) -> bool:
+    def _is_connection_broken_error(exc: BaseException) -> bool:
         if isinstance(exc, (TimeoutError, OSError)):
             return True
         args = getattr(exc, "args", ())
@@ -708,7 +701,7 @@ class MysqlReceiptStore(SinkReceiptStore):
         return False
 
     @staticmethod
-    def _safe_rollback_after_error(conn: Any, exc: Exception) -> None:
+    def _safe_rollback_after_error(conn: Any, exc: BaseException) -> None:
         # If the socket timed out or disconnected, avoid SteadyDB.rollback() triggering
         # a blocking synchronous reconnect; force-close the raw DBAPI connection instead.
         if MysqlReceiptStore._is_connection_broken_error(exc):
@@ -737,33 +730,46 @@ class MysqlReceiptStore(SinkReceiptStore):
         token = int(fencing_token or 0)
         if token <= 0:
             return True
-        now = time.time()
-        max_attempts = 4
-        for attempt in range(max_attempts):
+        return self._transaction(run_id, request_id, token) is not None
+
+    def _transaction(
+        self, run_id: str, request_id: str, token: int,
+        reserve: Optional[Callable[[Any, float], List[int]]] = None,
+        business_fn: Optional[Callable[[Any, Any, List[int]], Any]] = None,
+    ) -> Optional[List[int]]:
+        """None 表示围栏过期。只有本事务新预留的行才交给业务回调。"""
+        retries = 0
+        while True:
+            if retries:
+                time.sleep(0.01 * retries)
             conn, cursor = self._db.get_connection()
             try:
                 self._begin_explicit_transaction(conn)
-                ok = self._lock_and_advance_fence_on_cursor(
-                    cursor,
-                    run_id=run_id,
-                    request_id=request_id,
-                    token=token,
-                    now=now,
-                )
-                if not ok:
+                now = time.time()
+                lock_fence = token > 0
+                if isinstance(business_fn, CommitBatch) and isinstance(getattr(cursor, "connection", None), Connection):
+                    require_innodb(cursor, business_fn.target, self._receipt_table, self._fence_table, self.commit_table)
+                    lock_fence = True
+                if lock_fence and not self._lock_and_advance_fence_on_cursor(
+                    cursor, run_id=run_id, request_id=request_id, token=token, now=now,
+                ):
                     conn.rollback()
-                    return False
+                    return None
+                reserved = reserve(cursor, now) if reserve else []
+                if reserved and business_fn is not None:
+                    result = business_fn(conn, cursor, list(reserved))
+                    require_sync_result(result, "Receipt business callback")
+                    if result is False:
+                        raise RuntimeError("回执事务的业务写入返回 False")
                 conn.commit()
-                return True
-            except Exception as exc:
+                return reserved
+            except BaseException as exc:
                 self._safe_rollback_after_error(conn, exc)
-                if self._is_deadlock_error(exc) and attempt + 1 < max_attempts:
-                    time.sleep(0.01 * (attempt + 1))
-                    continue
-                raise
+                if not isinstance(exc, Exception) or not self._is_deadlock_error(exc) or retries >= 3:
+                    raise
+                retries += 1
             finally:
                 self._db.close_connection(conn, cursor)
-        return False
 
     def is_committed(
         self, run_id: str, request_id: str, item_key: str, pipeline_name: str
@@ -811,14 +817,7 @@ class MysqlReceiptStore(SinkReceiptStore):
     ) -> List[int]:
         if not item_keys:
             return []
-        unique_pairs: List[Tuple[int, str]] = []
-        seen: Set[str] = set()
-        for idx, ikey in enumerate(item_keys):
-            if ikey in seen:
-                continue
-            seen.add(ikey)
-            unique_pairs.append((idx, ikey))
-
+        unique_pairs = _unique_item_keys(item_keys)
         conn, cursor = self._db.get_connection()
         try:
             existing = self._query_existing_keys_on_cursor(
@@ -873,105 +872,48 @@ class MysqlReceiptStore(SinkReceiptStore):
         Returns: (status, reserved_indices) where status in ("recorded", "duplicate", "stale_fence").
         """
         token = int(fencing_token or 0)
-        now = time.time()
+        pairs = _unique_item_keys(item_keys)
 
-        unique_pairs: List[Tuple[int, str]] = []
-        seen: Set[str] = set()
-        for idx, ikey in enumerate(item_keys):
-            if ikey in seen:
-                continue
-            seen.add(ikey)
-            unique_pairs.append((idx, ikey))
+        def reserve(cursor: Any, now: float) -> List[int]:
+            existing = self._query_existing_keys_on_cursor(
+                cursor, run_id, request_id, [key for _, key in pairs], pipeline_name,
+            )
+            candidates = [(idx, key) for idx, key in pairs if key not in existing]
+            if not candidates:
+                return []
+            rows = [(run_id, request_id, k, pipeline_name, token, now) for _, k in candidates]
+            sql = self._receipt_insert_sql()
+            if len(rows) > 1:
+                cursor.execute("SAVEPOINT strider_receipt_batch")
+            affected = cursor.executemany(sql, rows)
+            if affected == len(rows):
+                return [idx for idx, _ in candidates]
+            if affected == 0:
+                return []
+            if len(rows) == 1:
+                raise RuntimeError("无法确认单条回执预留结果")
+            # 并发插入可能只命中部分唯一键。撤销本次批量插入后逐行确认归属。
+            cursor.execute("ROLLBACK TO SAVEPOINT strider_receipt_batch")
+            return [idx for (idx, _), row in zip(candidates, rows) if self._reserve_one(cursor, sql, row)]
 
-        max_attempts = 4
-        for attempt in range(max_attempts):
-            conn, cursor = self._db.get_connection()
-            try:
-                self._begin_explicit_transaction(conn)
-                lock_fence = token > 0
-                if isinstance(business_fn, CommitBatch) and isinstance(getattr(cursor, "connection", None), Connection):
-                    require_innodb(cursor, business_fn.target, self._receipt_table, self._fence_table, self.commit_table)
-                    lock_fence = True
-                if lock_fence:
-                    if not self._lock_and_advance_fence_on_cursor(
-                        cursor,
-                        run_id=run_id,
-                        request_id=request_id,
-                        token=token,
-                        now=now,
-                    ):
-                        conn.rollback()
-                        return "stale_fence", []
+        reserved = self._transaction(run_id, request_id, token, reserve, business_fn)
+        if reserved is None:
+            return "stale_fence", []
+        return ("recorded" if reserved else "duplicate"), reserved
 
-                if not unique_pairs:
-                    conn.commit()
-                    return "duplicate", []
+    def _receipt_insert_sql(self) -> str:
+        return (
+            f"INSERT IGNORE INTO `{self._receipt_table}` "
+            "(run_id, request_id, item_key, pipeline_name, fencing_token, created_at) "
+            "VALUES (%s, %s, %s, %s, %s, %s)"
+        )
 
-                existing = self._query_existing_keys_on_cursor(
-                    cursor,
-                    run_id,
-                    request_id,
-                    [k for _, k in unique_pairs],
-                    pipeline_name,
-                )
-                candidate_pairs = [
-                    (idx, k) for idx, k in unique_pairs if k not in existing
-                ]
-                if not candidate_pairs:
-                    conn.commit()
-                    return "duplicate", []
-
-                insert_sql = (
-                    f"INSERT IGNORE INTO `{self._receipt_table}` "
-                    "(run_id, request_id, item_key, pipeline_name, fencing_token, created_at) "
-                    "VALUES (%s, %s, %s, %s, %s, %s)"
-                )
-                insert_rows = [
-                    (run_id, request_id, k, pipeline_name, token, now)
-                    for _, k in candidate_pairs
-                ]
-
-                use_savepoint = len(candidate_pairs) > 1
-                if use_savepoint:
-                    cursor.execute("SAVEPOINT strider_receipt_batch")
-
-                affected = cursor.executemany(insert_sql, insert_rows)
-                if affected == len(candidate_pairs):
-                    reserved_indices = [idx for idx, _ in candidate_pairs]
-                elif affected == 0:
-                    conn.commit()
-                    return "duplicate", []
-                elif use_savepoint:
-                    # Identify exact newly-inserted keys safely (even under concurrent un-fenced races)
-                    cursor.execute("ROLLBACK TO SAVEPOINT strider_receipt_batch")
-                    reserved_indices = []
-                    for idx, k in candidate_pairs:
-                        row_aff = cursor.execute(
-                            insert_sql,
-                            (run_id, request_id, k, pipeline_name, token, now),
-                        )
-                        if row_aff and row_aff > 0:
-                            reserved_indices.append(idx)
-                    if not reserved_indices:
-                        conn.commit()
-                        return "duplicate", []
-                else:
-                    reserved_indices = [idx for idx, _ in candidate_pairs]
-
-                if business_fn is not None and reserved_indices:
-                    business_fn(conn, cursor, reserved_indices)
-
-                conn.commit()
-                return "recorded", reserved_indices
-            except Exception as exc:
-                self._safe_rollback_after_error(conn, exc)
-                if self._is_deadlock_error(exc) and attempt + 1 < max_attempts:
-                    time.sleep(0.01 * (attempt + 1))
-                    continue
-                raise
-            finally:
-                self._db.close_connection(conn, cursor)
-        return "duplicate", []
+    @staticmethod
+    def _reserve_one(cursor: Any, sql: str, row: Tuple[Any, ...]) -> bool:
+        affected = cursor.execute(sql, row)
+        if affected not in (0, 1):
+            raise RuntimeError("无法确认单条回执预留结果")
+        return affected == 1
 
     def record_receipt(
         self,
@@ -1006,54 +948,24 @@ class MysqlReceiptStore(SinkReceiptStore):
         within a SINGLE MySQL transaction.
         """
         token = int(fencing_token or 0)
-        now = time.time()
-        max_attempts = 4
-        for attempt in range(max_attempts):
-            conn, cursor = self._db.get_connection()
-            try:
-                self._begin_explicit_transaction(conn)
-                if token > 0:
-                    if not self._lock_and_advance_fence_on_cursor(
-                        cursor,
-                        run_id=run_id,
-                        request_id=request_id,
-                        token=token,
-                        now=now,
-                    ):
-                        conn.rollback()
-                        return "stale_fence"
 
-                affected = cursor.execute(
-                    f"INSERT IGNORE INTO `{self._receipt_table}` "
-                    "(run_id, request_id, item_key, pipeline_name, fencing_token, created_at) "
-                    "VALUES (%s, %s, %s, %s, %s, %s)",
-                    (run_id, request_id, item_key, pipeline_name, token, now),
-                )
-                if affected == 0:
-                    conn.commit()
-                    return "duplicate"
+        def reserve(cursor: Any, now: float) -> List[int]:
+            row = (run_id, request_id, item_key, pipeline_name, token, now)
+            return [0] if self._reserve_one(cursor, self._receipt_insert_sql(), row) else []
 
-                if business_fn is not None:
-                    business_fn(conn, cursor)
+        def write(conn: Any, cursor: Any, indices: List[int]) -> Any:
+            assert business_fn is not None
+            return business_fn(conn, cursor)
 
-                conn.commit()
-                return "recorded"
-            except Exception as exc:
-                self._safe_rollback_after_error(conn, exc)
-                if self._is_deadlock_error(exc) and attempt + 1 < max_attempts:
-                    time.sleep(0.01 * (attempt + 1))
-                    continue
-                raise
-            finally:
-                self._db.close_connection(conn, cursor)
-        return "duplicate"
+        reserved = self._transaction(run_id, request_id, token, reserve, write if business_fn is not None else None)
+        if reserved is None:
+            return "stale_fence"
+        return "recorded" if reserved else "duplicate"
 
 
 class IdempotentPipelineWrapper(BasePipeline):
     """
-    Wraps any (potentially non-idempotent) BasePipeline with a SinkReceiptStore so:
-    - Re-delivered tasks after lost Redis ACK never produce duplicate writes.
-    - Stale workers with outdated `fencing_token` are blocked before mutating external state.
+    已确认的回执阻止重复交付。只有共用事务的写入器才能消除写入与回执之间的窗口。
     """
 
     def __init__(
@@ -1095,6 +1007,20 @@ class IdempotentPipelineWrapper(BasePipeline):
             raw_key = str(self._item_key_fn(table, row, idx))
         return item_operation_key(raw_key, operation, update_keys)
 
+    def _check_active(self, ctx: SinkExecutionContext) -> None:
+        if ctx.is_cancelled:
+            raise TimeoutError(f"Sink {self._pipeline_name} execution cancelled/deadline exceeded before write")
+
+    def _check_fence(self, ctx: SinkExecutionContext, *, advance: bool) -> None:
+        check = self._store.advance_fence if advance else self._store.check_fence
+        valid = check(ctx.run_id, ctx.request_id, ctx.fencing_token)
+        require_sync_result(valid, "Receipt store")
+        if valid is not True:
+            raise StaleFencingTokenError(
+                f"Stale fencing_token={ctx.fencing_token} for request_id={ctx.request_id} "
+                f"on pipeline={self._pipeline_name}"
+            )
+
     def _run_guarded(
         self,
         table: str,
@@ -1115,10 +1041,7 @@ class IdempotentPipelineWrapper(BasePipeline):
             if not self._uses_transaction:
                 raise ValueError("受控写入缺少事务收据")
             ctx = replace(ctx, write_constraint=self._write_constraint)
-        if ctx.is_cancelled:
-            raise TimeoutError(
-                f"Sink {self._pipeline_name} execution cancelled/deadline exceeded before write"
-            )
+        self._check_active(ctx)
 
         # Deduplicate duplicate item_keys within the SAME batch so two identical rows
         # never bypass is_committed() together and double-write on first execution.
@@ -1141,8 +1064,8 @@ class IdempotentPipelineWrapper(BasePipeline):
 
         if legacy_save_keys:
             legacy_save_keys = list(dict.fromkeys(legacy_save_keys))
-            pending = self._store.filter_uncommitted_batch(
-                ctx.run_id, ctx.request_id, legacy_save_keys, self._pipeline_name
+            pending = pending_receipt_indices(
+                self._store, ctx.run_id, ctx.request_id, legacy_save_keys, self._pipeline_name
             )
             if len(pending) != len(legacy_save_keys):
                 raise MigrationError(
@@ -1158,6 +1081,7 @@ class IdempotentPipelineWrapper(BasePipeline):
         if isinstance(self._inner, TransactionalPipeline) and self._uses_transaction:
             if ctx.before_write:
                 ctx.before_write()
+            self._check_active(ctx)
             commit_res = self._inner.commit_with_receipts(
                 table,
                 deduped_rows,
@@ -1168,7 +1092,7 @@ class IdempotentPipelineWrapper(BasePipeline):
                 pipeline_name=self._pipeline_name,
                 item_keys=deduped_keys,
             )
-            _require_sync_result(commit_res)
+            require_sync_result(commit_res, "Sink")
             if commit_res.status == "stale_fence":
                 log.warning(
                     "Blocked stale transactional pipeline write pipeline=%s request_id=%s fencing_token=%s",
@@ -1180,23 +1104,17 @@ class IdempotentPipelineWrapper(BasePipeline):
                     f"Stale fencing_token={ctx.fencing_token} for request_id={ctx.request_id} "
                     f"on pipeline={self._pipeline_name}"
                 )
-            return _sink_success(commit_res.ok)
+            require_sync_result(commit_res.ok, "Sink")
+            if not commit_res.ok:
+                return False
+            if (commit_res.ok is not True or commit_res.failed_count
+                    or commit_res.status not in ("committed", "duplicate", "ignored", "partial_ignored")):
+                raise ReceiptWriteUnconfirmed("事务写入结果与成功标记不一致")
+            return True
 
-        # Non-transactional sink path: batched receipt lookup + optional native idempotency hook + batched receipt write
-        if not self._store.advance_fence(ctx.run_id, ctx.request_id, ctx.fencing_token):
-            log.warning(
-                "Blocked stale pipeline write pipeline=%s request_id=%s fencing_token=%s",
-                self._pipeline_name,
-                ctx.request_id,
-                ctx.fencing_token,
-            )
-            raise StaleFencingTokenError(
-                f"Stale fencing_token={ctx.fencing_token} for request_id={ctx.request_id} "
-                f"on pipeline={self._pipeline_name}"
-            )
-
-        uncommitted_indices = self._store.filter_uncommitted_batch(
-            ctx.run_id, ctx.request_id, deduped_keys, self._pipeline_name
+        self._check_fence(ctx, advance=True)
+        uncommitted_indices = pending_receipt_indices(
+            self._store, ctx.run_id, ctx.request_id, deduped_keys, self._pipeline_name
         )
         if not uncommitted_indices:
             return True
@@ -1204,15 +1122,6 @@ class IdempotentPipelineWrapper(BasePipeline):
         pending_rows = [deduped_rows[i] for i in uncommitted_indices]
         pending_keys = [deduped_keys[i] for i in uncommitted_indices]
 
-        # Re-check fence right before mutating inner sink
-        if not self._store.check_fence(ctx.run_id, ctx.request_id, ctx.fencing_token):
-            raise StaleFencingTokenError(
-                f"Stale fencing_token={ctx.fencing_token} before write for "
-                f"request_id={ctx.request_id} on pipeline={self._pipeline_name}"
-            )
-
-        if ctx.before_write:
-            ctx.before_write()
         native_hook = getattr(self._inner, "write_with_idempotency_keys", None)
         if callable(native_hook):
             # Scope external idempotency keys by (run_id, request_id) to match direct
@@ -1224,6 +1133,12 @@ class IdempotentPipelineWrapper(BasePipeline):
                 )
                 for i in uncommitted_indices
             ]
+        # 检查任务租约的回调、收据查询都可能阻塞。返回后再做最后一次授权检查。
+        if ctx.before_write:
+            ctx.before_write()
+        self._check_fence(ctx, advance=False)
+        self._check_active(ctx)
+        if callable(native_hook):
             ok = _sink_success(
                 native_hook(
                     table,
@@ -1239,15 +1154,16 @@ class IdempotentPipelineWrapper(BasePipeline):
         if not ok:
             return False
 
-        status = self._store.record_receipts_batch(
-            ctx.run_id,
-            ctx.request_id,
-            pending_keys,
-            self._pipeline_name,
-            fencing_token=ctx.fencing_token,
-        )
+        try:
+            status = _receipt_status(self._store.record_receipts_batch(
+                ctx.run_id, ctx.request_id, pending_keys, self._pipeline_name, fencing_token=ctx.fencing_token,
+            ))
+        except Exception as exc:
+            raise ReceiptWriteUnconfirmed(
+                f"写入已成功，回执未确认 pipeline={self._pipeline_name} request_id={ctx.request_id} ({type(exc).__name__})"
+            ) from exc
         if status == "stale_fence":
-            raise StaleFencingTokenError(
+            raise ReceiptWriteUnconfirmed(
                 f"Stale fencing_token={ctx.fencing_token} recording receipt for "
                 f"request_id={ctx.request_id} on pipeline={self._pipeline_name}"
             )
